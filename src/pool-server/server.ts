@@ -736,7 +736,16 @@ export function createPoolServer(options: PoolServerOptions) {
             res.writeHead(500, { "content-type": "text/plain" });
             res.end("Internal Server Error");
           } else if (!res.writableEnded) {
-            res.end();
+            // The head (status 200, maybe a public Cache-Control) is already on the wire, so the
+            // only honest signal left is an ABORTED response. `res.end()` wrote the chunked
+            // terminator and turned a body that failed half-way into a complete-looking 200 that
+            // clients — and a CDN — would keep. Destroying the socket surfaces the truncation
+            // (found when a middleware body stream errored mid-response and the image optimizer
+            // accepted the short body as a valid source).
+            // No error argument: the handler's failure is already logged above, and passing it
+            // would surface as the http.Server's 'clientError' — a server fault misreported as
+            // a client one. The wire effect (an aborted response) is identical.
+            res.destroy();
           }
         } finally {
           const ms = performance.now() - start;

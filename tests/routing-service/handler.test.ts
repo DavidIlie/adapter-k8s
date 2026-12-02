@@ -333,6 +333,37 @@ describe("createRequestHandler", () => {
     ).toBe(false);
   });
 
+  it("never forwards x-middleware-set-cookie or stale framing from a middleware response", async () => {
+    const response = new Response("plain", {
+      status: 200,
+      headers: {
+        "content-type": "text/plain",
+        "content-encoding": "gzip",
+        "x-middleware-set-cookie": "session=secret; HttpOnly",
+        "x-kept": "yes",
+      },
+    });
+    vi.mocked(resolveRoutes).mockImplementation(async (params: any) => {
+      await params.invokeMiddleware({
+        url: params.url,
+        headers: params.headers,
+        requestBody: params.requestBody,
+      });
+      return { middlewareResponded: true } as any;
+    });
+    vi.mocked(responseToMiddlewareResult).mockReturnValue({ bodySent: true } as any);
+    const handler = createRequestHandler(makeManifest(), {
+      default: vi.fn(async () => ({ response })),
+    });
+    const result = await handler(makeHeaders("/gated"));
+    const set = Object.fromEntries(
+      result.immediateResponse!.headers!.setHeaders!.map((h) => [h.header.key, h.header.value]),
+    );
+    expect(set["x-kept"]).toBe("yes");
+    expect(set["x-middleware-set-cookie"]).toBeUndefined();
+    expect(set["content-encoding"]).toBeUndefined();
+  });
+
   it("sets x-nextjs-ppr header for PPR routes", async () => {
     const manifest = makeManifest({
       pprRoutes: {

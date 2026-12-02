@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from "vitest";
 import {
   createDispatcher,
+  isFallbackBlockingBot,
   extractRouteParams,
   getContentType,
   pagesDataRequestPathnameToPagePath,
@@ -554,6 +555,83 @@ describe("createDispatcher", () => {
     const setCookie = res._headers["set-cookie"] as unknown as string[];
     expect(Array.isArray(setCookie)).toBe(true);
     expect(setCookie).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+  });
+
+  // vercel/next.js#101108 / #101109 parity: a middleware `return fetch(upstream)` body is already
+  // decompressed, and private x-middleware-* controls (x-middleware-set-cookie carries HttpOnly
+  // cookie values) never reach the client under `next start`.
+  it("drops stale framing and private middleware headers from a middleware-response", async () => {
+    const dispatcher = createDispatcher({
+      handlerLoader: { load: vi.fn(), has: vi.fn(), get: vi.fn() } as any,
+      poolName: "ssr",
+      buildId: "test123",
+      staticAssets: [],
+    });
+    const mwHeaders = new Headers({
+      "content-type": "text/plain",
+      "content-encoding": "gzip",
+      "content-length": "999",
+      "x-middleware-set-cookie": "session=secret; HttpOnly",
+      "x-middleware-skip": "1",
+      "x-kept": "yes",
+    });
+    mwHeaders.append("set-cookie", "a=1; Path=/");
+    const res = mockRes();
+    await dispatcher.dispatch(mockReq("/gated"), res as unknown as ServerResponse, {
+      kind: "middleware-response",
+      response: new Response("plain", { status: 200, headers: mwHeaders }),
+    });
+    expect(res._headers["content-encoding"]).toBeUndefined();
+    expect(res._headers["content-length"]).toBeUndefined();
+    expect(res._headers["x-middleware-set-cookie"]).toBeUndefined();
+    expect(res._headers["x-middleware-skip"]).toBe("1");
+    expect(res._headers["x-kept"]).toBe("yes");
+    expect(res._headers["set-cookie"]).toEqual(["a=1; Path=/"]);
+  });
+
+  it("drops stale framing from a middleware redirect but keeps its cookies", async () => {
+    const dispatcher = createDispatcher({
+      handlerLoader: { load: vi.fn(), has: vi.fn(), get: vi.fn() } as any,
+      poolName: "ssr",
+      buildId: "test123",
+      staticAssets: [],
+    });
+    const resolved = new Headers({
+      location: "http://localhost/login",
+      "content-encoding": "gzip",
+      "x-middleware-set-cookie": "session=secret",
+      "x-kept": "yes",
+    });
+    resolved.append("set-cookie", "a=1; Path=/");
+    resolved.append("set-cookie", "b=2; Path=/");
+    const res = mockRes();
+    await dispatcher.dispatch(
+      mockReq("/gated"),
+      res as unknown as ServerResponse,
+      {
+        kind: "redirect",
+        url: new URL("http://localhost/login"),
+        status: 307,
+        resolvedHeaders: resolved,
+      } as ResolveResult,
+    );
+    expect(res._status).toBe(307);
+    expect(res._headers["content-encoding"]).toBeUndefined();
+    expect(res._headers["x-middleware-set-cookie"]).toBeUndefined();
+    expect(res._headers["x-kept"]).toBe("yes");
+    expect(res._headers["set-cookie"]).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+  });
+
+  it("caps bot user-agent detection at 1 KB like Next 16.5", () => {
+    expect(isFallbackBlockingBot("Mozilla/5.0 (compatible; Googlebot/2.1)")).toBe(true);
+    expect(isFallbackBlockingBot("AdsBot-Google (+http://www.google.com/adsbot.html)")).toBe(true);
+    expect(isFallbackBlockingBot("Mozilla/5.0 Firefox/130.0")).toBe(false);
+    expect(isFallbackBlockingBot(undefined)).toBe(false);
+    // Over the cap: treated as a browser, and cheap even for the old backtracking shape.
+    const huge = "a-".repeat(8000) + "Googlebot";
+    const started = performance.now();
+    expect(isFallbackBlockingBot(huge)).toBe(false);
+    expect(performance.now() - started).toBeLessThan(5);
   });
 
   it("proxies external rewrites", async () => {

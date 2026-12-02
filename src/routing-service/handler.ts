@@ -35,6 +35,7 @@ import {
   type ProofFieldValue,
   buildProofHeaderNames,
   EDGE_STRIPPED_REQUEST_HEADERS,
+  isForwardableMiddlewareResponseHeader,
   INTERNAL_DISPATCH_HEADERS,
   INTERNAL_DISPATCH_PROOF_HEADER,
   PROOF_COVERED_CONTEXT_HEADERS,
@@ -565,7 +566,8 @@ export function createRequestHandler(
       if (redirect.resolvedHeaders) {
         for (const [key, value] of redirect.resolvedHeaders.entries()) {
           const k = key.toLowerCase();
-          if (k === "location" || k === "set-cookie" || k === "content-length") continue;
+          if (k === "location" || k === "set-cookie") continue;
+          if (!isForwardableMiddlewareResponseHeader(k)) continue;
           responseHeaders[key] = value;
         }
       }
@@ -602,9 +604,11 @@ export function createRequestHandler(
         // N40: never forward the middleware's own content-length. The body below is
         // re-serialized (and the redirect branch above drops the body entirely), so a
         // forwarded length can disagree with the bytes actually sent — Envoy then frames a
-        // truncated or stalled response. The redirect branch already skipped it; this one
-        // didn't. Envoy sets the correct length for an immediate response.
-        if (key.toLowerCase() === "content-length") continue;
+        // truncated or stalled response. Envoy sets the correct length for an immediate
+        // response. The same predicate drops stale `content-encoding` on a `fetch()`
+        // passthrough and every private `x-middleware-*` control — `x-middleware-set-cookie`
+        // carried HttpOnly cookie values to the browser (see isForwardableMiddlewareResponseHeader).
+        if (!isForwardableMiddlewareResponseHeader(key)) continue;
         respHeaders[key] = value;
       }
       const setCookies = mwRes.headers.getSetCookie();

@@ -753,6 +753,34 @@ describe("x-nextjs-prerender cache-control normalization (M13 stamping side)", (
     expect(res._headers["cache-tag"]).toBeUndefined();
   });
 
+  // Council R3 (measured on a real 16.5 Pages ISR draft render that reported HIT): a verified
+  // draft-mode render keeps `next start`'s private policy through EVERY normalization branch.
+  it("never makes a verified draft-mode render publicly cacheable, even on HIT", async () => {
+    process.env.__NEXT_PREVIEW_MODE_ID = "pmid-123";
+    try {
+      const handler: NodeHandler = (_req, res) => {
+        res.writeHead(200, {
+          "x-nextjs-cache": "HIT",
+          "cache-control": "s-maxage=60, stale-while-revalidate",
+          "content-type": "text/html",
+        });
+        res.end("<p>unpublished draft</p>");
+      };
+      for (const [cookie, expected] of [
+        ["__prerender_bypass=pmid-123", "private, no-cache, no-store, max-age=0, must-revalidate"],
+        ["__prerender_bypass=forged", "public, max-age=0, must-revalidate"],
+      ] as const) {
+        const req = mockReq("/api/echo", { cookie });
+        const res = mockRes();
+        (res as unknown as { req: unknown }).req = req;
+        await makeDispatcher(handler).dispatch(req, res, routeResolution());
+        expect(res._headers["cache-control"]).toBe(expected);
+      }
+    } finally {
+      delete process.env.__NEXT_PREVIEW_MODE_ID;
+    }
+  });
+
   it("keeps a stricter uncacheable verdict on PPR-style prerender responses", async () => {
     const handler: NodeHandler = (_req, res) => {
       res.writeHead(200, {

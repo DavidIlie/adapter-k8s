@@ -178,6 +178,37 @@ describe("createPoolServer", () => {
   });
 });
 
+describe("a handler that fails after the head is sent", () => {
+  let server: ReturnType<typeof createPoolServer> | null = null;
+  afterEach(async () => {
+    if (server) await server.close();
+    server = null;
+  });
+
+  // A complete-looking 200 for a half-written body is something clients and CDNs keep. The
+  // response must be aborted instead of ended cleanly.
+  it("aborts the response instead of ending it cleanly", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      server = createPoolServer({
+        onRequest: async (_req: IncomingMessage, res: ServerResponse) => {
+          res.writeHead(200, { "content-type": "text/plain" });
+          res.write("partial");
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          throw new Error("render failed mid-body");
+        },
+        port: 0,
+      });
+      const { port } = await server.start();
+      const response = await fetch(`http://127.0.0.1:${port}/page`);
+      expect(response.status).toBe(200);
+      await expect(response.text()).rejects.toThrow();
+    } finally {
+      error.mockRestore();
+    }
+  });
+});
+
 describe("internal header security", () => {
   let server: ReturnType<typeof createPoolServer> | null = null;
 

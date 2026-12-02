@@ -161,8 +161,10 @@ function writeStagedDir(): { dir: string; configDir: string; markers: string } {
   // loopback self-fetch for those two sources (S3) — the fetch these tests count — and leaves
   // every other public file on the disk fast path. /covered.png answers with real PNG bytes, so
   // the shared work ends in a 200 and the encode can be counted in the same run as the fetch;
-  // /broken.png answers with bytes its own content-encoding contradicts, so reading the body
-  // THROWS rather than yielding a status — the single-flight rejection path.
+  // /broken.png answers with a body stream that errors after its first bytes, so reading the body
+  // THROWS rather than yielding a status — the single-flight rejection path. (It used to lie with
+  // `content-encoding: gzip` over plain bytes; the pool now drops a middleware response's
+  // content-encoding exactly as `next start` does, so that no longer fails the read.)
   const markers = path.join(dir, MW_MARKERS_FILE);
   writeFileSync(
     path.join(dir, "mw.mjs"),
@@ -176,12 +178,15 @@ export async function proxy(request) {
     // joined the in-flight key before it settles. Nothing else latches this path — there is no
     // encode to hold on to, because the read never produces bytes.
     await new Promise((resolve) => setTimeout(resolve, 50));
-    // Real PNG bytes under a lying \`content-encoding\`: the loopback client fails while
-    // INFLATING the body, so the read throws instead of returning a short body.
-    return new Response(PNG, {
-      status: 200,
-      headers: { "content-type": "image/png", "content-encoding": "gzip" },
+    // The first bytes go out, then the source stream errors: the pool aborts the response
+    // mid-body, so the loopback read throws instead of returning a short body.
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(PNG.subarray(0, 8));
+        setTimeout(() => controller.error(new Error("source stream broke")), 10);
+      },
     });
+    return new Response(body, { status: 200, headers: { "content-type": "image/png" } });
   }
   return new Response(PNG, { status: 200, headers: { "content-type": "image/png" } });
 }
