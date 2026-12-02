@@ -129,11 +129,26 @@ export interface EmitOptions {
    * mutable tag would let a later push change promotion code under a completed Job name.
    */
   cutoverImage?: string;
+  /**
+   * --manifests <render|skip>. Default "render": `manifests/all.yaml` is a `helm template` of
+   * the bundle chart for raw-YAML appliers. A HelmRelease/Argo Helm source never reads it, and
+   * it roughly doubles every bundle PR's diff (the demo bundle: 1.9k of 4.6k lines), so Helm
+   * consumers can skip it. Recorded in emit-metadata.json like the helm-unavailable skip.
+   */
+  manifests?: "render" | "skip";
 }
 
 /** The per-bundle facts file — the emit-side analogue of what state.json records per build. */
 export interface EmitMetadata {
   emitVersion: number;
+  /**
+   * The `@next-community/adapter-k8s` version that ran this build's `onBuildComplete`, copied
+   * from build-metadata.json (the adapter that produced the artifacts, not the CLI's copy, and
+   * not whatever the app has installed by the time emit runs). Absent for older builds. Without it a committed bundle carried no
+   * record of which adapter rendered it — the uk-cluster demo ran a months-old tarball and
+   * nothing in the bundle said so.
+   */
+  adapterVersion?: string;
   buildId: string;
   previousBuildId: string | null;
   /**
@@ -617,6 +632,16 @@ export async function runEmit(options: EmitOptions): Promise<void> {
     firstDeploy,
     previousBundle,
   } = options;
+  if (
+    options.manifests !== undefined &&
+    options.manifests !== "render" &&
+    options.manifests !== "skip"
+  ) {
+    throw new Error(
+      `Invalid --manifests mode ${JSON.stringify(options.manifests as string)}: expected ` +
+        `"render" (default) or "skip".`,
+    );
+  }
   const cutoverMode: "none" | "job" = options.cutover ?? "none";
   if (cutoverMode !== "none" && cutoverMode !== "job") {
     throw new Error(
@@ -771,6 +796,15 @@ export async function runEmit(options: EmitOptions): Promise<void> {
   const metadata = JSON.parse(readFileSync(metadataPath, "utf-8"));
   const buildId: string = metadata.buildId;
   assertSafeBuildId(buildId);
+  // Recorded by the adapter itself at `onBuildComplete` (build-metadata.json), so it names the
+  // adapter that produced these artifacts, not whatever is installed when emit runs. Validated
+  // at the point of consumption; older builds without the field simply omit it. Carried into
+  // both emit-metadata.json and, under `--cutover job`, the Job's metadata ConfigMap.
+  const adapterVersion =
+    typeof metadata.adapterVersion === "string" &&
+    /^[0-9A-Za-z.+-]{1,64}$/.test(metadata.adapterVersion)
+      ? (metadata.adapterVersion as string)
+      : undefined;
   const compositionSnapshot = loadLocalCompositionPlan(outputDir, metadata);
   if (compositionSnapshot) {
     assertCompositionPlanInvocation(compositionSnapshot.plan, {
@@ -1162,6 +1196,7 @@ export async function runEmit(options: EmitOptions): Promise<void> {
     // the bundle chart under external/sops modes omits secret templates but never these.
     const jobMetadata: EmitMetadata = {
       emitVersion: EMIT_VERSION,
+      ...(adapterVersion ? { adapterVersion } : {}),
       buildId,
       previousBuildId,
       ...(pinnedDefaultPool !== null ? { previousDefaultPool: pinnedDefaultPool } : {}),
@@ -1226,10 +1261,22 @@ export async function runEmit(options: EmitOptions): Promise<void> {
   // is optional at emit time: absent ⇒ skip with a note in emit-metadata.json; present but
   // FAILING ⇒ hard error (a bundle whose chart cannot render should never be committed).
   let manifestsNote: { skipped: true; note: string } | undefined;
-  const helmProbe = await execCapture("helm", ["version", "--short"], {
-    timeoutMs: EXEC_TIMEOUTS.kubectl,
-  }).catch(() => null);
-  if (!helmProbe || helmProbe.exitCode !== 0) {
+  const helmProbe =
+    options.manifests === "skip"
+      ? null
+      : await execCapture("helm", ["version", "--short"], {
+          timeoutMs: EXEC_TIMEOUTS.kubectl,
+        }).catch(() => null);
+  if (options.manifests === "skip") {
+    manifestsNote = {
+      skipped: true,
+      note:
+        "manifests/all.yaml was not rendered (--manifests skip). The chart/ + values/ pair is " +
+        "the complete bundle; Helm-based consumers (Flux HelmRelease, Argo CD Helm sources) " +
+        "never read the pre-rendered copy.",
+    };
+    console.log(`    Skipped manifests/all.yaml (--manifests skip)`);
+  } else if (!helmProbe || helmProbe.exitCode !== 0) {
     manifestsNote = {
       skipped: true,
       note:
@@ -1270,6 +1317,7 @@ export async function runEmit(options: EmitOptions): Promise<void> {
   // determinism rule values.yaml follows).
   const emitMetadata: EmitMetadata = {
     emitVersion: EMIT_VERSION,
+    ...(adapterVersion ? { adapterVersion } : {}),
     buildId,
     previousBuildId,
     ...(pinnedDefaultPool !== null ? { previousDefaultPool: pinnedDefaultPool } : {}),
