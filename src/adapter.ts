@@ -36,6 +36,7 @@ import { compileTarget } from "./target/index.js";
 import { resolveConfiguredTarget } from "./target/legacy.js";
 import { fingerprintCompositionPlan } from "./composition-plan/index.js";
 import { assertSupportedNextVersion } from "./next-runtime/version.js";
+import { assertNoGoRuntimeOutputs } from "./next-runtime/go-outputs.js";
 import { infrastructurePath, outputDirName } from "./cli/infrastructure-validation.js";
 import { targetPlatform, type TargetPlatform } from "./target-platform.js";
 import {
@@ -1347,6 +1348,8 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       // Runtime startup repeats this check as a skew/tamper defense, but an unsupported build
       // must fail before the adapter emits or stages any deployment artifact.
       assertSupportedNextVersion(nextVersion, "Next.js build output");
+      // Next 16.5 experimental.goRoutes: refuse before anything is staged or pushed.
+      assertNoGoRuntimeOutputs(outputs);
       const deploymentId = (nextConfig as { deploymentId?: string }).deploymentId;
       // Substitute Next's pinned deploymentId-mode constant with a unique id — see
       // effectiveBuildId. Everything below (resource names, image tags, Valkey namespace,
