@@ -208,6 +208,62 @@ describe("createHandlerLoader", () => {
     expect(loadModule).toHaveBeenCalledOnce();
   });
 
+  it("exposes the route module's response-cache owner from the shared module load", async () => {
+    // Next 16.5 keys every response entry by getRouteCacheKey(pathname, routeModule.cacheOwner);
+    // the dispatcher needs the same owner to read what the entrypoint stored.
+    const owner = { kind: "APP_PAGE", sourceRoute: "/(shop)/posts/[id]/page" };
+    const loadModule = vi.fn().mockResolvedValue({
+      handler: () => {},
+      routeModule: { cacheOwner: owner },
+    });
+    const manifest = {
+      buildId: "test123",
+      poolName: "ssr",
+      outputs: {
+        "/posts/[id]": {
+          id: "/posts/[id]",
+          filePath: "handlers/post.js",
+          pathname: "/posts/[id]",
+          type: "APP_PAGE",
+          runtime: "nodejs",
+        },
+      },
+    } as any;
+    const loader = createHandlerLoader(manifest, loadModule);
+
+    expect(await loader.cacheOwner("/posts/[id]")).toBe(owner);
+    await loader.load("/posts/[id]");
+    expect(loadModule).toHaveBeenCalledOnce();
+    expect(await loader.cacheOwner("/unknown")).toBeUndefined();
+  });
+
+  it("uses the build-time cache owner without importing the page module", async () => {
+    // Review M3: seed and segment serves only need a storage key. Importing a heavy page module
+    // to learn its owner put a cold module load on what used to be a file read.
+    const owner = { kind: "APP_PAGE", sourceRoute: "/(shop)/posts/[id]/page" };
+    const loadModule = vi.fn().mockResolvedValue({ handler: () => {} });
+    const loader = createHandlerLoader(
+      {
+        buildId: "test123",
+        poolName: "ssr",
+        outputs: {
+          "/posts/[id]": {
+            id: "/posts/[id]",
+            filePath: "handlers/post.js",
+            pathname: "/posts/[id]",
+            type: "APP_PAGE",
+            runtime: "nodejs",
+            cacheOwner: owner,
+          },
+        },
+      } as any,
+      loadModule,
+    );
+
+    expect(await loader.cacheOwner("/posts/[id]")).toEqual(owner);
+    expect(loadModule).not.toHaveBeenCalled();
+  });
+
   it("loads and caches handler modules", async () => {
     const mockHandler = () => {};
     const loadModule = vi.fn().mockResolvedValue({ handler: mockHandler });

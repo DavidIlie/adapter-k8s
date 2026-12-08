@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createRequire } from "node:module";
+import { decodeNextPathname } from "../../../src/next-runtime/pathname.js";
 import type {
   ValkeyClient,
   ValkeyMulti,
@@ -7,6 +9,7 @@ import {
   STORE_INCREMENTAL_ENTRY_SCRIPT,
   ValkeyIncrementalCacheHandler,
 } from "../../../src/pool-server/valkey-cache/incremental-cache-handler.js";
+import { runWithIncrementalCacheRequestContext } from "../../../src/pool-server/valkey-cache/request-context.js";
 import { resetLogSuppressionForTests } from "../../../src/pool-server/valkey-cache/stream-codec.js";
 import { TAG_MANIFEST_TTL_SECONDS } from "../../../src/pool-server/valkey-cache/tag-manifest.js";
 import { READ_VALKEY_TIME_SCRIPT } from "../../../src/pool-server/valkey-cache/valkey-clock.js";
@@ -320,6 +323,25 @@ describe("N80: a stale-by-tag read signals SWR, not a blocking re-render", () =>
     await h.revalidateTag("t"); // HARD → expired = now
     clock.t += 1000;
     expect(await h.get("/p", {})).toBeNull();
+  });
+
+  it("getRetained still returns a tag-EXPIRED entry (stale-if-error source)", async () => {
+    // The value stays in Valkey for its bounded TTL; dispatch serves it when the regeneration
+    // that the expiry forces fails, as Vercel's ISR keeps the last good page.
+    const client = new FakeValkeyClient();
+    const clock = { t: 1_000_000 };
+    const h = new ValkeyIncrementalCacheHandler({ client, buildId: "n80r", now: () => clock.t });
+    await h.set("/p", appPageEntry("P"), {
+      tags: ["t"],
+      cacheControl: { revalidate: REVALIDATE, expire: EXPIRE },
+    });
+    clock.t += 1000;
+    await h.revalidateTag("t");
+    clock.t += 1000;
+    expect(await h.get("/p", {})).toBeNull();
+    const retained = await h.getRetained("/p", { kind: "APP_PAGE" });
+    expect((retained?.value as { kind?: string } | undefined)?.kind).toBe("APP_PAGE");
+    expect(await h.getRetained("/missing", { kind: "APP_PAGE" })).toBeNull();
   });
 
   it("a fresh entry still reports its real lastModified", async () => {
@@ -744,6 +766,28 @@ describe("build-seed fallback: an empty Valkey behaves like next start's warm fi
     expect((got?.value as { html?: string })?.html).toContain("built at build time");
   });
 
+  it("getRetained returns a tag-expired BUILD SEED (stale-if-error right after deploy)", async () => {
+    // Review M1: revalidatePath before any post-deploy store leaves the seed as the only good
+    // copy. get() treats it as a miss (blocking regeneration); getRetained must still hand it to
+    // dispatch when that regeneration fails.
+    const client = new FakeValkeyClient();
+    const clock = { t: 1_000_000 };
+    const seedLookup = vi.fn().mockResolvedValue(seed);
+    const h = new ValkeyIncrementalCacheHandler({
+      client,
+      buildId: "seed-retained",
+      now: () => clock.t,
+      seedLookup,
+    });
+    await h.revalidateTag("_N_T_/blog/tim");
+    clock.t += 1000;
+    expect(await h.get("/blog/tim", { kind: "APP_PAGE" })).toBeNull();
+    const retained = await h.getRetained("/blog/tim", { kind: "APP_PAGE" });
+    expect((retained?.value as { html?: string } | undefined)?.html).toContain(
+      "built at build time",
+    );
+  });
+
   it("unifies encoded Unicode page keys with the decoded build manifest key", async () => {
     const client = new FakeValkeyClient();
     const seedLookup = vi
@@ -757,7 +801,10 @@ describe("build-seed fallback: an empty Valkey behaves like next start's warm fi
     });
 
     const seeded = await h.get("/%F0%9F%8E%89", { kind: "APP_PAGE" });
-    expect(seeded?.value).toEqual(seed.value);
+    expect(seeded?.value).toEqual({
+      ...seed.value,
+      headers: { ...seed.value.headers, "x-next-cache-tags": seed.tags.join(",") },
+    });
     expect(seedLookup).toHaveBeenCalledWith("/🎉", expect.any(Object));
 
     await h.set(
@@ -1198,4 +1245,453 @@ describe("dispatch cache keys", () => {
       expect((await h.getSeed(manifestKey))?.value).toEqual(value);
     },
   );
+});
+
+describe("Next route-cache keys round-trip between the entrypoint and the pool (review M3)", () => {
+  // Next 16.4+ IncrementalCache writes getRouteCacheKey(resolvedPathname, owner); resolvedPathname
+  // is the decoded pathname. The pool reads getRouteCacheKey(decodeNextPathname(wire), owner)
+  // (dispatch platformStorageKey). Both sides must name the same Valkey entry.
+  const { getRouteCacheKey } = createRequire(import.meta.url)(
+    "next/dist/server/lib/route-cache-key.js",
+  ) as {
+    getRouteCacheKey: (pathname: string, owner: { kind: string; sourceRoute: string }) => string;
+  };
+  const owner = { kind: "APP_PAGE", sourceRoute: "/blog/[slug]/page" };
+  const poolKey = (wire: string) => {
+    const manifest = decodeNextPathname(wire);
+    return getRouteCacheKey(manifest, owner);
+  };
+
+  it.each([
+    // [what Next passes (decoded resolvedPathname), wire URL]
+    ["/blog/a", "/blog/a"],
+    ["/blog/🎉", "/blog/%F0%9F%8E%89"],
+    ["/blog/literal%20value", "/blog/literal%2520value"],
+    ["/blog/a%2Fb", "/blog/a%2Fb"],
+  ])("an entry Next stores for %s is readable by the pool for %s", async (nextKey, wire) => {
+    const h = new ValkeyIncrementalCacheHandler({
+      client: new FakeValkeyClient(),
+      buildId: "route-cache-keys",
+      now: () => 1000,
+    });
+    await h.set(getRouteCacheKey(nextKey, owner), appPageEntry(`page ${nextKey}`), {
+      cacheControl: { revalidate: 60, expire: 600 },
+    });
+    const key = poolKey(wire);
+    for (const read of [h.getStored(key), h.getPeek(key), h.getRetained(key), h.get(key)]) {
+      expect(((await read)?.value as { html?: string } | undefined)?.html).toBe(`page ${nextKey}`);
+    }
+  });
+
+  it("keeps a slug whose text is `literal%20value` apart from `literal value`", async () => {
+    // Re-decoding the route-cache key aliased these two pages into one entry.
+    const h = new ValkeyIncrementalCacheHandler({
+      client: new FakeValkeyClient(),
+      buildId: "route-cache-identity",
+      now: () => 1000,
+    });
+    await h.set(getRouteCacheKey("/blog/literal%20value", owner), appPageEntry("percent text"), {});
+    await h.set(getRouteCacheKey("/blog/literal value", owner), appPageEntry("space"), {});
+    const html = async (wire: string) =>
+      ((await h.getStored(poolKey(wire)))?.value as { html?: string } | undefined)?.html;
+    expect(await html("/blog/literal%2520value")).toBe("percent text");
+    expect(await html("/blog/literal%20value")).toBe("space");
+  });
+
+  it("looks up the build seed under the exact route-cache key", async () => {
+    // The build names its seed files by Next's own key, which is what FileSystemCache reads.
+    const seedLookup = vi.fn().mockResolvedValue(null);
+    const h = new ValkeyIncrementalCacheHandler({
+      client: new FakeValkeyClient(),
+      buildId: "route-cache-seed",
+      now: () => 1000,
+      seedLookup,
+    });
+    const key = getRouteCacheKey("/blog/literal%20value", owner);
+    await h.get(key, { kind: "APP_PAGE" });
+    expect(seedLookup).toHaveBeenCalledWith(key, expect.any(Object));
+  });
+
+  describe("hard-expired concrete PPR APP_PAGE and empty fallback template semantics", () => {
+    const emptyFallbackSeed = {
+      lastModified: 1000,
+      tags: ["_N_T_/layout", "_N_T_/[locale]/load/page", "nav"],
+      value: {
+        kind: "APP_PAGE",
+        html: "",
+        postponed: '941:50[["locale",["%%drp:locale:abc%%","d"]]]',
+        headers: {},
+        status: 200,
+      },
+    };
+    const nonEmptyFallbackSeed = {
+      lastModified: 1000,
+      tags: ["_N_T_/layout", "nav"],
+      value: {
+        kind: "APP_PAGE",
+        html: "<!DOCTYPE html><html><body>partial shell</body></html>",
+        postponed: "3681:[1,{}]",
+        headers: {},
+        status: 200,
+      },
+    };
+    const concreteSeed = {
+      lastModified: 1000,
+      tags: ["_N_T_/layout", "_N_T_/[locale]/load/page", "_N_T_/en/load", "nav"],
+      value: {
+        kind: "APP_PAGE",
+        html: "<!DOCTYPE html><html><body>en shell</body></html>",
+        postponed: "3681:[1,{}]",
+        headers: {},
+        status: 200,
+      },
+    };
+
+    it("returns lastModified: -1 with value for a hard-expired concrete PPR APP_PAGE (stored and seed)", async () => {
+      const client = new FakeValkeyClient();
+      let now = 1_000_000;
+      const concreteKey = getRouteCacheKey("/en/load", owner);
+      const h = new ValkeyIncrementalCacheHandler({
+        client,
+        buildId: "expired-concrete-ppr",
+        now: () => now,
+        seedLookup: vi.fn(async (key: string) => (key === concreteKey ? concreteSeed : null)),
+      });
+
+      // (a1) Seed path: hard-expire `nav` -> non-peek concrete PPR read gets lastModified -1 + value.
+      await h.revalidateTag("nav");
+      now += 1000;
+      const fromSeed = await h.get(concreteKey, {
+        kind: "APP_PAGE",
+        isRoutePPREnabled: true,
+        isFallback: false,
+      });
+      expect(fromSeed).not.toBeNull();
+      expect(fromSeed!.lastModified).toBe(-1);
+      expect((fromSeed!.value as { html?: string }).html).toBe(concreteSeed.value.html);
+
+      // (a2) Stored path: store concrete entry, then hard-expire `_N_T_/layout` -> lastModified -1 + value.
+      now += 1000;
+      await h.set(
+        concreteKey,
+        {
+          kind: "APP_PAGE",
+          html: "<!DOCTYPE html><html><body>stored v2</body></html>",
+          postponed: "3681:[2,{}]",
+          headers: {},
+          status: 200,
+        },
+        { tags: ["_N_T_/layout", "nav"], cacheControl: { revalidate: false } },
+      );
+      now += 1000;
+      await h.revalidateTag("_N_T_/layout");
+      now += 1000;
+      const fromStored = await h.get(concreteKey, {
+        kind: "APP_PAGE",
+        isRoutePPREnabled: true,
+        isFallback: false,
+      });
+      expect(fromStored).not.toBeNull();
+      expect(fromStored!.lastModified).toBe(-1);
+      expect((fromStored!.value as { html?: string }).html).toBe(
+        "<!DOCTYPE html><html><body>stored v2</body></html>",
+      );
+    });
+
+    it("still returns null for hard-expired empty/non-empty fallback templates and non-PPR pages", async () => {
+      const client = new FakeValkeyClient();
+      let now = 1_000_000;
+      const emptyFallbackKey = getRouteCacheKey("/[locale]/load", owner);
+      const nonEmptyFallbackKey = getRouteCacheKey("/en/catalog/[slug]", owner);
+      const concreteKey = getRouteCacheKey("/en/load", owner);
+      const h = new ValkeyIncrementalCacheHandler({
+        client,
+        buildId: "hard-expired-fallback-null",
+        now: () => now,
+        seedLookup: vi.fn(async (key: string) =>
+          key === emptyFallbackKey
+            ? emptyFallbackSeed
+            : key === nonEmptyFallbackKey
+              ? nonEmptyFallbackSeed
+              : key === concreteKey
+                ? concreteSeed
+                : null,
+        ),
+      });
+
+      await h.revalidateTag("nav");
+      now += 1000;
+
+      // Hard-expired empty fallback template MUST return null (its postponed RDC holds build-time
+      // `"use cache"` entries; exempting hard expiry would replay purged data).
+      expect(
+        await h.get(emptyFallbackKey, {
+          kind: "APP_PAGE",
+          isRoutePPREnabled: true,
+          isFallback: true,
+        }),
+      ).toBeNull();
+      // Hard-expired non-empty fallback template MUST also return null.
+      expect(
+        await h.get(nonEmptyFallbackKey, {
+          kind: "APP_PAGE",
+          isRoutePPREnabled: true,
+          isFallback: true,
+        }),
+      ).toBeNull();
+      // Non-PPR concrete APP_PAGE keeps returning null (zero drift for non-PPR fallback:true).
+      expect(
+        await h.get(concreteKey, {
+          kind: "APP_PAGE",
+          isRoutePPREnabled: false,
+          isFallback: false,
+        }),
+      ).toBeNull();
+    });
+
+    it("keeps soft-stale empty fallback templates SWR-servable while non-empty fallback templates signal stale", async () => {
+      const client = new FakeValkeyClient();
+      let now = 1_000_000;
+      const emptyFallbackKey = getRouteCacheKey("/[locale]/load", owner);
+      const nonEmptyFallbackKey = getRouteCacheKey("/en/catalog/[slug]", owner);
+      const h = new ValkeyIncrementalCacheHandler({
+        client,
+        buildId: "soft-stale-fallback",
+        now: () => now,
+        seedLookup: vi.fn(async (key: string) =>
+          key === emptyFallbackKey
+            ? emptyFallbackSeed
+            : key === nonEmptyFallbackKey
+              ? nonEmptyFallbackSeed
+              : null,
+        ),
+      });
+
+      // Profiled (soft) revalidation: stale = now, expired = now + 600s.
+      await h.revalidateTag("nav", { expire: 600 });
+      now += 1000;
+
+      // Empty fallback template has no numeric revalidate; returning -1 would drive a blocking
+      // fallback render and throw NEXT_STATIC_GEN_BAILOUT. Keep it SWR-servable like `next start`.
+      const emptyGot = await h.get(emptyFallbackKey, {
+        kind: "APP_PAGE",
+        isRoutePPREnabled: true,
+        isFallback: true,
+      });
+      expect(emptyGot).not.toBeNull();
+      expect(emptyGot!.lastModified).toBe(1000);
+
+      // Non-empty fallback template can regenerate at runtime and still signals stale (-1).
+      const nonEmptyGot = await h.get(nonEmptyFallbackKey, {
+        kind: "APP_PAGE",
+        isRoutePPREnabled: true,
+        isFallback: true,
+      });
+      expect(nonEmptyGot).not.toBeNull();
+      expect(nonEmptyGot!.lastModified).toBe(-1);
+    });
+
+    it("leaves dispatch peek/stored/seed/retained reads unchanged for hard-expired concrete PPR pages", async () => {
+      const client = new FakeValkeyClient();
+      let now = 1_000_000;
+      const concreteKey = getRouteCacheKey("/en/load", owner);
+      const h = new ValkeyIncrementalCacheHandler({
+        client,
+        buildId: "peek-reads-unchanged",
+        now: () => now,
+        seedLookup: vi.fn(async (key: string) => (key === concreteKey ? concreteSeed : null)),
+      });
+      await h.set(concreteKey, concreteSeed.value, {
+        tags: ["nav"],
+        cacheControl: { revalidate: false },
+      });
+      now += 1000;
+      await h.revalidateTag("nav");
+      now += 1000;
+
+      const pprCtx = { kind: "APP_PAGE", isRoutePPREnabled: true, isFallback: false };
+      // Dispatch serving reads must NEVER serve expired content.
+      expect(await h.getPeek(concreteKey, pprCtx)).toBeNull();
+      expect(await h.getStored(concreteKey, pprCtx)).toBeNull();
+      expect(await h.getSeed(concreteKey, pprCtx)).toBeNull();
+      // Retained read for stale-if-error still returns the entry.
+      expect(await h.getRetained(concreteKey, pprCtx)).not.toBeNull();
+    });
+
+    it("returns null on hard expiry when request context bypasses the concrete PPR -1 signal (dynamic RSC / Server Action)", async () => {
+      const client = new FakeValkeyClient();
+      let now = 1_000_000;
+      const concreteKey = getRouteCacheKey("/en/load", owner);
+      const h = new ValkeyIncrementalCacheHandler({
+        client,
+        buildId: "bypass-rsc-action",
+        now: () => now,
+        seedLookup: vi.fn(async (key: string) => (key === concreteKey ? concreteSeed : null)),
+      });
+      const pprCtx = { kind: "APP_PAGE", isRoutePPREnabled: true, isFallback: false };
+
+      await h.revalidateTag("nav");
+      now += 1000;
+
+      // Seed path under dynamic-RSC/action context -> null (never -1, so Next 16.5 does not
+      // reuse the expired entry's postponed RDC).
+      const fromSeed = await runWithIncrementalCacheRequestContext(
+        { bypassExpiredConcretePprSignal: true },
+        () => h.get(concreteKey, pprCtx),
+      );
+      expect(fromSeed).toBeNull();
+
+      // Stored path under dynamic-RSC/action context -> null.
+      now += 1000;
+      await h.set(
+        concreteKey,
+        {
+          kind: "APP_PAGE",
+          html: "<!DOCTYPE html><html><body>stored v2</body></html>",
+          postponed: "3681:[2,{}]",
+          headers: {},
+          status: 200,
+        },
+        { tags: ["nav"], cacheControl: { revalidate: false } },
+      );
+      now += 1000;
+      await h.revalidateTag("nav");
+      now += 1000;
+      const fromStored = await runWithIncrementalCacheRequestContext(
+        { bypassExpiredConcretePprSignal: true },
+        () => h.get(concreteKey, pprCtx),
+      );
+      expect(fromStored).toBeNull();
+
+      // Document context (bypass=false) still receives lastModified: -1.
+      const fromDocument = await runWithIncrementalCacheRequestContext(
+        { bypassExpiredConcretePprSignal: false },
+        () => h.get(concreteKey, pprCtx),
+      );
+      expect(fromDocument?.lastModified).toBe(-1);
+    });
+
+    it("restores x-next-cache-tags on non-peek concrete build seeds but keeps peek and empty fallback templates clean", async () => {
+      const client = new FakeValkeyClient();
+      let now = 1_000_000;
+      const concreteKey = getRouteCacheKey("/en/load", owner);
+      const emptyFallbackKey = getRouteCacheKey("/[locale]/load", owner);
+      const h = new ValkeyIncrementalCacheHandler({
+        client,
+        buildId: "seed-tag-header-restore",
+        now: () => now,
+        seedLookup: vi.fn(async (key: string) =>
+          key === concreteKey ? concreteSeed : key === emptyFallbackKey ? emptyFallbackSeed : null,
+        ),
+      });
+
+      const pprCtx = { kind: "APP_PAGE", isRoutePPREnabled: true, isFallback: false };
+      // Non-peek concrete seed carries x-next-cache-tags so a soft-stale retain keeps its tags.
+      const got = await h.get(concreteKey, pprCtx);
+      expect(got).not.toBeNull();
+      expect(
+        (got!.value as { headers?: Record<string, string> }).headers?.["x-next-cache-tags"],
+      ).toBe(concreteSeed.tags.join(","));
+
+      // Soft-stale retain via set() preserves the restored tags in Valkey.
+      await h.revalidateTag("nav", { expire: 600 });
+      now += 1000;
+      const softStale = await h.get(concreteKey, pprCtx);
+      expect(softStale?.lastModified).toBe(-1);
+      await h.set(concreteKey, softStale!.value as Record<string, unknown>, {
+        cacheControl: { revalidate: 3 },
+      });
+      const storedRaw = client.strings.get(`k8s:seed-tag-header-restore:inc:${concreteKey}`);
+      expect(storedRaw).toBeDefined();
+      expect(JSON.parse(storedRaw!).tags).toEqual(concreteSeed.tags);
+
+      // Peek reads must NOT leak x-next-cache-tags onto serving headers.
+      const peeked = await h.getSeed(concreteKey, pprCtx);
+      expect(
+        (peeked?.value as { headers?: Record<string, string> } | undefined)?.headers?.[
+          "x-next-cache-tags"
+        ],
+      ).toBeUndefined();
+
+      // Empty fallback shells omit x-next-cache-tags so Next's in-process tagsManifest does not
+      // override the soft-stale empty-template carve-out and trigger a background BAILOUT.
+      const fallbackGot = await h.get(emptyFallbackKey, {
+        kind: "APP_PAGE",
+        isRoutePPREnabled: true,
+        isFallback: true,
+      });
+      expect(
+        (fallbackGot?.value as { headers?: Record<string, string> } | undefined)?.headers?.[
+          "x-next-cache-tags"
+        ],
+      ).toBeUndefined();
+    });
+
+    it("skips set() when Next tries to retain a value returned with -1 due to hard tag expiry", async () => {
+      const client = new FakeValkeyClient();
+      let now = 1_000_000;
+      const concreteKey = getRouteCacheKey("/en/load", owner);
+      const entryKey = `k8s:skip-hard-expired-retain:inc:${concreteKey}`;
+      const h = new ValkeyIncrementalCacheHandler({
+        client,
+        buildId: "skip-hard-expired-retain",
+        now: () => now,
+        seedLookup: vi.fn(async (key: string) => (key === concreteKey ? concreteSeed : null)),
+      });
+      const pprCtx = { kind: "APP_PAGE", isRoutePPREnabled: true, isFallback: false };
+
+      // 1. Seed path: hard-expire -> get() returns -1 -> retain set() with same value is skipped.
+      await h.revalidateTag("nav");
+      now += 1000;
+      const expiredSeed = await h.get(concreteKey, pprCtx);
+      expect(expiredSeed?.lastModified).toBe(-1);
+      await h.set(concreteKey, expiredSeed!.value as Record<string, unknown>, {
+        cacheControl: { revalidate: 3 },
+      });
+      expect(client.strings.has(entryKey)).toBe(false);
+
+      // 2. Stored path: store fresh entry -> hard-expire -> get() returns -1 -> retain set() is
+      //    skipped, preserving the old expired lastModified so the next request still retries.
+      now += 1000;
+      await h.set(
+        concreteKey,
+        {
+          kind: "APP_PAGE",
+          html: "<!DOCTYPE html><html><body>stored v2</body></html>",
+          postponed: "3681:[2,{}]",
+          headers: { "x-next-cache-tags": "nav" },
+          status: 200,
+        },
+        { cacheControl: { revalidate: false } },
+      );
+      const storedBefore = client.strings.get(entryKey)!;
+      now += 1000;
+      await h.revalidateTag("nav");
+      now += 1000;
+      const expiredStored = await h.get(concreteKey, pprCtx);
+      expect(expiredStored?.lastModified).toBe(-1);
+      now += 1000;
+      await h.set(concreteKey, expiredStored!.value as Record<string, unknown>, {
+        cacheControl: { revalidate: 3 },
+      });
+      expect(client.strings.get(entryKey)).toBe(storedBefore);
+
+      // 3. A genuinely fresh regeneration (new object reference) still writes normally.
+      now += 1000;
+      await h.set(
+        concreteKey,
+        {
+          kind: "APP_PAGE",
+          html: "<!DOCTYPE html><html><body>stored v3</body></html>",
+          postponed: "3681:[3,{}]",
+          headers: { "x-next-cache-tags": "nav" },
+          status: 200,
+        },
+        { cacheControl: { revalidate: false } },
+      );
+      expect(JSON.parse(client.strings.get(entryKey)!).value.html).toBe(
+        "<!DOCTYPE html><html><body>stored v3</body></html>",
+      );
+    });
+  });
 });

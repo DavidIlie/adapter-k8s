@@ -1,10 +1,15 @@
 import { createServer, type Server } from "node:http";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rename, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createRetentionReader, signRetention, type RetainedBuild } from "../../src/retention.js";
+import {
+  createRetentionReader,
+  RETENTION_MAX_BYTES,
+  signRetention,
+  type RetainedBuild,
+} from "../../src/retention.js";
 import { proxyRetainedBuild } from "../../src/pool-server/retention.js";
 
 const action = "a".repeat(40);
@@ -188,5 +193,126 @@ describe("retained build HTTP boundary", () => {
     });
     expect(response.status).toBe(404);
     expect(facts().invocations).toBe(0);
+  });
+});
+
+describe("createRetentionReader stat/byte caching and fail-closed reload", () => {
+  function signedContent(assets: string[], secret = "test-secret", tamper = false) {
+    const common = {
+      defaultPool: "default",
+      pools: ["default"],
+      gracePeriodSeconds: 300,
+      actions: [action],
+      origin: "http://127.0.0.1:3999",
+      expiresAt: Date.now() + 60_000,
+    };
+    const builds: RetainedBuild[] = [
+      { ...common, buildId: "new", deploymentId: "new", assets: [] },
+      { ...common, buildId: "old", deploymentId: "old", assets },
+    ];
+    const signed = signRetention(builds, secret);
+    if (tamper) signed.payload = signed.payload.replace('"buildId":"old"', '"buildId":"evil"');
+    return JSON.stringify({ new: signed });
+  }
+
+  it("skips re-parse when stat metadata is unchanged and when mtime changes with identical bytes", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "retention-cache-"));
+    dirs.push(root);
+    const file = path.join(root, "index.json");
+    const asset = "/_next/static/immutable/chunks/old.js";
+    await writeFile(file, signedContent([asset]));
+
+    const parseSpy = vi.spyOn(JSON, "parse");
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+
+    const read = createRetentionReader({ file, secret: "test-secret", buildId: "new" });
+    const url = new URL(`http://local${asset}`);
+
+    // Initial load parses outer JSON + inner signed payload (2 calls).
+    expect((await read(url, "GET"))?.buildId).toBe("old");
+    expect(parseSpy).toHaveBeenCalledTimes(2);
+
+    // Advance past the 250ms refresh window with untouched file: zero re-parses.
+    now += 500;
+    expect((await read(url, "GET"))?.buildId).toBe("old");
+    expect(parseSpy).toHaveBeenCalledTimes(2);
+
+    // Touch mtime without changing file bytes: stat changes, byte compare matches, zero re-parses.
+    const bumped = new Date(now + 10_000);
+    await utimes(file, bumped, bumped);
+    now += 500;
+    expect((await read(url, "GET"))?.buildId).toBe("old");
+    expect(parseSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("detects kubelet-style atomic symlink swaps and picks up new assets", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "retention-symlink-"));
+    dirs.push(root);
+    const v1 = path.join(root, "v1.json");
+    const v2 = path.join(root, "v2.json");
+    const link = path.join(root, "index.json");
+    const asset1 = "/_next/static/immutable/chunks/v1.js";
+    const asset2 = "/_next/static/immutable/chunks/v2.js";
+    await writeFile(v1, signedContent([asset1]));
+    await writeFile(v2, signedContent([asset2]));
+    await symlink(v1, link);
+
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const read = createRetentionReader({ file: link, secret: "test-secret", buildId: "new" });
+
+    expect((await read(new URL(`http://local${asset1}`), "GET"))?.buildId).toBe("old");
+    expect(await read(new URL(`http://local${asset2}`), "GET")).toBeUndefined();
+
+    // Atomic symlink replacement (how kubelet projects ConfigMap updates).
+    const tmpLink = path.join(root, "index.json.next");
+    await symlink(v2, tmpLink);
+    await rename(tmpLink, link);
+    now += 500;
+
+    expect(await read(new URL(`http://local${asset1}`), "GET")).toBeUndefined();
+    expect((await read(new URL(`http://local${asset2}`), "GET"))?.buildId).toBe("old");
+  });
+
+  it("fails closed immediately when a previously valid file is tampered, oversized, or deleted", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "retention-failclosed-"));
+    dirs.push(root);
+    const file = path.join(root, "index.json");
+    const asset = "/_next/static/immutable/chunks/old.js";
+    await writeFile(file, signedContent([asset]));
+
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const read = createRetentionReader({ file, secret: "test-secret", buildId: "new" });
+    const url = new URL(`http://local${asset}`);
+
+    expect((await read(url, "GET"))?.buildId).toBe("old");
+
+    // 1. Tamper in place -> must fail closed on next refresh.
+    await writeFile(file, signedContent([asset], "test-secret", true));
+    now += 500;
+    expect(await read(url, "GET")).toBeUndefined();
+
+    // 2. Restore valid -> recovers cleanly.
+    await writeFile(file, signedContent([asset]));
+    now += 500;
+    expect((await read(url, "GET"))?.buildId).toBe("old");
+
+    // 3. Oversized file -> must fail closed without parsing.
+    const parseSpy = vi.spyOn(JSON, "parse");
+    await writeFile(file, " ".repeat(RETENTION_MAX_BYTES + 1));
+    now += 500;
+    expect(await read(url, "GET")).toBeUndefined();
+    expect(parseSpy).not.toHaveBeenCalled();
+
+    // 4. Restore valid, then delete -> fails closed on ENOENT.
+    await writeFile(file, signedContent([asset]));
+    now += 500;
+    expect((await read(url, "GET"))?.buildId).toBe("old");
+
+    await unlink(file);
+    now += 500;
+    expect(await read(url, "GET")).toBeUndefined();
   });
 });

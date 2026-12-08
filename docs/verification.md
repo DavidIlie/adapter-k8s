@@ -4,26 +4,31 @@ The package is unpublished and experimental. The ledger below is the release cla
 the named profile and version were exercised, not that every conformant controller or managed
 Kubernetes product inherits the result.
 
-| Status                  | Profile or capability                           | Evidence                                                                                                           | Boundary                                                                                                                      |
-| ----------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
-| Release-candidate pass  | Next.js pool runtime                            | 2026-08-27, adapter `70a1c94`, upstream `v16.3.0-canary.97`: 3,441 passed / 0 failed across 1,082 suites           | Pool-local routing only; one suite redeployed after a transient host-port collision; this does not prove the cluster topology |
-| Release-candidate pass  | Unit, schema, audit, build, and packed package  | 2026-08-27, adapter `70a1c94`: `npm run release:check` passed; 3,241 unit tests passed / 8 skipped                 | Docker-gated skips do not replace live controller or cluster verification                                                     |
-| Release-candidate pass  | Two-replica k3d release smoke                   | 2026-08-28, upstream `v16.3.0-canary.97`: the cache/PPR/routing smoke described below passed its substantive cases | A selected release smoke, not the complete 1,082-suite cluster run                                                            |
-| Historical partial pass | Full k3d legacy-provider topology               | 2026-08-04, upstream `v16.3.0-canary.97`: about 4,438 passed / 27 failed                                           | Adapter commit was not recorded; this predates direct target-composition coverage and retains the other gaps below            |
-| Historical live receipt | GKE traffic-extension deployment                | Recorded 2026-07-29: 26-check deploy → rollback → roll-forward with CDN, cache, routing, and multiple replicas     | Tested artifact SHA and cluster/GKE versions were not recorded; this is not a per-commit release gate                         |
-| Historical live receipt | Generic Envoy Gateway                           | Recorded 2026-07-29: k3s 1.30.6 and Scaleway Kubernetes 1.36.1, arm64, Cilium, Envoy Gateway 1.5.4                 | Tested artifact SHA was not recorded; does not imply another Gateway controller supports native ext_proc routing              |
-| Schema-tested           | Portable Ingress, generic Envoy, and GKE charts | 2026-08-27: `npm run test:schema` with pinned Helm, kubeconform, and Kubernetes schemas                            | Gateway API, Envoy, and GKE CRDs are named explicit skips; their controllers/live API servers remain the authority            |
-| Untested                | ingress-nginx controller matrix                 | The portable `Ingress` object is schema-tested                                                                     | Supported as exposure plus pool-local routing, not as a native routing adapter                                                |
-| Transport-tested        | Experimental WebSocket `upgradeHandler`         | Real-socket unit and Docker-gated rollout coverage                                                                 | No stable public Next API or upstream framework fixture yet                                                                   |
-| Deferred                | AWS/EKS components                              | Provider-neutral cluster, registry, exposure, routing, and resource seams exist                                    | No AWS provisioning, IAM, load-balancer, registry, or live-cluster support is shipped or claimed                              |
-| Deferred                | Vercel/BYOC proxy origin                        | `RoutingOrigin` is discriminated for a future non-Service origin                                                   | 0.1 accepts Kubernetes Service origins only; no incremental-migration proxy is implemented                                    |
-| Unverified              | Performance and broad cluster compatibility     | None                                                                                                               | No published load tests, benchmarks, or “all Kubernetes” claim                                                                |
+| Status                  | Profile or capability                           | Evidence                                                                                                                                                                                                                                                                                                                | Boundary                                                                                                                                                                                                                                      |
+| ----------------------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Release-candidate pass  | Next.js pool runtime (16.4 / 16.5)              | 2026-12-05, full runs at adapter `b1891f2`: `v16.4.5` 881 passed / 314 skipped / 0 failed and `v16.5.0` 950 passed / 324 skipped / 1 failed (`compression`, the pool-only sidecar gap); `v16.3.0-canary.97` re-run at the same commit: 1,013 passed / 66 skipped / 1 failed (`prerender-native-module`, host toolchain) | Pool-only topology evidence only (does not prove Envoy/ext_proc/Valkey cluster topology); only patches `16.4.5` and `16.5.0` were run, so `16.4.0`–`16.4.4` and later `16.5.x` patches are inside the tested range without a run of their own |
+| Release-candidate pass  | Next.js pool runtime (16.3 canary)              | 2026-08-27, adapter `70a1c94`, upstream `v16.3.0-canary.97`: 3,441 passed / 0 failed across 1,082 suites                                                                                                                                                                                                                | Pool-local routing only; one suite redeployed after a transient host-port collision; this does not prove the cluster topology                                                                                                                 |
+| Release-candidate pass  | Unit, schema, audit, build, and packed package  | 2026-08-27, adapter `70a1c94`: `npm run release:check` passed; 3,241 unit tests passed / 8 skipped                                                                                                                                                                                                                      | Docker-gated skips do not replace live controller or cluster verification                                                                                                                                                                     |
+| Release-candidate pass  | Two-replica k3d release smoke                   | 2026-08-28, upstream `v16.3.0-canary.97`: the cache/PPR/routing smoke described below passed its substantive cases                                                                                                                                                                                                      | A selected release smoke, not the complete 1,082-suite cluster run                                                                                                                                                                            |
+| Historical partial pass | Full k3d legacy-provider topology               | 2026-08-04, upstream `v16.3.0-canary.97`: about 4,438 passed / 27 failed                                                                                                                                                                                                                                                | Adapter commit was not recorded; this predates direct target-composition coverage and retains the other gaps below                                                                                                                            |
+| Historical live receipt | GKE traffic-extension deployment                | Recorded 2026-07-29: 26-check deploy → rollback → roll-forward with CDN, cache, routing, and multiple replicas                                                                                                                                                                                                          | Tested artifact SHA and cluster/GKE versions were not recorded; this is not a per-commit release gate                                                                                                                                         |
+| Historical live receipt | Generic Envoy Gateway                           | Recorded 2026-07-29: k3s 1.30.6 and Scaleway Kubernetes 1.36.1, arm64, Cilium, Envoy Gateway 1.5.4                                                                                                                                                                                                                      | Tested artifact SHA was not recorded; does not imply another Gateway controller supports native ext_proc routing                                                                                                                              |
+| Schema-tested           | Portable Ingress, generic Envoy, and GKE charts | 2026-08-27: `npm run test:schema` with pinned Helm, kubeconform, and Kubernetes schemas                                                                                                                                                                                                                                 | Gateway API, Envoy, and GKE CRDs are named explicit skips; their controllers/live API servers remain the authority                                                                                                                            |
+| Untested                | ingress-nginx controller matrix                 | The portable `Ingress` object is schema-tested                                                                                                                                                                                                                                                                          | Supported as exposure plus pool-local routing, not as a native routing adapter                                                                                                                                                                |
+| Transport-tested        | Experimental WebSocket `upgradeHandler`         | Real-socket unit and Docker-gated rollout coverage                                                                                                                                                                                                                                                                      | No stable public Next API or upstream framework fixture yet                                                                                                                                                                                   |
+| Deferred                | AWS/EKS components                              | Provider-neutral cluster, registry, exposure, routing, and resource seams exist                                                                                                                                                                                                                                         | No AWS provisioning, IAM, load-balancer, registry, or live-cluster support is shipped or claimed                                                                                                                                              |
+| Deferred                | Vercel/BYOC proxy origin                        | `RoutingOrigin` is discriminated for a future non-Service origin                                                                                                                                                                                                                                                        | 0.1 accepts Kubernetes Service origins only; no incremental-migration proxy is implemented                                                                                                                                                    |
+| Unverified              | Performance and broad cluster compatibility     | None                                                                                                                                                                                                                                                                                                                    | No published load tests, benchmarks, or “all Kubernetes” claim                                                                                                                                                                                |
 
-Node support has two distinct gates: Node 20.16 is the minimum build/CLI host because the cache
-bundle uses `process.getBuiltinModule`; Node 24 is the pool/routing runtime floor because the
-generated manifest uses inline regular-expression modifier groups. CI typechecks, builds, and
-loads the CLI on 20.16, while the complete runtime unit suite stays on Node 24. Emitted images pin
-Node 24.
+Node support has two distinct gates: Node 20.16 on Node 20 or Node 22.3 on Node 22+ is the
+minimum build/CLI host (`engines`) because the build and CLI never run the router or compile
+`(?i:…)` route regexes (the cache bundle only needs `process.getBuiltinModule`); Node >= 24.12.0
+is the pool/routing serving runtime floor (and the requirement for `emulate` and the e2e harness)
+because generated manifests use scoped `(?i:…)` modifiers (SyntaxError on Node <= 22) and Node 24
+releases before 24.12.0 have a V8 regexp interpreter bug where the first interpreted run can miss
+case-insensitive matches. CI typechecks, builds, and loads the CLI on 20.16, while the complete
+runtime unit suite stays on Node 24. Emitted images track `node:24-slim` so security patches keep
+flowing, and both serving runtimes run a boot-time `(?i:…)` self-test.
 
 The remaining sections preserve the available historical receipts and explain what each layer cannot observe.
 Kubernetes 1.33 is a technical schema floor, not a security-lifecycle claim: upstream ended support
@@ -80,6 +85,66 @@ reproduce:      NEXT_TEST_CONCURRENCY=4 npm run test:e2e -- "" v16.3.0-canary.97
 One suite redeployed after a concurrent host-port collision (`EADDRINUSE`) and then passed; no
 assertion needed a retry. The two client-navigation timing races in the July receipt
 (`i18n-support-same-page-hash-change`, `rewrites-manual-href-as`) both passed on their first attempt.
+
+**Next.js 16.4 / 16.5 pool-topology receipts (2026-12-05).** Full deploy-mode runs on the pool-only
+topology (Node 24.18.1, `NEXT_TEST_CONCURRENCY=4`, retries 1), all three at adapter `b1891f2`:
+
+```text
+Next.js:        v16.4.5 (4e5335a0)
+adapter-k8s:    b1891f2
+run date:       2026-12-05
+full run:       881 passed / 314 skipped / 0 failed (1,195 suites; 4,201 tests passed)
+retried:        vary-params-base-dynamic, rewrites-manual-href-as (passed on retry 1)
+reproduce:      NEXT_TEST_CONCURRENCY=4 bash scripts/e2e-local.sh "" v16.4.5
+```
+
+```text
+Next.js:        v16.5.0 (62f94d4a)
+adapter-k8s:    b1891f2
+run date:       2026-12-05
+full run:       950 passed / 324 skipped / 1 failed (compression; 1,275 suites; 4,784 tests passed)
+retried:        next-image-events, i18n-support-same-page-hash-change (passed on retry 1)
+reproduce:      NEXT_TEST_CONCURRENCY=4 bash scripts/e2e-local.sh "" v16.5.0
+```
+
+```text
+Next.js:        v16.3.0-canary.97 (367e5215)
+adapter-k8s:    b1891f2
+run date:       2026-12-05
+full run:       1,013 passed / 66 skipped / 1 failed (prerender-native-module; 1,080 suites)
+retried:        none
+reproduce:      NEXT_TEST_CONCURRENCY=4 bash scripts/e2e-local.sh "" v16.3.0-canary.97
+```
+
+On 16.3 canary, 389 of the passing suites are upstream `skipDeployment` placeholders (`should skip
+next deploy`) that never deploy; 16.4 removed that flag from many suites, which is why the 16.4/16.5
+runs report them as skipped or run them for real.
+
+`proxy-prefix-rewrite-prefetch-loop`, the one adapter failure of the earlier `2087779` run (RSC
+requests behind a same-origin middleware rewrite got no `invokePath`), passes on its first attempt on
+16.4.5 and 16.5.0, and 10 of 10 times on each at concurrency 1.
+
+Suites that needed a retry are browser-timing flakes. Rates are repeats at concurrency 1 with
+retries 0; the first three and the i18n suite were measured one tip earlier (`37b6f09`, whose full
+runs gave the same totals on 16.4.5 and 16.5.0 and retried `cached-navigations-root-params`,
+`third-parties/basic`, `next-image-events` and the i18n suite):
+
+- `cached-navigations-root-params` (16.4.5): 2 of 10 through the adapter and 8 of 15 under plain
+  `next start` with no adapter (`pnpm test-start-turbo`), so it is an upstream race; 0 of 10 on 16.5.0.
+- `third-parties/basic` "renders GTM" (16.5.0): 1 of 10; it waits 3 s for the live
+  `googletagmanager.com` script.
+- `next-image-events` (measured on 16.3 canary; also retried on 16.5.0): 1 of 10; it counts console errors from image
+  requests the test aborts in the browser.
+- `rewrites-manual-href-as` (16.4.5): 2 of 24 at `b1891f2`, 0 of 12 at the previous tip; it asserts
+  `#modal` straight after a click with no wait (the client-navigation race from the July receipt).
+- `i18n-support-same-page-hash-change` and `vary-params-base-dynamic`: failed once at concurrency 4
+  only (0 of 10 and 0 of 8 at concurrency 1).
+
+**Caveats:** these receipts are **pool-only topology evidence** (the local harness runs
+the pool server alone without Envoy, ext_proc, or Valkey, which is also why `compression` fails
+on 16.5.0—see Known coverage gaps below), and **only patches `16.4.5` and `16.5.0`** were run
+(earlier 16.4.x patches were not separately exercised). Full cluster-topology runs have not yet been
+repeated on 16.4/16.5.
 
 **Full cluster topology** — the same suite through the production request path: Envoy
 Gateway → ext_proc routing service → pool, with a shared Valkey incremental cache, deployed
@@ -254,6 +319,61 @@ The specific behaviors the architecture exists to get right, each confirmed agai
   failures it re-ran, including the 60-case partial-fallback matrix. The replica-local fixture
   assertions are documented above. The old table remains a historical receipt until another
   complete 1,082-suite cluster run replaces it.
+- **Two Next.js deploy-mode cases diverge on client-router navigation assertions.** The pages
+  render correctly; both cases differ only on whether an extra client-router request is expected.
+  - `segment-cache/cached-navigations`, "caches a fully static on-demand param for repeated
+    navigations" (16.4.5 and 16.5), diverges from Vercel: the first client navigation to a param that was not prerendered at build time
+    is rendered on request, as `next start` does. Vercel answers it with a static prerender, which
+    the client router keeps for later visits. Here the client requests the page again on the next
+    navigation, which is served from the cache (`x-nextjs-cache: HIT`).
+  - `metadata-streaming-cache-components-wildcard-bots`, "reuses cached segment prefetches when
+    every user agent requires blocking metadata" (new in 16.5), matches Vercel's deploy contract
+    and diverges only from `next start`: Next.js emits `.segment.rsc` prerender outputs with
+    `bypassFor: undefined`, `x-next-prelude-metadata` stripped, and `x-nextjs-postponed: 2`, so
+    both Vercel and this adapter serve cached partial PPR segments even under
+    `htmlLimitedBots: /.*/`, reusing the cached layout segment on click and fetching only the
+    dynamic hole (`SuspendedComponent` via `?_rsc=`). By contrast, `next start` sets
+    `shouldForceDynamicPPRRender` even on segment prefetches, dynamically rendering the full page
+    during prefetch so navigation makes no request. Upstream branches its `act()` assertion on
+    `conditions.vercel` (`NEXT_TEST_DEPLOY_TARGET_VERCEL=1`) instead of `isNextDeploy`, routing
+    non-Vercel deploy adapters into `next start`'s `'no-requests'` expectation.
+- **Mixed-build edge/pool window before cutover (by design; middleware side effects can double).**
+  Because the routing tier begins its in-place rollout when `helm upgrade` / sync applies the
+  chart (before the rollout wait starts and before pool Service selectors switch at cutover), build
+  B's middleware runs at the edge in front of build A's pools as soon as the first incoming routing
+  pod becomes Ready—covering the remainder of the routing rollout (up to the 1,800-second ceiling),
+  the readiness and warm-up gates, and GKE's NEG warm-up overlap (at least 30 seconds, up to 5
+  minutes). Per-build dispatch Secrets guarantee build A's pools reject build B's proof and re-run
+  build A's middleware locally—so middleware is never bypassed—but build B's early responses
+  (redirects, auth denials) become visible before pool cutover, and pass-through requests execute
+  both builds' middleware, which can double non-idempotent side effects (rate-limit counters,
+  analytics/audit beacons, external writes, and cookie/header mutations). Unit tests verify
+  per-build proof rejection and local fallback, but no live-cluster suite currently exercises
+  mixed-build middleware semantics across this pre-cutover window. See
+  [Mixed-build window during rollout](./lifecycle.md#mixed-build-window-during-rollout).
+- **The forwarded-host trust boundary is not yet verified on GKE.** It was verified on k3d
+  through Envoy Gateway (December 2026), with the upstream Server Action suites passing on Next
+  16.5 and 16.3. The live checks covered: trusted dispatch with no proof rejections, a
+  comma-bearing `Host` answered 400 at both tiers, the private-origin listener bound to
+  `127.0.0.1` only, forwarded Server Actions across pools with the compression sidecar on and
+  off, and a forwarded request across a retention hop in both directions. The GKE/GXLB half has
+  not run. That half covers: that the traffic-extension callout delivers the request without
+  any `X-Forwarded-*` mutation, what GXLB does with a client `x-forwarded-host` and a
+  comma-bearing `Host`, and the `x-forwarded-proto` overwrite question noted in
+  `PROOF_COVERED_CONTEXT_HEADERS`. Run those before relying on the boundary behind a Google load
+  balancer.
+- **Never-visited params of blocking-template `partialPrefetching` routes return 500 after a hard
+  template-tag invalidation (upstream Next.js bug).** With `cacheComponents: true` and
+  `partialPrefetching: true`, routes whose dynamic layout awaits `params` outside `<Suspense>` emit
+  an empty blocking fallback template (`fallback: null`). Concrete prerendered or previously visited
+  params recover cleanly with fresh 200 responses after `revalidateTag(..., { expire: 0 })` or
+  `revalidatePath('/', 'layout')`. However, for a never-visited param after a hard invalidation of
+  a template tag, Next's `app-page-runtime` omits `allowEmptyStaticShell` on the fallback render
+  (`NEXT_STATIC_GEN_BAILOUT`), so document requests to that param return 500 until the next deploy
+  or until a client navigation materializes the concrete entry. This matches `next start`.
+- **HTTP trailers are not forwarded.** A route that sets response trailers gets them from `next
+  start`, but the pool relays neither the `Trailer` announcement nor the trailer fields from its
+  internal loopback hop. No adapter-supported Next.js API emits trailers today.
 - **Performance is unverified.** No load testing, no throughput tuning, no published benchmarks. This is the "operational hardening" the README's status refers to.
 - **The generic provider is younger** than the GKE one and has correspondingly less real-world exposure, though it passes the same unit suite and its live verification covered the full request path.
 - **Portable rollout continuity is data-plane tested, not yet cluster-rollout verified.** A
@@ -269,10 +389,21 @@ The specific behaviors the architecture exists to get right, each confirmed agai
   `NextResponse.upgrade()` API and its upstream e2e fixture are still experimental/unpublished;
   that suite must pass against the exact Next branch before this support is called framework
   verified.
+- **Response compression is not exercised by the pool-only e2e topology.** The adapter sets
+  `compress: false` and compresses in the Envoy sidecar (see `docs/configuration.md`), which the
+  pool-only harness does not run, so upstream `compression/compression.test.ts` fails there
+  with no `content-encoding` (all 5 cases, 10 of 10 repeats on Next 16.5.0, December 2026). It is
+  deliberately not manifest-skipped, because the cluster topology runs the sidecar and should
+  pass it.
+- **`prerender-native-module` on Next 16.3 canary fixtures needs a native toolchain.** The
+  fixture pins `sqlite3@5.0.2`, whose prebuilt download returns 403 for darwin-arm64 on Node 24;
+  the source fallback needs `python` on PATH. It fails during fixture install, before the
+  adapter runs. The Next 16.4+ fixtures use other dependencies and pass.
 
 ## Reproducing
 
 - Unit suite: `npm test`
+- Routing engine parity corpus (also part of `npm test`): `npx vitest run tests/routing-parity-corpus.test.ts`
 - Native Kubernetes chart schemas: `npm run test:schema`
 - Upstream Next.js e2e (pool topology): `NEXT_TEST_CONCURRENCY=4 bash scripts/e2e-local.sh "" v16.3.0-canary.97`—expect ~17 minutes
 - Upstream Next.js e2e (full cluster topology): `bash scripts/e2e-k3d-bootstrap.sh` once, then `bash scripts/e2e-lanes.sh 6 24`—expect 3–4.5 hours; `bash scripts/e2e-smoke.sh` runs the ~32-suite sensitive subset in ~35 minutes
@@ -307,7 +438,7 @@ switch the serving build while a tab stays open. Both A-to-B promotion and B-to-
 rollback run even if one direction fails. It also checks current-build Server Actions
 as a control. No cluster credentials or deployment are needed.
 
-Use Node 24 and a Chromium installation. Set `CHROMIUM_PATH` if the binary is not
+Use Node >= 24.12.0 and a Chromium installation. Set `CHROMIUM_PATH` if the binary is not
 `/usr/bin/chromium`. Dependency installation needs registry access. The command fails
 when continuity breaks; it is separate from the hermetic unit suite and currently
 reports the known failures above. Browser caching is disabled to exercise cold asset

@@ -2,8 +2,14 @@
 import { handOffStaticAsset } from "./middle-cache.js";
 import { createRetentionReader } from "../retention.js";
 import { proxyRetainedBuild } from "./retention.js";
-import { createReadStream, readFileSync, existsSync, realpathSync, statSync } from "node:fs";
-import { pipeline } from "node:stream";
+import {
+  accessSync,
+  constants as fsConstants,
+  readFileSync,
+  existsSync,
+  realpathSync,
+} from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import { isIP } from "node:net";
@@ -13,6 +19,7 @@ import { pathToFileURL } from "node:url";
 import type { PoolManifest, RoutingManifest, StaticAssetEntry } from "../types.js";
 import {
   assertSupportedNextVersion,
+  assertSupportedNodeVersion,
   SUPPORTED_NEXT_RELEASE_LINE,
 } from "../next-runtime/version.js";
 import {
@@ -42,8 +49,9 @@ import {
   assertValidRoutingManifest,
 } from "../routing-common.js";
 import { resolveNextDistDir } from "../next-runtime/dist-dir.js";
+import { fallbackIncrementalCacheOptions } from "../next-runtime/incremental-cache-options.js";
+import { resolveRouteCacheKey } from "../next-runtime/route-cache-key.js";
 import { createHandlerLoader } from "./handler-loader.js";
-import { collectPublicPathnames } from "./public-files.js";
 import { restoreFetchCacheSeed } from "./fetch-cache-seed.js";
 import { cdnCacheTag } from "../cdn-tags.js";
 import {
@@ -60,7 +68,7 @@ import {
   isVerifiedPreviewRequest,
   mergeResolvedHeadersIntoHeadersArg,
   REQUEST_HEAD_TIMEOUT_MS,
-  validatedForwardedProtocol,
+  requestPublicAuthority,
 } from "./dispatch.js";
 import {
   parseDispatchDeadline,
@@ -72,11 +80,23 @@ import {
 import { nextStaticAssetHeaders } from "../static-asset-headers.js";
 import { createStaticAssetIndex } from "./static-asset-index.js";
 import {
-  ifNoneMatchMatches,
-  STATIC_STREAM_THRESHOLD_BYTES,
-  staticAssetEtagForFile,
-} from "./http-cache.js";
-import { decodePublicPathname } from "./public-files.js";
+  buildPublicRoutingPathnames,
+  buildStartupFileIndex,
+  canonicalPublicUrlPathname,
+  createSmallFileCache,
+  DEFAULT_STATIC_CACHE_MAX_BYTES,
+  DEFAULT_STATIC_CACHE_MAX_FILE_BYTES,
+  extractDefaultLocales,
+  lookupStaticFile,
+  buildListedFileIndex,
+  resolveLexicallyWithinRoot,
+  resolvePublicFileEntry,
+  resolveWithinRootAsync,
+  serveIndexedFile,
+  type PublicFileLookupOptions,
+  type SmallFileCache,
+  type StartupFileIndex,
+} from "./static-file-index.js";
 import {
   createImageOptimizer,
   imageVariantKey,
@@ -370,20 +390,31 @@ function methodNotAllowed(res: ServerResponse): void {
 // of a 404. It applies the SAME resolved-header merge dispatch would have, then stamps
 // the CDN cache tag from the EFFECTIVE cache-control (mutable cacheable ⇒ tagged,
 // uncacheable ⇒ never — the final-Cache-Control rule).
-function servePublicFileFromDisk(
+//
+// lookup uses the startup-indexed `publicFileIndex` as the sole
+// source of truth (zero sync fs on the request path, strictly case-sensitive filename match
+// so case-variant URLs cannot bypass middleware on case-insensitive filesystems, symlink
+// containment verified at boot, and Next 16.5 basePath + default-locale prefix stripping).
+// Small files serve from the bounded in-memory LRU cache; larger files use async stat + stream.
+async function servePublicFileFromDisk(
   req: IncomingMessage,
   res: ServerResponse,
   requestPathname: string,
   resolvedHeaders: Headers | undefined,
   buildId: string,
-): boolean {
-  const decodedPathname = decodePublicPathname(requestPathname);
-  const publicFile = decodedPathname
-    ? resolveWithinRoot(path.join(process.cwd(), "public"), decodedPathname)
-    : null;
-  if (!publicFile || !existsSync(publicFile) || statSync(publicFile).isDirectory()) {
+  publicFileIndex: StartupFileIndex,
+  smallFileCache: SmallFileCache,
+  lookupOptions: PublicFileLookupOptions,
+  onBeforeServe?: () => void,
+): Promise<boolean> {
+  const entry = resolvePublicFileEntry(publicFileIndex, requestPathname, lookupOptions);
+  if (!entry) {
     return false;
   }
+  // N3: a matched public/ file is a plain static asset, not a draft render. Clear any active
+  // draft-mode no-store override right before headers are written (even if the file was reached
+  // via a rewrite from a non-public pathname).
+  onBeforeServe?.();
   // N31: GET/HEAD only, and the existence check comes FIRST so a write to a path with no public
   // file still falls through to routing (which is `next start`'s ordering: it 405s only once the
   // static output matched). Measured on `next start`: POST/PUT/DELETE on a public file → 405 with
@@ -393,57 +424,31 @@ function servePublicFileFromDisk(
     methodNotAllowed(res);
     return true;
   }
-  // S14: hash once per file per process, and only read the bytes when the digest is not
-  // already known — a conditional request (which these `max-age=0, must-revalidate` responses
-  // invite on essentially every client request) then costs a stat, not a full read plus a full
-  // SHA-1 of the body.
-  const publicStat = statSync(publicFile);
-  const etag = staticAssetEtagForFile(publicFile, publicStat, () => readFileSync(publicFile));
-  let responseHeaders: Record<string, string | string[]> = {
-    "content-type": getContentType(decodedPathname!),
-    // N31: `next start` serves a public/ file `public, max-age=0` (measured), NOT a positive
-    // max-age: these files change across deploys at the SAME url, so a browser copy with an
-    // hour of freshness survives a cutover and no cache-tag invalidation can reach it (a
-    // browser cache has no tags). `must-revalidate` is added on top so a shared cache cannot
-    // serve it stale either; the ETag below makes each revalidation a 304. Keep this in step
-    // with the manifest default in emit/static-assets.ts — the manifest is the canonical path
-    // for public files and this disk serve is only the last resort for one it missed.
-    "cache-control": "public, max-age=0, must-revalidate",
-    etag,
-  };
-  if (resolvedHeaders) {
-    responseHeaders = mergeResolvedHeadersIntoHeadersArg(
-      resolvedHeaders,
-      responseHeaders,
-    ) as Record<string, string | string[]>;
-  }
-  Object.assign(
-    responseHeaders,
-    cdnCacheTag(String(responseHeaders["cache-control"] ?? ""), buildId),
-  );
-  const effectiveEtag = String(responseHeaders["etag"] ?? etag);
-  if (ifNoneMatchMatches(req.headers["if-none-match"], effectiveEtag)) {
-    res.writeHead(304, responseHeaders);
-    res.end();
-    return true;
-  }
-  // N31: Content-Length is REQUIRED for HEAD — see the same fix at the `_next/static` serve
-  // site and in sendImageResponse. Stamped last so it always describes the bytes we send.
-  responseHeaders["content-length"] = String(publicStat.size);
-  res.writeHead(200, responseHeaders);
-  // S14: HEAD needs no body at all, and a body large enough to matter is STREAMED rather than
-  // buffered — `readFileSync` held the whole file resident per concurrent request and blocked
-  // the event loop for the length of the read.
-  if (req.method === "HEAD") {
-    res.end();
-    return true;
-  }
-  if (publicStat.size > STATIC_STREAM_THRESHOLD_BYTES) {
-    pipeline(createReadStream(publicFile), res, () => undefined);
-    return true;
-  }
-  res.end(readFileSync(publicFile));
-  return true;
+  return await serveIndexedFile(req, res, entry, {
+    smallFileCache,
+    baseHeaders: {
+      "content-type": getContentType(entry.pathname),
+      // N31: `next start` serves a public/ file `public, max-age=0` (measured), NOT a positive
+      // max-age: these files change across deploys at the SAME url, so a browser copy with an
+      // hour of freshness survives a cutover and no cache-tag invalidation can reach it (a
+      // browser cache has no tags). `must-revalidate` is added on top so a shared cache cannot
+      // serve it stale either; the ETag makes each revalidation a 304. Keep this in step
+      // with the manifest default in emit/static-assets.ts — the manifest is the canonical path
+      // for public files and this disk serve is only the last resort for one it missed.
+      "cache-control": "public, max-age=0, must-revalidate",
+    },
+    transformHeaders: (headers) => {
+      let merged = headers;
+      if (resolvedHeaders) {
+        merged = mergeResolvedHeadersIntoHeadersArg(resolvedHeaders, merged) as Record<
+          string,
+          string | string[]
+        >;
+      }
+      Object.assign(merged, cdnCacheTag(String(merged["cache-control"] ?? ""), buildId));
+      return merged;
+    },
+  });
 }
 
 function addRequestMeta(req: Record<PropertyKey, unknown>, key: string, value: unknown): void {
@@ -706,6 +711,55 @@ export function redactImageUrlForLog(url: string): string {
   }
 }
 
+const DEFAULT_IMAGE_ERROR_LOG_INTERVAL_MS = 30_000;
+const MAX_ERROR_LOG_CHARS = 512;
+
+function sanitizeErrorTextForLog(raw: string): string {
+  const cleaned = raw
+    .replace(/\?[^\s"'<>]+/g, "?<redacted>")
+    // oxlint-disable-next-line no-control-regex
+    .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
+    .trim();
+  return cleaned.length > MAX_ERROR_LOG_CHARS
+    ? `${cleaned.slice(0, MAX_ERROR_LOG_CHARS)}…`
+    : cleaned;
+}
+
+export function formatImageErrorForLog(error: unknown): string {
+  if (error instanceof Error) {
+    const base = error.message ? `${error.name}: ${error.message}` : error.name;
+    const cause = (error as { cause?: unknown }).cause;
+    const causeText =
+      cause instanceof Error
+        ? cause.message || cause.name
+        : typeof cause === "string" && cause.length > 0
+          ? cause
+          : undefined;
+    return sanitizeErrorTextForLog(causeText ? `${base} (cause: ${causeText})` : base);
+  }
+  return sanitizeErrorTextForLog(String(error));
+}
+
+function createRateLimitedImageErrorLogger(intervalMs: number) {
+  let lastLoggedAt = -Infinity;
+  let suppressed = 0;
+  return (imageUrl: string, error: unknown): void => {
+    const now = Date.now();
+    if (intervalMs > 0 && now - lastLoggedAt < intervalMs) {
+      suppressed++;
+      return;
+    }
+    const skipped = suppressed;
+    suppressed = 0;
+    lastLoggedAt = now;
+    const suffix = skipped > 0 ? ` (${skipped} similar error(s) suppressed)` : "";
+    console.error(
+      `[pool-server] Image optimization failed for ${redactImageUrlForLog(imageUrl)}: ` +
+        `${formatImageErrorForLog(error)}${suffix}`,
+    );
+  };
+}
+
 // True when the app has a classic incremental cacheHandler registered (next.config.cacheHandler).
 // The adapter registers ours (dist/cache-handler.cjs) only when the cache is enabled AND there's no
 // edge middleware; when registered, that handler owns the PPR shell so dispatch must NOT inject the
@@ -721,16 +775,18 @@ export function redactImageUrlForLog(url: string): string {
 //     `next start`'s text/plain answer for subresources.
 // `next.config.partialPrefetching` from the resolved build config — see the dispatcher
 // option of the same name.
-function partialPrefetchingEnabled(distDir: string): boolean {
+function readRequiredServerFilesConfig(distDir: string): Record<string, unknown> {
   try {
     const rsfPath = path.join(distDir, "required-server-files.json");
-    if (!existsSync(rsfPath)) return false;
-    const rsf = JSON.parse(readFileSync(rsfPath, "utf-8")) as {
-      config?: { partialPrefetching?: boolean };
+    if (!existsSync(rsfPath)) return {};
+    const parsed = JSON.parse(readFileSync(rsfPath, "utf-8")) as {
+      config?: unknown;
     };
-    return rsf?.config?.partialPrefetching === true;
+    return parsed?.config && typeof parsed.config === "object"
+      ? (parsed.config as Record<string, unknown>)
+      : {};
   } catch {
-    return false;
+    return {};
   }
 }
 
@@ -745,46 +801,6 @@ function notFoundIsPrerenderedBuild(distDir: string): boolean {
   } catch {
     return false;
   }
-}
-
-function hasRegisteredCacheHandler(distDir: string): boolean {
-  try {
-    const rsfPath = path.join(distDir, "required-server-files.json");
-    if (!existsSync(rsfPath)) return false;
-    const rsf = JSON.parse(readFileSync(rsfPath, "utf-8"));
-    return Boolean(rsf?.config?.cacheHandler);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Resolve `relPath` under `root`, returning null if it escapes the root (traversal).
- *
- * S30 (SECURITY). The lexical `path.resolve` check answers "does this PATH STRING stay under
- * the root", which is not the same question as "does the file it opens stay under the root": a
- * symlink inside the root whose target is outside it passes lexically, and the subsequent
- * `readFileSync` follows it. In a deployed image that is unreachable — collectPublicPathnames
- * skips escaping symlinks at build time, so they never enter the inventory or the staged
- * context — but it IS reachable under `emulate`/local dev, where the server runs against the
- * working tree. Resolve the real path and re-check, so containment holds wherever this runs.
- *
- * The realpath is only attempted when the file exists; a miss keeps the lexical answer so a
- * 404 stays a 404 rather than becoming an error.
- */
-function resolveWithinRoot(root: string, relPath: string): string | null {
-  const rel = relPath.startsWith("/") ? relPath : `/${relPath}`;
-  const resolved = path.resolve(root, `.${rel}`);
-  if (resolved !== root && !resolved.startsWith(root + path.sep)) return null;
-  try {
-    const realRoot = realpathSync(root);
-    const realTarget = realpathSync(resolved);
-    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) return null;
-  } catch {
-    // Either the root or the candidate does not exist — the lexical verdict stands and the
-    // caller's own existsSync decides.
-  }
-  return resolved;
 }
 
 function isPrivateIPv4(ip: string): boolean {
@@ -1325,6 +1341,22 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   }
 
   const port = parseInt(process.env.PORT ?? "3000", 10);
+  // The port this process ACTUALLY listens on — what a loopback re-entry must target. `PORT=0`
+  // asks the kernel for an ephemeral port (the local e2e topology binds that way so allocation and
+  // ownership are one atomic step), and the configured value is then 0: the optimizer's
+  // same-origin source fetch went to `127.0.0.1:0` (EADDRNOTAVAIL) and every route-served image
+  // answered 500 (Next 16.5 e2e og-api "after image optimization"). C1: updated to the
+  // OS-assigned port once server.start() binds.
+  let boundPort = port;
+  const imageErrorLogIntervalEnv = parseInt(
+    process.env.ADAPTER_K8S_IMAGE_ERROR_LOG_INTERVAL_MS ?? "",
+    10,
+  );
+  const logImageOptimizationError = createRateLimitedImageErrorLogger(
+    Number.isFinite(imageErrorLogIntervalEnv) && imageErrorLogIntervalEnv >= 0
+      ? imageErrorLogIntervalEnv
+      : DEFAULT_IMAGE_ERROR_LOG_INTERVAL_MS,
+  );
   const releaseName = process.env.RELEASE_NAME ?? "nextjs";
   const configDir = process.env.CONFIG_DIR ?? "/config";
 
@@ -1364,11 +1396,24 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     );
   }
 
-  // Load static assets manifest
+  // Load static assets manifest. When basePath is configured, normalize unprefixed `public/`
+  // manifest entries onto `${basePath}` so requests outside basePath (e.g. `GET /file.txt`
+  // when `basePath: "/basepath"`) return 404 like `next start` (`filesystem.ts:741`) instead of
+  // serving the public file through dispatch's static-asset lookup.
+  const manifestBasePath = routingManifest.basePath ?? "";
   const staticAssetsPath = path.join(configDir, "static-assets.json");
-  const staticAssets: StaticAssetEntry[] = existsSync(staticAssetsPath)
+  const rawStaticAssets: StaticAssetEntry[] = existsSync(staticAssetsPath)
     ? JSON.parse(readFileSync(staticAssetsPath, "utf-8"))
     : [];
+  const staticAssets: StaticAssetEntry[] = manifestBasePath
+    ? rawStaticAssets.map((entry) => {
+        if (entry.prerender || !entry.filePath.startsWith("public/")) return entry;
+        const unprefixed = canonicalPublicUrlPathname(entry.filePath.slice("public".length));
+        return entry.pathname === unprefixed
+          ? { ...entry, pathname: `${manifestBasePath}${entry.pathname}` }
+          : entry;
+      })
+    : rawStaticAssets;
   const staticAssetIndex = createStaticAssetIndex(staticAssets);
   const middleAssetsByPath = new Map(
     process.env.ADAPTER_K8S_MIDDLE_CACHE === "1"
@@ -1386,10 +1431,100 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   const staticManifestCovers = (pathname: string): boolean =>
     staticAssetIndex.findRoute([pathname]) !== undefined;
 
-  // Allowlist for external /_next/image sources (SSRF guard).
+  // P4: Startup inventory of immutable build static files (.next/static) and public/ files
+  // plus a bounded in-memory LRU cache for small files. Eliminates synchronous fs calls on the
+  // request hot path and enforces exact case-sensitive matching against the startup index.
+  const staticRootDir = path.join(distDir, "static");
+  const publicRootDir = path.join(process.cwd(), "public");
+  const serverPagesRootDir = path.join(distDir, "server", "pages");
+  const staticFileIndex = buildStartupFileIndex(staticRootDir, { label: ".next/static/" });
+  // G3: `/_next/static/*` files the static manifest maps outside <distDir>/static (a static
+  // export's out/_next/static/*). Keyed like the directory walk — the path after
+  // `/_next/static`, basePath stripped — and empty for an ordinary build, where every such
+  // entry is already under staticRootDir.
+  const manifestStaticFileIndex = buildListedFileIndex(
+    process.cwd(),
+    staticAssets.flatMap((entry) => {
+      if (entry.prerender) return [];
+      const pathname = stripBasePath(entry.pathname, manifestBasePath);
+      if (!pathname.startsWith("/_next/static/")) return [];
+      const relPath = pathname.slice("/_next/static".length);
+      return staticFileIndex.get(relPath) ? [] : [{ pathname: relPath, filePath: entry.filePath }];
+    }),
+    // The walk is authoritative for its own tree — including the symlinks it refused.
+    { label: "static-manifest /_next/static/", skipUnder: staticRootDir },
+  );
+  const publicFileIndex = buildStartupFileIndex(publicRootDir, { label: "public/" });
+  // The listed index counts too: a large static export is the build most likely to be huge.
+  const totalIndexedStaticFiles =
+    staticFileIndex.pathnames.length +
+    manifestStaticFileIndex.pathnames.length +
+    publicFileIndex.pathnames.length;
+  if (totalIndexedStaticFiles > 25_000) {
+    console.warn(
+      `[pool-server] Startup static/public file index contains ${totalIndexedStaticFiles} entries ` +
+        `(.next/static: ${staticFileIndex.pathnames.length}, ` +
+        `exported _next/static: ${manifestStaticFileIndex.pathnames.length}, ` +
+        `public: ${publicFileIndex.pathnames.length}). ` +
+        `Very large public/ trees increase pod memory and @next/routing pathname-scan latency; ` +
+        `consider offloading large asset libraries to object storage / CDN.`,
+    );
+  }
+  let realServerPagesRoot: string | null = null;
+  try {
+    if (existsSync(serverPagesRootDir)) realServerPagesRoot = realpathSync(serverPagesRootDir);
+  } catch {
+    realServerPagesRoot = null;
+  }
+  const parseCacheBound = (envValue: string | undefined, fallback: number): number => {
+    if (envValue === undefined || envValue === "") return fallback;
+    const parsed = parseInt(envValue, 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+  };
+  const smallFileCache = createSmallFileCache({
+    maxFileBytes: parseCacheBound(
+      process.env.ADAPTER_K8S_STATIC_CACHE_MAX_FILE_BYTES,
+      DEFAULT_STATIC_CACHE_MAX_FILE_BYTES,
+    ),
+    maxTotalBytes: parseCacheBound(
+      process.env.ADAPTER_K8S_STATIC_CACHE_MAX_BYTES,
+      DEFAULT_STATIC_CACHE_MAX_BYTES,
+    ),
+  });
+
+  // Read required-server-files.json once at boot. Feeds assetPrefix, WebSocket cross-origin
+  // allowlist, cache-handler wiring, partialPrefetching, and the fast image-disabled check
+  // (so an unoptimized/custom-loader app never loads Next's image optimizer or sharp).
+  const requiredServerFilesConfig = readRequiredServerFilesConfig(distDir);
+  const partialPrefetching = requiredServerFilesConfig.partialPrefetching === true;
+  const registeredCacheHandler =
+    typeof requiredServerFilesConfig.cacheHandler === "string" &&
+    requiredServerFilesConfig.cacheHandler.length > 0
+      ? requiredServerFilesConfig.cacheHandler
+      : undefined;
+  const savedImagesConfig =
+    requiredServerFilesConfig.images && typeof requiredServerFilesConfig.images === "object"
+      ? (requiredServerFilesConfig.images as Record<string, unknown>)
+      : undefined;
+  const imageOptimizationDisabled =
+    savedImagesConfig?.unoptimized === true ||
+    (typeof savedImagesConfig?.loader === "string" && savedImagesConfig.loader !== "default");
+
+  // Deferred image runtime (P5): keep Next's image optimizer off the pre-listen boot path
+  // (never loaded at all when images are unoptimized or use a custom loader), and verify it
+  // post-listen inside the readiness check so a missing/moved Next optimizer helper still fails
+  // `/readyz` (blocking blue/green cutover) instead of surfacing only as a 500 on `/_next/image`.
+  // Native `sharp` / libvips remains lazy inside Next's `getSharp()` until the first resize.
+  // (Correction to commit ce62983's message: ce62983 only surfaced edge-sandbox load failures to
+  // readiness; this post-listen probe restores the fail-fast readiness gate for image runtime too.)
   const imageProjectDir = process.cwd();
-  const imageRuntime = createImageOptimizer(imageProjectDir, distDir);
-  const imageConfig = imageRuntime.config.images;
+  let cachedImageRuntime: ReturnType<typeof createImageOptimizer> | undefined;
+  const getImageRuntime = (): ReturnType<typeof createImageOptimizer> => {
+    if (!cachedImageRuntime) {
+      cachedImageRuntime = createImageOptimizer(imageProjectDir, distDir);
+    }
+    return cachedImageRuntime;
+  };
   let imageCache: ReturnType<typeof createImageCache> | undefined;
   const imageCacheWork = new Set<Promise<unknown>>();
 
@@ -1398,14 +1533,24 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   // so those requests never reach the pool.)
   let assetPrefix = "";
   let webSocketAllowedOrigins: string[] = [];
-  try {
-    const rsf = JSON.parse(readFileSync(path.join(distDir, "required-server-files.json"), "utf-8"));
-    const ap = String(rsf?.config?.assetPrefix ?? "");
+  // The build's configured `htmlLimitedBots` pattern (Next serializes it to its source string);
+  // undefined means Next's default list. See isHtmlLimitedBot below.
+  const htmlLimitedBots =
+    typeof requiredServerFilesConfig.htmlLimitedBots === "string"
+      ? requiredServerFilesConfig.htmlLimitedBots
+      : undefined;
+  {
+    const ap = String(requiredServerFilesConfig.assetPrefix ?? "");
     if (ap.startsWith("/")) assetPrefix = ap.replace(/\/$/, "");
-    const webSocketConfig = rsf?.config?.experimental?.webSocketRouteHandlers;
+    const experimentalConfig =
+      requiredServerFilesConfig.experimental &&
+      typeof requiredServerFilesConfig.experimental === "object"
+        ? (requiredServerFilesConfig.experimental as Record<string, unknown>)
+        : undefined;
+    const webSocketConfig = experimentalConfig?.webSocketRouteHandlers;
     const configuredOrigins =
       webSocketConfig && typeof webSocketConfig === "object"
-        ? webSocketConfig.allowedOrigins
+        ? (webSocketConfig as { allowedOrigins?: unknown }).allowedOrigins
         : undefined;
     if (Array.isArray(configuredOrigins)) {
       // Next validates the canonical HTTP(S)-origin shape at build time. Re-check the serialized
@@ -1414,8 +1559,6 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         (origin: unknown): origin is string => typeof origin === "string",
       );
     }
-  } catch {
-    // No assetPrefix or WebSocket cross-origin exception. Same-origin remains the safe default.
   }
 
   // Set preview/draft mode env vars from prerender manifest.
@@ -1426,9 +1569,18 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   // 404, mirroring `next start` — our loopback handler invocation doesn't
   // reproduce that check on its own.
   const prerenderManifestPath = path.join(distDir, "prerender-manifest.json");
-  const strictDynamicRoutes: { pageRegex: RegExp }[] = [];
+  const strictDynamicRoutes: { pageRegex: RegExp; template: string }[] = [];
+  const prerenderDynamicRoutes: {
+    sourceRoute: string;
+    pageRegex: RegExp;
+    strict: boolean;
+    template: string;
+  }[] = [];
   const runtimeStaticTemplates = new Set<string>();
   const prerenderedPaths = new Set<string>();
+  // Concrete prerender pathname -> the dynamic route that generated it (prerender-manifest
+  // `srcRoute`). Authoritative over any template-shape guess; see dispatch.ts.
+  const prerenderSourceRoutes = new Map<string, string>();
   if (existsSync(prerenderManifestPath)) {
     try {
       const prerenderManifest = JSON.parse(readFileSync(prerenderManifestPath, "utf-8"));
@@ -1444,8 +1596,11 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       // strict-route regex and default-locale requests are unprefixed — store
       // both forms so a generated path is recognized regardless of prefixing.
       const i18nLocales = (routingManifest.i18n as { locales?: string[] } | null)?.locales ?? [];
-      for (const p of Object.keys(prerenderManifest.routes ?? {})) {
+      for (const [p, route] of Object.entries<Record<string, unknown>>(
+        prerenderManifest.routes ?? {},
+      )) {
         prerenderedPaths.add(p);
+        if (typeof route?.srcRoute === "string") prerenderSourceRoutes.set(p, route.srcRoute);
         const seg = p.split("/", 2)[1]?.toLowerCase();
         if (seg && i18nLocales.some((l) => l.toLowerCase() === seg)) {
           prerenderedPaths.add(p.slice(seg.length + 1) || "/");
@@ -1454,9 +1609,17 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       for (const [template, route] of Object.entries<Record<string, unknown>>(
         prerenderManifest.dynamicRoutes ?? {},
       )) {
-        if (route.fallback === false && typeof route.routeRegex === "string") {
-          strictDynamicRoutes.push({
-            pageRegex: new RegExp(route.routeRegex),
+        if (typeof route.routeRegex === "string") {
+          const pageRegex = new RegExp(route.routeRegex);
+          if (route.fallback === false) strictDynamicRoutes.push({ template, pageRegex });
+          // Manifest order is specificity order (Next inserts shells before their source), and
+          // Object.entries preserves it — the dispatcher's strictDynamicMiss relies on that.
+          prerenderDynamicRoutes.push({
+            sourceRoute:
+              typeof route.fallbackSourceRoute === "string" ? route.fallbackSourceRoute : template,
+            pageRegex,
+            strict: route.fallback === false,
+            template,
           });
         }
         // `fallback: null` on an APP route (dataRoute *.rsc): Next may statically GENERATE
@@ -1475,8 +1638,18 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       // Non-fatal — draft mode just won't work
     }
   }
-  // Load the middleware manifest — contains edge function names, files, and assets.
-  // This is used by the edge sandbox to find the right _ENTRIES key.
+  const nodeOutputs = Object.entries(poolManifest.outputs).filter(
+    ([, output]) => output.runtime !== "edge",
+  );
+  const edgeOutputs = Object.entries(poolManifest.outputs).filter(
+    ([, output]) => output.runtime === "edge",
+  );
+  const hasEdgeMiddleware = routingManifest.middleware?.runtime === "edge";
+  const hasEdgeOutputs = edgeOutputs.length > 0;
+  const needsEdgeSandbox = hasEdgeMiddleware || hasEdgeOutputs;
+
+  // Load the middleware manifest only when this pool actually has edge middleware or edge outputs
+  // — contains edge function names, files, and assets used by the edge sandbox.
   const middlewareManifestPath = path.join(distDir, "server", "middleware-manifest.json");
   const middlewareManifest: {
     middleware: Record<
@@ -1490,137 +1663,149 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       }
     >;
     functions: Record<string, { name: string; files: string[]; wasm?: any[]; assets?: any[] }>;
-  } = existsSync(middlewareManifestPath)
-    ? JSON.parse(readFileSync(middlewareManifestPath, "utf-8"))
-    : { middleware: {}, functions: {} };
+  } =
+    needsEdgeSandbox && existsSync(middlewareManifestPath)
+      ? JSON.parse(readFileSync(middlewareManifestPath, "utf-8"))
+      : { middleware: {}, functions: {} };
 
-  // Initialize edge sandbox (shared by edge middleware + edge route handlers)
-  let edgeSandboxRun:
-    | ((params: any) => Promise<{ response: Response; waitUntil: Promise<void> }>)
-    | null = null;
+  // Lazy, race-safe edge sandbox loader (P5): `next/dist/server/web/sandbox` pulls in the edge VM
+  // runtime, adding cold-start latency and RSS even on pure-Node pools. Only load it when this
+  // pool actually owns edge middleware (verified at boot) or edge route outputs (verified at
+  // readiness / first edge invocation via a single shared in-flight Promise).
+  type EdgeSandboxRunner = (
+    params: any,
+  ) => Promise<{ response: Response; waitUntil: Promise<void> }>;
+  let edgeSandboxRun: EdgeSandboxRunner | null = null;
   let edgeSandboxLoadError: Error | undefined;
-  try {
-    const { createRequire: cr } = await import("node:module");
-    const appReq = cr(path.join(process.cwd(), "package.json"));
-    const sandbox = appReq("next/dist/server/web/sandbox") as {
-      run: (params: any) => Promise<{ response: Response; waitUntil: Promise<void> }>;
-    };
-    // Node-side IncrementalCache for edge invocations on a cold replica (see the wiring note
-    // below). Mirrors NextNodeServer.getIncrementalCache: the app's own IncrementalCache class,
-    // the REGISTERED cacheHandler (required-server-files config, resolved against distDir), and
-    // a minimal prerender-manifest surface. Lazy + memoized; any failure returns undefined,
-    // which is exactly the previous behavior (edge runs with an isolated cache).
-    let fallbackIncrementalCache: unknown;
-    let fallbackIncrementalCacheFailed = false;
-    const getFallbackIncrementalCache = (): unknown => {
-      if (fallbackIncrementalCache !== undefined || fallbackIncrementalCacheFailed) {
-        return fallbackIncrementalCache;
-      }
+  let edgeSandboxInitPromise: Promise<EdgeSandboxRunner | null> | null = null;
+
+  const ensureEdgeSandbox = (): Promise<EdgeSandboxRunner | null> => {
+    if (edgeSandboxRun) return Promise.resolve(edgeSandboxRun);
+    if (edgeSandboxInitPromise) return edgeSandboxInitPromise;
+    edgeSandboxInitPromise = (async () => {
       try {
-        const rsf = JSON.parse(
-          readFileSync(path.join(distDir, "required-server-files.json"), "utf-8"),
-        );
-        const cacheHandlerRel: string | undefined = rsf?.config?.cacheHandler;
-        if (!cacheHandlerRel) {
-          fallbackIncrementalCacheFailed = true;
-          return undefined;
-        }
-        const { IncrementalCache } = appReq("next/dist/server/lib/incremental-cache") as {
-          IncrementalCache: new (options: Record<string, unknown>) => unknown;
+        const { createRequire: cr } = await import("node:module");
+        const appReq = cr(path.join(process.cwd(), "package.json"));
+        const sandbox = appReq("next/dist/server/web/sandbox") as {
+          run: EdgeSandboxRunner;
         };
-        const CurCacheHandler = appReq(
-          path.isAbsolute(cacheHandlerRel)
-            ? cacheHandlerRel
-            : path.resolve(distDir, cacheHandlerRel),
-        );
-        fallbackIncrementalCache = new IncrementalCache({
-          fs: appReq("next/dist/server/lib/node-fs-methods").nodeFs,
-          dev: false,
-          flushToDisk: false,
-          fetchCache: true,
-          minimalMode: false,
-          serverDistDir: path.join(distDir, "server"),
-          requestHeaders: {},
-          getPrerenderManifest: () => ({
-            version: -1,
-            routes: {},
-            dynamicRoutes: {},
-            notFoundRoutes: [],
-            preview: { previewModeId: "", previewModeSigningKey: "", previewModeEncryptionKey: "" },
-          }),
-          CurCacheHandler: CurCacheHandler?.default ?? CurCacheHandler,
-        });
-      } catch (error) {
-        fallbackIncrementalCacheFailed = true;
-        console.warn(
-          "[pool-server] could not build the fallback IncrementalCache for edge invocations; " +
-            "edge revalidateTag on a cold replica will not reach the shared cache:",
-          error instanceof Error ? error.message : String(error),
-        );
+        // Node-side IncrementalCache for edge invocations on a cold replica (see the wiring note
+        // below). Mirrors NextNodeServer.getIncrementalCache: the app's own IncrementalCache class,
+        // the REGISTERED cacheHandler (required-server-files config, resolved against distDir), and
+        // a minimal prerender-manifest surface. Lazy + memoized; any failure returns undefined,
+        // which is exactly the previous behavior (edge runs with an isolated cache).
+        let fallbackIncrementalCache: unknown;
+        let fallbackIncrementalCacheFailed = false;
+        const getFallbackIncrementalCache = (): unknown => {
+          if (fallbackIncrementalCache !== undefined || fallbackIncrementalCacheFailed) {
+            return fallbackIncrementalCache;
+          }
+          try {
+            const cacheHandlerRel = registeredCacheHandler;
+            if (!cacheHandlerRel) {
+              fallbackIncrementalCacheFailed = true;
+              return undefined;
+            }
+            const { IncrementalCache } = appReq("next/dist/server/lib/incremental-cache") as {
+              IncrementalCache: new (options: Record<string, unknown>) => unknown;
+            };
+            const CurCacheHandler = appReq(
+              path.isAbsolute(cacheHandlerRel)
+                ? cacheHandlerRel
+                : path.resolve(distDir, cacheHandlerRel),
+            );
+            fallbackIncrementalCache = new IncrementalCache(
+              fallbackIncrementalCacheOptions({
+                fs: appReq("next/dist/server/lib/node-fs-methods").nodeFs,
+                serverDistDir: path.join(distDir, "server"),
+                // Set from prerender-manifest.json during startup (see the preview block above).
+                previewProps: {
+                  previewModeId: process.env.__NEXT_PREVIEW_MODE_ID ?? "",
+                  previewModeSigningKey: process.env.__NEXT_PREVIEW_MODE_SIGNING_KEY ?? "",
+                  previewModeEncryptionKey: process.env.__NEXT_PREVIEW_MODE_ENCRYPTION_KEY ?? "",
+                },
+                CurCacheHandler: CurCacheHandler?.default ?? CurCacheHandler,
+              }),
+            );
+          } catch (error) {
+            fallbackIncrementalCacheFailed = true;
+            console.warn(
+              "[pool-server] could not build the fallback IncrementalCache for edge invocations; " +
+                "edge revalidateTag on a cold replica will not reach the shared cache:",
+              error instanceof Error ? error.message : String(error),
+            );
+          }
+          return fallbackIncrementalCache;
+        };
+        const sandboxContext = appReq("next/dist/server/web/sandbox/context") as {
+          getModuleContext: (options: {
+            moduleName: string;
+            onWarning: (w: unknown) => void;
+            onError: (e: unknown) => void;
+            useCache: boolean;
+            edgeFunctionEntry: unknown;
+            distDir: string;
+          }) => Promise<{ runtime: { context: { globalThis: Record<symbol, unknown> } } }>;
+        };
+        const runner: EdgeSandboxRunner = async (params) => {
+          // Seed the sandbox realm's `use cache` handler registry BEFORE the entry modules
+          // evaluate in it. getModuleContext is cached by moduleName and does NOT evaluate the
+          // entry files (sandbox.run does, afterwards), so this hands the fresh realm the
+          // node-side Valkey handlers in time: without it, edge-runtime after() revalidatePath
+          // found zero handlers in the sandbox and the write vanished — an edge-middleware app
+          // registers no classic cacheHandler, so there is no incrementalCache fallback either
+          // (measured live: next-after-app-deploy, all edge + middleware cases).
+          const { runtime } = await sandboxContext.getModuleContext({
+            moduleName: params.name,
+            onWarning: () => {},
+            onError: () => {},
+            useCache: true,
+            edgeFunctionEntry: params.edgeFunctionEntry,
+            distDir,
+          });
+          seedSandboxCacheHandlerRegistry(runtime.context.globalThis);
+          return sandbox.run({
+            ...params,
+            useCache: true,
+            distDir,
+            // Match NextNodeServer.runEdgeFunction: Node entrypoints publish their
+            // request-scoped IncrementalCache on globalThis, and every edge sandbox
+            // must receive that shared instance. Without it each edge function
+            // creates an isolated cache, so fetch/unstable_cache entries never
+            // survive across routes and edge revalidateTag/revalidatePath cannot
+            // invalidate the Node-rendered page cache.
+            incrementalCache:
+              params.incrementalCache ??
+              (globalThis as typeof globalThis & { __incrementalCache?: unknown })
+                .__incrementalCache ??
+              // COLD-REPLICA FIX (2026-07-30): `__incrementalCache` is published by NODE
+              // entrypoints on their first invocation, so on a pod where no node route has run
+              // yet an edge function got NO incremental cache here — and inside the sandbox the
+              // bundled cache handler detects EdgeRuntime and goes INERT (cache-handler-entry.ts),
+              // so an edge route handler's `revalidateTag` wrote into a void and the invalidation
+              // was lost cluster-wide. Measured on GKE: upstream app-static's "revalidate tag
+              // correctly with edge route handler" timed out forever. Build a real Node-side
+              // IncrementalCache backed by the registered handler, once, lazily.
+              getFallbackIncrementalCache(),
+            clientAssetToken: "",
+          });
+        };
+        edgeSandboxRun = runner;
+        edgeSandboxLoadError = undefined;
+        console.log("Edge sandbox initialized");
+        return runner;
+      } catch (err) {
+        // Do NOT swallow this. For a node-runtime app an unavailable sandbox is genuinely
+        // harmless, but for an edge-middleware app it is fatal — and the downstream symptom
+        // ("middleware has no callable export") blames the app's own middleware, which is fine.
+        // Live on GKE the actual cause was a missing @swc/helpers in the traced image, and
+        // finding that took a probe pod because this handler discarded it.
+        edgeSandboxLoadError = err instanceof Error ? err : new Error(String(err));
+        return null;
       }
-      return fallbackIncrementalCache;
-    };
-    const sandboxContext = appReq("next/dist/server/web/sandbox/context") as {
-      getModuleContext: (options: {
-        moduleName: string;
-        onWarning: (w: unknown) => void;
-        onError: (e: unknown) => void;
-        useCache: boolean;
-        edgeFunctionEntry: unknown;
-        distDir: string;
-      }) => Promise<{ runtime: { context: { globalThis: Record<symbol, unknown> } } }>;
-    };
-    edgeSandboxRun = async (params) => {
-      // Seed the sandbox realm's `use cache` handler registry BEFORE the entry modules
-      // evaluate in it. getModuleContext is cached by moduleName and does NOT evaluate the
-      // entry files (sandbox.run does, afterwards), so this hands the fresh realm the
-      // node-side Valkey handlers in time: without it, edge-runtime after() revalidatePath
-      // found zero handlers in the sandbox and the write vanished — an edge-middleware app
-      // registers no classic cacheHandler, so there is no incrementalCache fallback either
-      // (measured live: next-after-app-deploy, all edge + middleware cases).
-      const { runtime } = await sandboxContext.getModuleContext({
-        moduleName: params.name,
-        onWarning: () => {},
-        onError: () => {},
-        useCache: true,
-        edgeFunctionEntry: params.edgeFunctionEntry,
-        distDir,
-      });
-      seedSandboxCacheHandlerRegistry(runtime.context.globalThis);
-      return sandbox.run({
-        ...params,
-        useCache: true,
-        distDir,
-        // Match NextNodeServer.runEdgeFunction: Node entrypoints publish their
-        // request-scoped IncrementalCache on globalThis, and every edge sandbox
-        // must receive that shared instance. Without it each edge function
-        // creates an isolated cache, so fetch/unstable_cache entries never
-        // survive across routes and edge revalidateTag/revalidatePath cannot
-        // invalidate the Node-rendered page cache.
-        incrementalCache:
-          params.incrementalCache ??
-          (globalThis as typeof globalThis & { __incrementalCache?: unknown }).__incrementalCache ??
-          // COLD-REPLICA FIX (2026-07-30): `__incrementalCache` is published by NODE
-          // entrypoints on their first invocation, so on a pod where no node route has run
-          // yet an edge function got NO incremental cache here — and inside the sandbox the
-          // bundled cache handler detects EdgeRuntime and goes INERT (cache-handler-entry.ts),
-          // so an edge route handler's `revalidateTag` wrote into a void and the invalidation
-          // was lost cluster-wide. Measured on GKE: upstream app-static's "revalidate tag
-          // correctly with edge route handler" timed out forever. Build a real Node-side
-          // IncrementalCache backed by the registered handler, once, lazily.
-          getFallbackIncrementalCache(),
-        clientAssetToken: "",
-      });
-    };
-    console.log("Edge sandbox initialized");
-  } catch (err) {
-    // Do NOT swallow this. For a node-runtime app an unavailable sandbox is genuinely
-    // harmless, but for an edge-middleware app it is fatal — and the downstream symptom
-    // ("middleware has no callable export") blames the app's own middleware, which is fine.
-    // Live on GKE the actual cause was a missing @swc/helpers in the traced image, and
-    // finding that took a probe pod because this handler discarded it.
-    edgeSandboxLoadError = err instanceof Error ? err : new Error(String(err));
-  }
+    })();
+    return edgeSandboxInitPromise;
+  };
 
   // The edge sandbox loads an entry's WASM/asset bindings by their `filePath`, but the middleware
   // manifest stores those relative to distDir — and the sandbox resolves them against the pool's
@@ -1645,17 +1830,20 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   // stream. Resolve from the app's next so the representation matches its
   // runtime. Without this, middleware invocation threw on every body request —
   // previously masked by fail-open (middleware silently skipped), now surfaced.
+  // Skip loading when the pool has neither middleware nor edge outputs.
   let getCloneableBody: ((readable: unknown) => unknown) | null = null;
-  try {
-    const appReq2 = createRequire(path.join(process.cwd(), "package.json"));
-    const bodyStreams = appReq2("next/dist/server/body-streams") as {
-      getCloneableBody?: (readable: unknown) => unknown;
-    };
-    getCloneableBody = bodyStreams.getCloneableBody ?? null;
-  } catch {
-    console.warn(
-      "[pool-server] getCloneableBody unavailable — middleware may not run on POST bodies",
-    );
+  if (routingManifest.middleware || needsEdgeSandbox) {
+    try {
+      const appReq2 = createRequire(path.join(process.cwd(), "package.json"));
+      const bodyStreams = appReq2("next/dist/server/body-streams") as {
+        getCloneableBody?: (readable: unknown) => unknown;
+      };
+      getCloneableBody = bodyStreams.getCloneableBody ?? null;
+    } catch {
+      console.warn(
+        "[pool-server] getCloneableBody unavailable — middleware may not run on POST bodies",
+      );
+    }
   }
   // Wrap a body (Buffer | web ReadableStream | undefined) as a CloneableBody.
   const wrapCloneableBody = (body: Buffer | ReadableStream<Uint8Array> | undefined): unknown => {
@@ -1701,48 +1889,51 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         `Configured middleware not found at ${mwPath}. Refusing to start the pool: ` +
           `serving without it would bypass the application's middleware policy.`,
       );
-    } else if (isEdge && edgeSandboxRun && mwManifestEntry) {
-      // Edge middleware: use the sandbox with the correct name/files from the manifest
-      const mwName = mwManifestEntry.name;
-      const mwFiles = mwManifestEntry.files.map((f: string) => path.join(distDir, f));
-      edgeMiddlewareRunner = async (ctx) => {
-        const headerObj: Record<string, string> = {};
-        for (const [k, v] of ctx.headers.entries()) {
-          if (!k.startsWith(":")) headerObj[k] = v;
-        }
-        const result = await edgeSandboxRun!({
-          name: mwName,
-          paths: mwFiles,
-          request: {
-            url: ctx.url.toString(),
-            method: ctx.method,
-            headers: headerObj,
-            body:
-              ctx.method !== "GET" && ctx.method !== "HEAD"
-                ? wrapCloneableBody(ctx.body)
-                : undefined,
-            // Next's web adapter builds request.nextUrl from this — without it,
-            // locale/basePath prefixes aren't stripped and middleware pathname
-            // checks silently never match.
-            nextConfig: manifestNextConfig(routingManifest),
-          },
-          edgeFunctionEntry: resolveEdgeEntryAssets(mwManifestEntry),
-        });
-        // The pod process, unlike a per-request isolate, outlives this response. Observe rejection
-        // without delaying the routing verdict, matching next start's middleware lifecycle.
-        void result.waitUntil?.catch((error) => {
-          console.error("[pool-server] edge middleware background work failed:", error);
-        });
-        return result.response;
-      };
-      console.log(`Edge middleware sandbox ready (name=${mwName}, files=${mwFiles.length})`);
     } else if (isEdge) {
-      console.warn(
-        "Edge middleware found but sandbox not available, falling back to Node.js loading" +
-          (edgeSandboxLoadError ? ` (${edgeSandboxLoadError.message})` : ""),
-      );
-      middlewareModule = await resolveMiddlewareModule(mwPath);
-      console.log("Middleware module loaded (Node.js fallback)");
+      const sandboxRun = await ensureEdgeSandbox();
+      if (sandboxRun && mwManifestEntry) {
+        // Edge middleware: use the sandbox with the correct name/files from the manifest
+        const mwName = mwManifestEntry.name;
+        const mwFiles = mwManifestEntry.files.map((f: string) => path.join(distDir, f));
+        edgeMiddlewareRunner = async (ctx) => {
+          const headerObj: Record<string, string> = {};
+          for (const [k, v] of ctx.headers.entries()) {
+            if (!k.startsWith(":")) headerObj[k] = v;
+          }
+          const result = await sandboxRun({
+            name: mwName,
+            paths: mwFiles,
+            request: {
+              url: ctx.url.toString(),
+              method: ctx.method,
+              headers: headerObj,
+              body:
+                ctx.method !== "GET" && ctx.method !== "HEAD"
+                  ? wrapCloneableBody(ctx.body)
+                  : undefined,
+              // Next's web adapter builds request.nextUrl from this — without it,
+              // locale/basePath prefixes aren't stripped and middleware pathname
+              // checks silently never match.
+              nextConfig: manifestNextConfig(routingManifest),
+            },
+            edgeFunctionEntry: resolveEdgeEntryAssets(mwManifestEntry),
+          });
+          // The pod process, unlike a per-request isolate, outlives this response. Observe rejection
+          // without delaying the routing verdict, matching next start's middleware lifecycle.
+          void result.waitUntil?.catch((error) => {
+            console.error("[pool-server] edge middleware background work failed:", error);
+          });
+          return result.response;
+        };
+        console.log(`Edge middleware sandbox ready (name=${mwName}, files=${mwFiles.length})`);
+      } else {
+        console.warn(
+          "Edge middleware found but sandbox not available, falling back to Node.js loading" +
+            (edgeSandboxLoadError ? ` (${edgeSandboxLoadError.message})` : ""),
+        );
+        middlewareModule = await resolveMiddlewareModule(mwPath);
+        console.log("Middleware module loaded (Node.js fallback)");
+      }
     } else {
       middlewareModule = await resolveMiddlewareModule(mwPath);
       console.log("Middleware module loaded");
@@ -1770,9 +1961,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
 
   // Edge route runner — uses the middleware manifest's `functions` to get the correct
   // name and files for each edge-compiled route handler.
-  let edgeRouteRunner:
-    | ((params: any) => Promise<{ response: Response; waitUntil: Promise<void> }>)
-    | null = null;
+  let edgeRouteRunner: EdgeSandboxRunner | null = null;
   const lookupEdgeFunction = createEdgeFunctionLookup(middlewareManifest.functions);
   const edgeFunctionForOutput = (name: string) => {
     for (const candidate of [name, ...rscParentCandidates(name, getRscConfig(routingManifest))]) {
@@ -1785,8 +1974,8 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     }
     return undefined;
   };
-  if (edgeSandboxRun && Object.keys(middlewareManifest.functions).length > 0) {
-    edgeRouteRunner = (params) => {
+  if (hasEdgeOutputs && Object.keys(middlewareManifest.functions).length > 0) {
+    edgeRouteRunner = async (params) => {
       // Look up the edge function in the manifest by pathname. Pages-router
       // entries are keyed by the bare pathname; app-router pages/route handlers
       // are keyed "<pathname>/page" / "<pathname>/route". RSC output ids
@@ -1796,7 +1985,13 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       if (!fnEntry) {
         throw new Error(`Edge function not found in middleware-manifest.json: ${params.name}`);
       }
-      return edgeSandboxRun!({
+      const sandboxRun = await ensureEdgeSandbox();
+      if (!sandboxRun) {
+        throw new Error(
+          `Edge sandbox unavailable${edgeSandboxLoadError ? `: ${edgeSandboxLoadError.message}` : ""}`,
+        );
+      }
+      return sandboxRun({
         ...params,
         name: fnEntry.name,
         paths: fnEntry.files.map((f: string) => path.join(distDir, f)),
@@ -1880,9 +2075,36 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   const proofHeaderNames = buildProofHeaderNames(routingManifest);
 
   const internalSecret = process.env.INTERNAL_HEADER_SECRET || undefined;
-  routingManifest.pathnames = [
-    ...new Set([...routingManifest.pathnames, ...collectPublicPathnames(process.cwd())]),
-  ].sort();
+  const defaultPublicLocales = extractDefaultLocales(routingManifest.i18n);
+  const publicLookupOptions: PublicFileLookupOptions = {
+    basePath: routingManifest.basePath ?? "",
+    defaultLocales: defaultPublicLocales,
+  };
+  const publicRoutingPathnames = buildPublicRoutingPathnames(
+    publicFileIndex.pathnames,
+    manifestBasePath,
+    defaultPublicLocales,
+  );
+  // If an older or synthetic routing-manifest.json carried unprefixed public pathnames under
+  // basePath (the pre-existing manifest.ts leak), drop them unless owned by an actual route
+  // output so requests outside basePath cannot match public/ files in @next/routing.
+  const unprefixedPublicSet = manifestBasePath
+    ? new Set(buildPublicRoutingPathnames(publicFileIndex.pathnames, "", []))
+    : null;
+  const routingPathnamesSet = new Set<string>([
+    ...(unprefixedPublicSet
+      ? routingManifest.pathnames.filter(
+          (p) =>
+            !unprefixedPublicSet.has(p) ||
+            p === manifestBasePath ||
+            p.startsWith(`${manifestBasePath}/`) ||
+            handlerLoader.has(p) ||
+            Object.prototype.hasOwnProperty.call(routingManifest.poolAssignments, p),
+        )
+      : routingManifest.pathnames),
+    ...publicRoutingPathnames,
+  ]);
+  routingManifest.pathnames = [...routingPathnamesSet].sort();
   const resolver = createLocalResolver(
     routingManifest,
     middlewareModule,
@@ -1890,33 +2112,63 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     getCloneableBody,
     middlewareMatchers,
   );
-  const appRequire = createRequire(path.join(process.cwd(), "package.json"));
-  const pinnedWebSocket = appRequire("next/dist/compiled/ws") as {
-    extension?: { parse?: (value: string) => unknown };
+  let cachedAppRequire: NodeRequire | undefined;
+  const getAppRequire = (): NodeRequire => {
+    cachedAppRequire ??= createRequire(path.join(process.cwd(), "package.json"));
+    return cachedAppRequire;
   };
-  // N89. Optional on purpose, and absent in practice: the compiled bundle exports only the ws
-  // transport classes, so `extension` is undefined for every Next release the adapter has seen
-  // (16.3.0 included). The handshake validator skips adapter-side Sec-WebSocket-Extensions
-  // validation when this is undefined instead of failing the handshake — Next's generated ws
-  // stack is what negotiates extensions, and it parses the header itself. The lookup stays so a
-  // future Next that does export the parser is used immediately, and the shape is checked because
-  // a non-callable `extension.parse` would otherwise throw inside the handshake path.
-  const parseWebSocketExtensions =
-    typeof pinnedWebSocket.extension?.parse === "function"
-      ? pinnedWebSocket.extension.parse
-      : undefined;
-  const { createRequestResponseMocks } = appRequire("next/dist/server/lib/mock-request") as {
-    createRequestResponseMocks(options: {
-      url: string;
-      headers: Record<string, string | string[]>;
-    }): {
-      req: unknown;
-      res: {
-        statusCode: number;
-        hasStreamed: Promise<unknown>;
-        getHeader(name: string): string | string[] | number | undefined;
-      };
+  let webSocketExtensionsLoaded = false;
+  let cachedParseWebSocketExtensions: ((value: string) => unknown) | undefined;
+  const getParseWebSocketExtensions = (): ((value: string) => unknown) | undefined => {
+    if (!webSocketExtensionsLoaded) {
+      webSocketExtensionsLoaded = true;
+      try {
+        const pinnedWebSocket = getAppRequire()("next/dist/compiled/ws") as {
+          extension?: { parse?: (value: string) => unknown };
+        };
+        // N89. Optional on purpose, and absent in practice: the compiled bundle exports only the ws
+        // transport classes, so `extension` is undefined for every Next release the adapter has seen
+        // (16.3.0 included). The handshake validator skips adapter-side Sec-WebSocket-Extensions
+        // validation when this is undefined instead of failing the handshake — Next's generated ws
+        // stack is what negotiates extensions, and it parses the header itself. The lookup stays so a
+        // future Next that does export the parser is used immediately, and the shape is checked because
+        // a non-callable `extension.parse` would otherwise throw inside the handshake path.
+        cachedParseWebSocketExtensions =
+          typeof pinnedWebSocket.extension?.parse === "function"
+            ? pinnedWebSocket.extension.parse
+            : undefined;
+      } catch (err) {
+        // A missing/moved `next/dist/compiled/ws` module must never crash the pod on an
+        // unauthenticated Upgrade request. Log once and fall back to undefined (N89 optional).
+        console.warn(
+          "[pool-server] Could not load optional next/dist/compiled/ws extension parser:",
+          err instanceof Error ? err.message : String(err),
+        );
+        cachedParseWebSocketExtensions = undefined;
+      }
+    }
+    return cachedParseWebSocketExtensions;
+  };
+  type CreateRequestResponseMocks = (options: {
+    url: string;
+    headers: Record<string, string | string[]>;
+  }) => {
+    req: unknown;
+    res: {
+      statusCode: number;
+      hasStreamed: Promise<unknown>;
+      getHeader(name: string): string | string[] | number | undefined;
     };
+  };
+  let cachedCreateRequestResponseMocks: CreateRequestResponseMocks | undefined;
+  const getCreateRequestResponseMocks = (): CreateRequestResponseMocks => {
+    if (!cachedCreateRequestResponseMocks) {
+      const mod = getAppRequire()("next/dist/server/lib/mock-request") as {
+        createRequestResponseMocks: CreateRequestResponseMocks;
+      };
+      cachedCreateRequestResponseMocks = mod.createRequestResponseMocks;
+    }
+    return cachedCreateRequestResponseMocks;
   };
   // In GKE, the pool server is behind the ALB — the routing extension sets internal dispatch
   // headers and authenticates them with a PER-REQUEST HMAC PROOF derived from the shared secret
@@ -1928,6 +2180,10 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   // Declared here (rather than beside the server construction) because `revalidate` below is the
   // second entrance to the same trust boundary and must be configured identically.
   const trustInternalHeaders = process.env.TRUST_INTERNAL_HEADERS === "1";
+  const trustForwardedHost =
+    process.env.ADAPTER_K8S_TRUST_FORWARDED_HOST !== undefined
+      ? process.env.ADAPTER_K8S_TRUST_FORWARDED_HOST === "1"
+      : routingManifest.trustForwardedHost === true;
 
   let handleRequest: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
   const revalidate = async ({
@@ -1939,7 +2195,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     headers: Record<string, string | string[]>;
     opts: { unstable_onlyGenerated?: boolean };
   }): Promise<void> => {
-    const mocked = createRequestResponseMocks({
+    const mocked = getCreateRequestResponseMocks()({
       url: urlPath,
       headers: { host: "127.0.0.1", ...headers },
     });
@@ -1955,7 +2211,13 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       mocked.res as unknown as ServerResponse,
       // P1: this door alone may carry the revalidation credential — it is the one this pool just
       // minted (`headers` above), not a client's. See PRERENDER_REVALIDATE_REQUEST_HEADERS.
-      { internalSecret, trustInternalHeaders, proofHeaderNames, allowPrerenderRevalidate: true },
+      {
+        internalSecret,
+        trustInternalHeaders,
+        proofHeaderNames,
+        allowPrerenderRevalidate: true,
+        trustForwardedHost,
+      },
     );
     await handleRequest(
       mocked.req as unknown as IncomingMessage,
@@ -2006,21 +2268,98 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     i18nLocales: (routingManifest.i18n as { locales?: string[] } | null)?.locales ?? [],
     rscConfig: poolRscConfig,
   });
+  // Next's OWN HTML-limited bot policy (bounded: it skips oversized user agents, and caches the
+  // configured regex), so the pool's shell-bypass decision can never disagree with the
+  // entrypoint's forced dynamic render for the same request. Without the module (an unexpected
+  // Next layout) no request is treated as such a bot and behaviour is unchanged.
+  let isHtmlLimitedBot: ((userAgent: string | undefined) => boolean) | undefined;
+  try {
+    const { shouldServeStreamingMetadata } = getAppRequire()(
+      "next/dist/server/lib/streaming-metadata",
+    ) as { shouldServeStreamingMetadata?: (userAgent: string, pattern?: string) => boolean };
+    if (typeof shouldServeStreamingMetadata === "function") {
+      isHtmlLimitedBot = (userAgent) =>
+        typeof userAgent === "string" && !shouldServeStreamingMetadata(userAgent, htmlLimitedBots);
+    }
+  } catch {
+    isHtmlLimitedBot = undefined;
+  }
+
+  // Next 16.3.8+ / 16.5 stores every non-FETCH response under getRouteCacheKey (see dispatch.ts
+  // platformStorageKey). Resolved via the shared helper from the app's own next; absent on older
+  // releases (plain keys).
+  const routeCacheKey = resolveRouteCacheKey(process.cwd());
+  // The harness platform store (emulatePlatformCache) replays stored bytes; it must honor the
+  // same revalidatePath/revalidateTag state Next's own filesystem cache consults. That state is
+  // the app's in-process tags manifest (shared with the `use cache` handlers).
+  let isPlatformEntryInvalidated: ((tags: string[], storedAt: number) => boolean) | undefined;
+  try {
+    const appRequire = createRequire(path.join(process.cwd(), "package.json"));
+    const tagsModule = appRequire(
+      "next/dist/server/lib/incremental-cache/tags-manifest.external",
+    ) as {
+      areTagsExpired?: (tags: string[], timestamp: number) => boolean;
+      areTagsStale?: (tags: string[], timestamp: number) => boolean;
+    };
+    const { areTagsExpired, areTagsStale } = tagsModule;
+    if (typeof areTagsExpired === "function" && typeof areTagsStale === "function") {
+      isPlatformEntryInvalidated = (tags, storedAt) =>
+        tags.length > 0 && (areTagsExpired(tags, storedAt) || areTagsStale(tags, storedAt));
+    }
+  } catch {
+    // No tags manifest: the store keeps its previous replay-until-evicted behavior.
+  }
+  // Stale-if-error (dispatch.ts staleOnErrorFor). ADAPTER_K8S_SERVE_STALE_ON_ERROR=0 restores
+  // Next's own answer (the error) for a failed regeneration. The retained value comes from the
+  // shared Valkey cache when wired, else from the filesystem entry Next itself writes (the
+  // harness stand-in, and the build seed in an image without a shared cache).
+  const serveStaleOnError = !/^(0|false|off|no)$/i.test(
+    process.env.ADAPTER_K8S_SERVE_STALE_ON_ERROR ?? "",
+  );
+  const retainedFilesystemEntry = createBuildSeedLookup({ distDir });
+  const readRetainedEntry = async (storageKey: string): Promise<{ value: unknown } | null> =>
+    platformCacheHandler
+      ? platformCacheHandler.getRetained(storageKey, { kind: "APP_PAGE" })
+      : retainedFilesystemEntry(storageKey, { kind: "APP_PAGE" });
+  // Production pool pods run with `readOnlyRootFilesystem: true` (deployment.ts), so build-time
+  // prerender outputs under `<distDir>/server` cannot change during a pod's lifetime and are
+  // safe to cache in `smallFileCache`. In writable environments (local emulate, the
+  // NEXT_ENABLE_ADAPTER e2e harness), Next's filesystem cache can rewrite `.html`/`.rsc`/segment
+  // files in place, so disable prerender caching unless `<distDir>/server` is provably read-only.
+  let serverOutputsReadOnly = false;
+  const serverOutputDir = path.join(distDir, "server");
+  if (existsSync(serverOutputDir)) {
+    try {
+      accessSync(serverOutputDir, fsConstants.W_OK);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      serverOutputsReadOnly = code === "EROFS" || code === "EACCES" || code === "EPERM";
+    }
+  }
   const dispatcher = createDispatcher({
     handlerLoader,
+    routeCacheKey,
+    isPlatformEntryInvalidated,
+    readRetainedEntry,
+    serveStaleOnError,
     poolName,
     buildId,
     staticAssets,
     staticAssetIndex,
+    smallFileCache,
+    cachePrerenderFiles: !emulateNextServer && serverOutputsReadOnly,
     releaseName,
     edgeRouteRunner,
+    ...(isHtmlLimitedBot ? { isHtmlLimitedBot } : {}),
     pprRoutes: routingManifest.pprRoutes,
     pprCapableRoutes: routingManifest.pprCapableRoutes,
     rscConfig: poolRscConfig,
     outputIds: Object.keys(poolManifest.outputs),
     strictDynamicRoutes,
+    prerenderDynamicRoutes,
     runtimeStaticTemplates,
     prerenderedPaths,
+    prerenderSourceRoutes,
     // Next's OWN build id (manifest) — clients build /_next/data URLs from the id Next
     // inlined, which under deploymentId mode is NOT the adapter's effective NEXT_BUILD_ID.
     buildIdForData: routingManifest.buildId ?? buildId,
@@ -2028,6 +2367,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     // Same covered-input list the trust boundary verifies with — a cross-pool hop signs the
     // proof for the sibling pool, which derives this list from its copy of the same manifest.
     proofHeaderNames,
+    trustForwardedHost,
     basePath: routingManifest.basePath ?? "",
     distDir,
     i18nLocales: (routingManifest.i18n as { locales?: string[] } | null)?.locales ?? [],
@@ -2038,7 +2378,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     routeExecutionTimeouts: routingManifest.routeExecutionTimeouts,
     poolResponseHeadTimeouts: routingManifest.poolResponseHeadTimeouts,
     revalidate,
-    incrementalCacheShared: hasRegisteredCacheHandler(distDir),
+    incrementalCacheShared: Boolean(registeredCacheHandler),
     // NEXT_ENABLE_ADAPTER is set by Next's local deploy-test harness. That harness has neither
     // Cloud CDN nor Valkey, so let Next's built-in filesystem incremental cache stand in for the
     // platform PPR-shell cache and exercise shell upgrades/RDC end to end. Production deliberately
@@ -2055,7 +2395,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     // prerender for subresource requests (not-found-non-document), while a dynamic app keeps
     // next start's text/plain (not-found-non-document-dynamic).
     notFoundIsPrerendered: notFoundIsPrerenderedBuild(distDir),
-    partialPrefetching: partialPrefetchingEnabled(distDir),
+    partialPrefetching,
     ...(valkeyHandler
       ? {
           prepareUseCache: () => valkeyHandler.prepareForInvocation(),
@@ -2087,13 +2427,16 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       : {}),
   });
 
-  const retainedBuild = createRetentionReader({
-    buildId,
-    ...(process.env.ADAPTER_K8S_RETENTION_FILE
-      ? { file: process.env.ADAPTER_K8S_RETENTION_FILE }
-      : {}),
-    ...(process.env.INTERNAL_HEADER_SECRET ? { secret: process.env.INTERNAL_HEADER_SECRET } : {}),
-  });
+  const retentionFile = process.env.ADAPTER_K8S_RETENTION_FILE || undefined;
+  const retentionSecret = process.env.INTERNAL_HEADER_SECRET || undefined;
+  const retainedBuild =
+    retentionFile && retentionSecret
+      ? createRetentionReader({
+          buildId,
+          file: retentionFile,
+          secret: retentionSecret,
+        })
+      : undefined;
   handleRequest = async (req, res) => {
     let url: URL;
     try {
@@ -2104,11 +2447,17 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       // rule redirect (open redirect) — and threw outright for a bare `//`, which became a
       // 400 where `next start` 308s to `/`. parseRequestUrl splices the target after a
       // VALIDATED authority, so `//…` stays a path and collapseSlashesRedirect normalizes it.
-      url = parseRequestUrl(req.url ?? "/", req.headers.host);
-      // TLS terminates at ingress. Middleware must see the public scheme too:
-      // an http URL here makes auth middleware write development session cookies
-      // while Node handlers correctly look for the HTTPS cookie names.
-      url.protocol = `${validatedForwardedProtocol(req) ?? "http"}:`;
+      // Shared public-authority derivation: honors a proof-verified or opted-in
+      // `x-forwarded-host` (falling back to the validated `Host`) and the `x-forwarded-proto`
+      // scheme witness so middleware, local routing, and redirects agree with the edge tier.
+      const authority = requestPublicAuthority(req, { trustForwardedHost });
+      const effectiveProtocol = authority.protocol ?? "http";
+      // Always validate `req.headers.host` (fail 400 on a malformed Host header even when
+      // `trustForwardedHost` would otherwise supply a valid `x-forwarded-host`).
+      url = parseRequestUrl(req.url ?? "/", req.headers.host, effectiveProtocol);
+      if (authority.host && authority.host !== url.host) {
+        url = parseRequestUrl(req.url ?? "/", authority.host, effectiveProtocol);
+      }
     } catch {
       // A malformed Host header (or absolute-form request-target) must not become a
       // 500 — it's the client's own protocol error.
@@ -2117,17 +2466,19 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       return;
     }
 
-    const retained = await retainedBuild(
-      url,
-      req.method ?? "GET",
-      typeof req.headers["x-deployment-id"] === "string"
-        ? req.headers["x-deployment-id"]
-        : undefined,
-      typeof req.headers["next-action"] === "string" ? req.headers["next-action"] : undefined,
-    );
-    if (retained) {
-      await proxyRetainedBuild(req, res, retained.origin, retained.responseHeadTimeoutMs);
-      return;
+    if (retainedBuild) {
+      const retained = await retainedBuild(
+        url,
+        req.method ?? "GET",
+        typeof req.headers["x-deployment-id"] === "string"
+          ? req.headers["x-deployment-id"]
+          : undefined,
+        typeof req.headers["next-action"] === "string" ? req.headers["next-action"] : undefined,
+      );
+      if (retained) {
+        await proxyRetainedBuild(req, res, retained.origin, retained.responseHeadTimeoutMs);
+        return;
+      }
     }
 
     // When middleware's `matcher` covers this path, it must run BEFORE the
@@ -2160,10 +2511,18 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     // so those requests never reach the pool.) Computed here rather than at the serve site because
     // the PPR verdict below has to know whether this request is a filesystem serve at all.
     const basePath = routingManifest.basePath ?? "";
+    const requestHasBasePath =
+      !basePath || url.pathname === basePath || url.pathname.startsWith(`${basePath}/`);
+    const imagePlatformPath = requestHasBasePath
+      ? stripBasePath(url.pathname, basePath)
+      : url.pathname;
+    const isImageRequest =
+      requestHasBasePath &&
+      (imagePlatformPath === "/_next/image" || imagePlatformPath === "/_next/image/");
     const staticPathname =
       assetPrefix && url.pathname.startsWith(assetPrefix + "/_next/static/")
         ? url.pathname.slice(assetPrefix.length)
-        : url.pathname;
+        : stripBasePath(url.pathname, basePath);
     // True for a request the pool answers from disk/the static manifest as a PLAIN asset —
     // `/_next/*` (chunks, data payloads, the optimizer) and manifest entries that are not
     // prerenders (public/ files, build assets). Prerenders are deliberately NOT plain assets: a
@@ -2174,6 +2533,19 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       staticPathname.startsWith("/_next/") ||
       stripBasePath(url.pathname, basePath).startsWith("/_next/") ||
       staticAssetIndex.hasPlainPath(url.pathname);
+    // N3: static/immutable chunks, public/ files, and `/_next/image` are NOT draft renders —
+    // `next start` keeps their normal caching even when the browser carries a valid
+    // `__prerender_bypass` cookie, and applies the private `no-store` draft policy only to
+    // rendered responses (pages, route handlers, and `/_next/data/*`). Deliberately excludes
+    // `/_next/data/*` (unlike `servedAsPlainAsset`).
+    const isNextStaticPathRequest =
+      staticPathname.startsWith("/_next/static/") ||
+      (requestHasBasePath && imagePlatformPath.startsWith("/_next/static/"));
+    const isPlainNonRenderAssetPath =
+      isNextStaticPathRequest ||
+      isImageRequest ||
+      staticAssetIndex.hasPlainPath(url.pathname) ||
+      resolvePublicFileEntry(publicFileIndex, url.pathname, publicLookupOptions) !== undefined;
 
     // next.config headers() + middleware response headers, serialized by the routing
     // extension (secret-gated: server.ts already stripped the header unless the request
@@ -2277,19 +2649,27 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     // route: a `headers()` `public, s-maxage=60` rule shipped the draft body publicly cacheable,
     // and a middleware matcher reduced it to a storable `no-cache`). This wrapper runs closest to
     // the wire, so the draft verdict is forced here and no explicit app value may override it.
-    const draftRequest = isVerifiedPreviewRequest(req);
+    const verifiedDraft = isVerifiedPreviewRequest(req);
+    const nonDraftForcedCacheControl = forcedCdnCacheControl({
+      isPprRoute,
+      // S2: path-only. A conditionally-covered route must be treated as covered here —
+      // the cache entry this decides is shared across requests whose has/missing verdicts
+      // differ, and the cache key cannot partition on a cookie.
+      middlewareCovers: middlewareMayCover,
+      emulateNextServer,
+      rscHeadersUnvalidated,
+    });
+    let draftRequest = verifiedDraft && !isPlainNonRenderAssetPath;
     let forcedCacheControl = draftRequest
       ? "private, no-cache, no-store, max-age=0, must-revalidate"
-      : forcedCdnCacheControl({
-          isPprRoute,
-          // S2: path-only. A conditionally-covered route must be treated as covered here —
-          // the cache entry this decides is shared across requests whose has/missing verdicts
-          // differ, and the cache key cannot partition on a cookie.
-          middlewareCovers: middlewareMayCover,
-          emulateNextServer,
-          rscHeadersUnvalidated,
-        });
-    if (forcedCacheControl || middlewareModule || edgeMiddlewareRunner) {
+      : nonDraftForcedCacheControl;
+    const setDraftPolicyActive = (active: boolean): void => {
+      draftRequest = verifiedDraft && active;
+      forcedCacheControl = draftRequest
+        ? "private, no-cache, no-store, max-age=0, must-revalidate"
+        : nonDraftForcedCacheControl;
+    };
+    if (forcedCacheControl || verifiedDraft || middlewareModule || edgeMiddlewareRunner) {
       const originalWriteHead = res.writeHead.bind(res);
       // Cache-control values seen BEFORE a later wrapper rewrote the headers argument.
       // dispatch's resolved-header merge stacks OVER this wrapper and MUTATES the
@@ -2380,17 +2760,18 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     // Serve _next/static/* and _next/data/* directly from filesystem.
     // In production, CDN handles these. In standalone/emulate mode, the pool server must serve them.
     if (!middlewareMayCover && staticPathname.startsWith("/_next/static/")) {
-      // S30, same containment as the public/data/image disk serves: the request path is
-      // percent-encoded (so `%2f` stays a literal character and the WHATWG parser has
-      // already folded dot segments — lexical traversal is not possible here), but a bare
-      // path.join FOLLOWS SYMLINKS, and an escaping symlink inside .next/static is
-      // reachable under emulate/local dev against a working tree (a malicious postinstall,
-      // a committed symlink). resolveWithinRoot's realpath re-check closes exactly that.
-      const filePath = resolveWithinRoot(
-        path.join(distDir, "static"),
-        staticPathname.slice("/_next/static/".length),
-      );
-      if (filePath && existsSync(filePath)) {
+      // P4 + S30: look up in the startup-verified static file indexes (zero sync fs on the hot
+      // path; escaping symlinks were rejected at boot, directories are never indexed, and Map
+      // lookup is strictly case-sensitive and immune to traversal). The directory walk of
+      // <distDir>/static answers the ordinary build; the manifest-listed index answers chunks
+      // the static manifest maps elsewhere — a static export's out/_next/static/* (G3), which
+      // used to be resolved from the manifest per request. Where both list a path (an export
+      // that also staged .next/static) they are the same bytes.
+      const staticRelPath = staticPathname.slice("/_next/static/".length);
+      const staticEntry =
+        lookupStaticFile(staticFileIndex, staticRelPath) ??
+        lookupStaticFile(manifestStaticFileIndex, staticRelPath);
+      if (staticEntry) {
         // N31: a build asset answers GET/HEAD only. `next start`'s router-server sets
         // `Allow: GET, HEAD` and 405s every other method BEFORE serveStatic (measured:
         // POST/PUT/DELETE on a chunk → 405; the adapter used to answer 200 with the full body
@@ -2403,7 +2784,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         // Mirror Next's own server: service workers are revalidated (not immutable) and get
         // Service-Worker-Allowed; every other _next/static asset is immutable.
         const { cacheControl, headers } = nextStaticAssetHeaders(staticPathname, basePath);
-        const middleAsset = middleAssetsByPath.get(filePath);
+        const middleAsset = middleAssetsByPath.get(staticEntry.filePath);
         if (
           middleAsset &&
           handOffStaticAsset(req, res, middleAsset, {
@@ -2413,41 +2794,15 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
           })
         )
           return;
-        // S14: memoized per file — see staticAssetEtagForFile. Build chunks are immutable
-        // within a build, so re-hashing them per request was pure waste (and a full
-        // synchronous read of a multi-hundred-KiB chunk on the event loop each time).
-        const staticStat = statSync(filePath);
-        const etag = staticAssetEtagForFile(filePath, staticStat, () => readFileSync(filePath));
-        const responseHeaders = {
-          "content-type": getContentType(staticPathname),
-          "cache-control": cacheControl,
-          etag,
-          ...headers,
-        };
-        if (ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
-          res.writeHead(304, responseHeaders);
-          res.end();
-          return;
-        }
-        res.writeHead(200, {
-          ...responseHeaders,
-          // N31: REQUIRED for HEAD — Node marks a HEAD response as body-less and then emits
-          // NEITHER Content-Length NOR Transfer-Encoding, so a HEAD reported no size at all
-          // where `next start` answers with the real Content-Length (measured: 309404 for a
-          // fixture chunk). Same bug the image optimizer already fixed; see sendImageResponse.
-          "content-length": String(staticStat.size),
+        const served = await serveIndexedFile(req, res, staticEntry, {
+          smallFileCache,
+          baseHeaders: {
+            "content-type": getContentType(staticPathname),
+            "cache-control": cacheControl,
+            ...headers,
+          },
         });
-        // S14: HEAD sends no body; a large asset is streamed rather than held resident.
-        if (req.method === "HEAD") {
-          res.end();
-          return;
-        }
-        if (staticStat.size > STATIC_STREAM_THRESHOLD_BYTES) {
-          pipeline(createReadStream(filePath), res, () => undefined);
-          return;
-        }
-        res.end(readFileSync(filePath));
-        return;
+        if (served) return;
       }
       // A missing `/_next/static/*` asset is a plain 404 — these paths are never app routes, so
       // don't fall through to render the app's (HTML) 404 page. Matches Next's own router-server.
@@ -2491,38 +2846,52 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         // 404s a data URL for a page with no data route too (measured: `/index.json` for a
         // static `/` with no getStaticProps, and the un-prefixed `/ssg.json` in an i18n app),
         // which is exactly what this inventory check reproduces.
+        const prerenderCandidates =
+          pagePath === (basePath || "/") ? [pagePath, `${basePath}/index`] : [pagePath];
         const dataPageIsPrerendered =
           trailingSlashVariants(pagePath).some((variant) => prerenderedPaths.has(variant)) ||
-          staticAssets.some(
-            (a) =>
-              a.prerender &&
-              (a.pathname === pagePath ||
-                a.pathname === (pagePath === (basePath || "/") ? `${basePath}/index` : pagePath)),
-          );
-        // Containment is re-asserted at the point of consumption even though WHATWG URL
-        // normalization already collapses `..`/`%2e%2e` and never decodes `%2f`.
-        const filePath = dataPath.endsWith(".json")
-          ? resolveWithinRoot(path.join(distDir, "server", "pages"), dataPath)
-          : null;
+          staticAssetIndex.find(prerenderCandidates, "prerender") !== undefined;
         // Draft mode bypasses the static serve (survey Tier 1 #2): an AUTHENTICATED
         // `__prerender_bypass` cookie (validated constant-time against the build's
         // previewModeId, same gate as the strict-404 yield in dispatch.ts) must fall through
         // to a live render, exactly as `next start` does. An invalid cookie value changes
         // nothing — honoring arbitrary values would let any client bust this tier.
-        if (
-          dataPageIsPrerendered &&
-          filePath &&
-          existsSync(filePath) &&
-          !isVerifiedPreviewRequest(req)
-        ) {
-          const content = readFileSync(filePath);
-          res.writeHead(200, {
-            "content-type": "application/json; charset=utf-8",
-            "cache-control": "public, max-age=0, must-revalidate",
-            "content-length": String(content.length),
-          });
-          res.end(req.method === "HEAD" ? undefined : content);
-          return;
+        if (dataPageIsPrerendered && dataPath.endsWith(".json") && !isVerifiedPreviewRequest(req)) {
+          // Containment is re-asserted asynchronously at the point of consumption even though
+          // WHATWG URL normalization already collapses `..`/`%2e%2e` and never decodes `%2f`.
+          const filePath = await resolveWithinRootAsync(
+            serverPagesRootDir,
+            dataPath,
+            realServerPagesRoot,
+          );
+          if (filePath) {
+            try {
+              if (req.method === "HEAD") {
+                const dataStat = await fsPromises.stat(filePath);
+                if (dataStat.isFile()) {
+                  res.writeHead(200, {
+                    "content-type": "application/json; charset=utf-8",
+                    "cache-control": "public, max-age=0, must-revalidate",
+                    "content-length": String(dataStat.size),
+                  });
+                  res.end();
+                  return;
+                }
+              } else {
+                const content = await fsPromises.readFile(filePath);
+                res.writeHead(200, {
+                  "content-type": "application/json; charset=utf-8",
+                  "cache-control": "public, max-age=0, must-revalidate",
+                  "content-length": String(content.length),
+                });
+                res.end(content);
+                return;
+              }
+            } catch (err) {
+              const code = (err as NodeJS.ErrnoException)?.code;
+              if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "EISDIR") throw err;
+            }
+          }
         }
         // Anything else falls through to normal resolution exactly as before — deliberately,
         // not a flat 404: a data route owned by ANOTHER pool has no handler and no file here and
@@ -2651,14 +3020,6 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       });
     }
 
-    const requestHasBasePath =
-      !basePath || url.pathname === basePath || url.pathname.startsWith(`${basePath}/`);
-    const imagePlatformPath = requestHasBasePath
-      ? stripBasePath(url.pathname, basePath)
-      : url.pathname;
-    const isImageRequest =
-      requestHasBasePath &&
-      (imagePlatformPath === "/_next/image" || imagePlatformPath === "/_next/image/");
     const upstreamMiddlewareVerdict = req.headers["x-mw-evaluated"];
     const upstreamAlreadyResolved =
       typeof upstreamMiddlewareVerdict === "string" &&
@@ -2696,6 +3057,12 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         createBufferedStream(bodyBuffer),
       );
       if (resolution.kind !== "continue-platform") {
+        // N3: if middleware/rewrite steered /_next/image to a render, restore draft policy.
+        const targetIsPlain =
+          resolution.kind === "route" &&
+          !handlerLoader.has(resolution.matchedPathname) &&
+          staticAssetIndex.hasPlainPath(resolution.matchedPathname);
+        setDraftPolicyActive(!targetIsPlain);
         await dispatcher.dispatch(req, res, resolution);
         return;
       }
@@ -2712,6 +3079,12 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     // upstream loader-config fixture does), and `trailingSlash: true` apps mirror it. The
     // exact match silently bypassed the optimizer for the slash form (canary.97 catch-up ②).
     if (shouldHandleImage) {
+      if (imageOptimizationDisabled) {
+        sendImageError(res, 404, "Not Found");
+        return;
+      }
+      const imageRuntime = getImageRuntime();
+      const imageConfig = imageRuntime.config.images;
       if (imageConfig.unoptimized || imageConfig.loader !== "default") {
         sendImageError(res, 404, "Not Found");
         return;
@@ -2795,11 +3168,12 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
             !decodedImagePath.startsWith(`${basePath}/`)
               ? `${basePath}${decodedImagePath}`
               : decodedImagePath;
-          const publicRoot = path.join(process.cwd(), "public");
-          const staticRoot = path.join(distDir, "static");
-          const publicFile = resolveWithinRoot(publicRoot, filesystemImagePath);
+          const publicFile = resolveLexicallyWithinRoot(publicRootDir, filesystemImagePath);
           const staticFile = filesystemImagePath.startsWith("/_next/static/")
-            ? resolveWithinRoot(staticRoot, filesystemImagePath.slice("/_next/static/".length))
+            ? resolveLexicallyWithinRoot(
+                staticRootDir,
+                filesystemImagePath.slice("/_next/static/".length),
+              )
             : null;
 
           // A null result means the path escaped its root — reject traversal.
@@ -2832,42 +3206,52 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
           // response is cacheable, so a conditionally-covered source must take the re-entry
           // for every request, not just the ones whose has/missing match (see S2).
 
-          let localImageFile: string | null = null;
-          let localImageSize = 0;
-          if (!sourceCoveredByMiddleware && existsSync(publicFile)) {
-            const publicStat = statSync(publicFile);
-            if (!publicStat.isDirectory()) {
-              localImageFile = publicFile;
-              localImageSize = publicStat.size;
-            }
-          }
-          if (
-            !localImageFile &&
-            !sourceCoveredByMiddleware &&
-            staticFile &&
-            existsSync(staticFile)
-          ) {
-            const staticStat = statSync(staticFile);
-            if (!staticStat.isDirectory()) {
-              localImageFile = staticFile;
-              localImageSize = staticStat.size;
+          // consult the startup-verified, strictly case-sensitive file indexes
+          // rather than synchronous existsSync/statSync on disk, then read asynchronously.
+          // Locale-prefixed image sources (e.g. /en/photo.png) intentionally miss this shortcut
+          // and go through the loopback self-fetch so middleware always runs on them before
+          // servePublicFileFromDisk applies default-locale stripping.
+          const indexedImageEntry = !sourceCoveredByMiddleware
+            ? (publicFileIndex.get(filesystemImagePath) ??
+              (filesystemImagePath.startsWith("/_next/static/")
+                ? (lookupStaticFile(
+                    staticFileIndex,
+                    filesystemImagePath.slice("/_next/static/".length),
+                  ) ??
+                  lookupStaticFile(
+                    manifestStaticFileIndex,
+                    filesystemImagePath.slice("/_next/static/".length),
+                  ))
+                : undefined))
+            : undefined;
+
+          let localImageBuffer: Buffer | null = null;
+          if (indexedImageEntry) {
+            try {
+              const localStat = await fsPromises.stat(indexedImageEntry.filePath);
+              if (localStat.isFile()) {
+                // S42 (AVAILABILITY). Admission reserves MAX_IMAGE_BYTES before source I/O, but the
+                // old local fast paths allocated the whole file and only trued-up accounting after
+                // the fact. A build-authored oversized public or .next/static image therefore
+                // bypassed both the per-image cap and the process-wide reservation. Stat first and
+                // refuse it before reading those bytes.
+                if (localStat.size > imageByteLimit) {
+                  return {
+                    kind: "error",
+                    status: 413,
+                    body: '"url" parameter is valid but internal response is invalid',
+                  };
+                }
+                localImageBuffer = await fsPromises.readFile(indexedImageEntry.filePath);
+              }
+            } catch (err) {
+              const code = (err as NodeJS.ErrnoException)?.code;
+              if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "EISDIR") throw err;
             }
           }
 
-          if (localImageFile) {
-            // S42 (AVAILABILITY). Admission reserves MAX_IMAGE_BYTES before source I/O, but the
-            // old local fast paths allocated the whole file and only trued-up accounting after
-            // the fact. A build-authored oversized public or .next/static image therefore
-            // bypassed both the per-image cap and the process-wide reservation. Stat first and
-            // refuse it before readFileSync can allocate or block on those bytes.
-            if (localImageSize > imageByteLimit) {
-              return {
-                kind: "error",
-                status: 413,
-                body: '"url" parameter is valid but internal response is invalid',
-              };
-            }
-            imageBuffer = readFileSync(localImageFile);
+          if (localImageBuffer !== null) {
+            imageBuffer = localImageBuffer;
           } else {
             // Fetch from ourselves (same-origin relative image, e.g. served by a route).
             // Bound it: a 5s timeout so a slow/hung origin can't pin the request, and the
@@ -2882,7 +3266,8 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
             // exactly when the decoded-pathname check above decided it was missing.
             const loopbackUrl =
               publicImagePath === decodedImagePath ? urlParam.url : `${basePath}${urlParam.url}`;
-            const selfUrl = `http://127.0.0.1:${port}${loopbackUrl}`;
+            // C1: use the actually bound listening port (handles PORT=0 ephemeral binds).
+            const selfUrl = `http://127.0.0.1:${boundPort}${loopbackUrl}`;
             const imgRes = await fetch(selfUrl, {
               signal: AbortSignal.timeout(5000),
               // The EXTERNAL path re-validates every redirect hop against the SSRF
@@ -3019,12 +3404,18 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
           let backgroundWork: Promise<unknown> | undefined;
           try {
             if (sourceCoveredByMiddleware) return await optimizeImage(admission);
-            imageCache ??= createImageCache({
-              projectDir: imageProjectDir,
-              distDir,
-              buildId,
-              config: imageRuntime.config,
-            });
+            if (!imageCache) {
+              const pendingCache = createImageCache({
+                projectDir: imageProjectDir,
+                distDir,
+                buildId,
+                config: imageRuntime.config,
+              }).catch((error) => {
+                if (imageCache === pendingCache) imageCache = undefined;
+                throw error;
+              });
+              imageCache = pendingCache;
+            }
             const cache = await imageCache;
             const cached = await cache.get(
               params,
@@ -3061,8 +3452,8 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
             if (!backgroundWork) admission.release();
           }
         });
-      } catch {
-        console.error("[pool-server] Image optimization failed");
+      } catch (error) {
+        logImageOptimizationError(imageUrl, error);
         if (!res.headersSent) {
           sendImageError(res, 500, "Image optimization failed");
         }
@@ -3096,6 +3487,20 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     // middleware headers. servePublicFileFromDisk remains as the last resort for files
     // the manifest missed (both phases, below).
 
+    // With basePath + i18n, prefixRequestLocale prepends `${basePath}/${defaultLocale}` even
+    // when the incoming request omitted basePath, causing computeRewriteInvocation (in both
+    // Phase 1 and ext_proc Phase 2) to surface `${basePath}/${defaultLocale}${url.pathname}`.
+    // Guard against serving public files for requests that arrived outside basePath unless a
+    // real rewrite changed which public file was targeted.
+    const isAllowedPublicBasePath = (targetPathname: string, hasRewriteInvokePath: boolean) =>
+      requestHasBasePath ||
+      (hasRewriteInvokePath &&
+        resolvePublicFileEntry(publicFileIndex, targetPathname, publicLookupOptions)?.pathname !==
+          resolvePublicFileEntry(publicFileIndex, url.pathname, {
+            defaultLocales: defaultPublicLocales,
+            requireBasePath: false,
+          })?.pathname);
+
     // Phase 2+: if dispatch headers exist (from route extension), use them directly.
     // These are only present when the request passed the secret check in server.ts (else they
     // were stripped), so they can be trusted here.
@@ -3123,6 +3528,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       extResponseStatusValid
     ) {
       const pool = (req.headers["x-upstream-pool"] as string) ?? poolName;
+      const extInvokePath = req.headers["x-invoke-path"] as string | undefined;
 
       // Public files flow through dispatch via the static manifest (which merges
       // extResolvedHeaders — parsed and deleted above — into the response). Disk is the
@@ -3132,8 +3538,19 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       if (
         extOutputId &&
         !handlerLoader.has(extOutputId) &&
+        isAllowedPublicBasePath(extOutputId, extInvokePath !== undefined) &&
         !staticManifestCovers(extOutputId) &&
-        servePublicFileFromDisk(req, res, extOutputId, extResolvedHeaders, buildId)
+        (await servePublicFileFromDisk(
+          req,
+          res,
+          extOutputId,
+          extResolvedHeaders,
+          buildId,
+          publicFileIndex,
+          smallFileCache,
+          publicLookupOptions,
+          () => setDraftPolicyActive(false),
+        ))
       ) {
         return;
       }
@@ -3147,7 +3564,6 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       // dispatch.ts invokeLocalHandlerOverHttp. The JSON metadata was validated as one
       // indivisible verdict above; a skewed or corrupt routing tier falls through to local
       // resolution instead of mixing phase-one and phase-two state.
-      const extInvokePath = req.headers["x-invoke-path"] as string | undefined;
       const extDeadlineAt = extDeadlineField.ok ? extDeadlineField.value : undefined;
       const extInvocationQuery = extInvocationQueryField.ok
         ? extInvocationQueryField.value
@@ -3164,6 +3580,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       for (const h of INTERNAL_DISPATCH_HEADERS) delete req.headers[h];
 
       if (extExternalRewrite) {
+        setDraftPolicyActive(true);
         await dispatcher.dispatch(req, res, {
           kind: "external-rewrite",
           url: extExternalRewrite,
@@ -3172,6 +3589,13 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         });
         return;
       }
+
+      // N3: reconcile the draft policy against the resolved target so a rewrite from a static
+      // pathname into a rendered route restores draft no-store, while a manifest-served plain
+      // asset keeps its normal cache policy.
+      const extTargetIsPlain =
+        !handlerLoader.has(extOutputId!) && staticAssetIndex.hasPlainPath(extOutputId!);
+      setDraftPolicyActive(!extTargetIsPlain);
 
       await dispatcher.dispatch(req, res, {
         kind: "route",
@@ -3238,12 +3662,31 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       // the LAST resort for a public file the manifest missed (or a rewrite target the
       // manifest can't key) — it applies the same resolved-header merge itself.
       if (
+        isAllowedPublicBasePath(resolvedPathname, resolution.invokePath !== undefined) &&
         !staticManifestCovers(resolution.matchedPathname) &&
-        servePublicFileFromDisk(req, res, resolvedPathname, resolution.resolvedHeaders, buildId)
+        (await servePublicFileFromDisk(
+          req,
+          res,
+          resolvedPathname,
+          resolution.resolvedHeaders,
+          buildId,
+          publicFileIndex,
+          smallFileCache,
+          publicLookupOptions,
+          () => setDraftPolicyActive(false),
+        ))
       ) {
         return;
       }
     }
+    // N3: reconcile the draft policy against the final Phase-1 target (a static manifest plain
+    // file keeps its normal caching; any rendered route, /_next/data/*, or middleware response
+    // keeps draft no-store).
+    const resolvedTargetIsPlain =
+      resolution.kind === "route" &&
+      !handlerLoader.has(resolution.matchedPathname) &&
+      staticAssetIndex.hasPlainPath(resolution.matchedPathname);
+    setDraftPolicyActive(!resolvedTargetIsPlain);
     await dispatcher.dispatch(req, res, resolution);
   };
 
@@ -3277,6 +3720,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     poolName,
     requestLogging: routingManifest.requestLogging !== false,
     trustInternalHeaders,
+    trustForwardedHost,
     internalSecret,
     proofHeaderNames,
     onRequest: handleRequest,
@@ -3290,11 +3734,13 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
           poolName,
           releaseName,
           buildId,
+          distDir,
           internalSecret,
           proofHeaderNames,
+          trustForwardedHost,
           webSocketRegistryScope,
           webSocketAllowedOrigins,
-          parseWebSocketExtensions,
+          parseWebSocketExtensions: getParseWebSocketExtensions(),
           ...(valkeyHandler ? { prepareUseCache: () => valkeyHandler.prepareForInvocation() } : {}),
           handshakeTimeoutMs: REQUEST_HEAD_TIMEOUT_MS,
         },
@@ -3307,11 +3753,12 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     // ignored a query string, so `/healthz` was intercepted and `/healthz?x=1` was not).
     appOwnsProbePath: (pathname) =>
       handlerLoader.has(pathname) ||
-      routingManifest.pathnames.includes(pathname) ||
+      routingPathnamesSet.has(pathname) ||
       staticManifestCovers(pathname),
   });
 
-  await server.start();
+  const { port: listeningPort } = await server.start();
+  boundPort = listeningPort;
 
   // Verify the executable path after listen. The pod answers liveness during this work while
   // readiness withholds traffic. Node imports are cached. Edge modules must not be imported into
@@ -3321,12 +3768,6 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
   // meant NO basePath build could ever load its probe ("Unknown output ID"), /readyz sat 503,
   // and the blue/green gate timed out every basePath rollout — the full run's entire
   // ~20-suite basePath cluster was this one lookup.
-  const nodeOutputs = Object.entries(poolManifest.outputs).filter(
-    ([, output]) => output.runtime !== "edge",
-  );
-  const edgeOutputs = Object.entries(poolManifest.outputs).filter(
-    ([, output]) => output.runtime === "edge",
-  );
   if (instrumentationStatus === "failed") {
     console.error(
       "[pool-server] NOT READY: instrumentation register() failed — /readyz will report 503 " +
@@ -3336,10 +3777,20 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     try {
       const [nodeProbe] = nodeOutputs[0] ?? [];
       if (nodeProbe) await handlerLoader.load(nodeProbe);
-      if (edgeOutputs.length > 0 && !edgeSandboxRun) {
-        throw new Error(
-          `edge sandbox unavailable${edgeSandboxLoadError ? `: ${edgeSandboxLoadError.message}` : ""}`,
-        );
+      // Verify the image-optimizer module + Next helper exports after listen whenever /_next/image
+      // is enabled, so a missing or moved Next private helper fails `/readyz` (stopping cutover)
+      // instead of passing readiness and 500ing every /_next/image request. Native `sharp` stays
+      // lazy inside Next's `getSharp()` until the first actual image resize.
+      if (!imageOptimizationDisabled) {
+        getImageRuntime();
+      }
+      if (edgeOutputs.length > 0) {
+        const sandboxRun = await ensureEdgeSandbox();
+        if (!sandboxRun) {
+          throw new Error(
+            `edge sandbox unavailable${edgeSandboxLoadError ? `: ${edgeSandboxLoadError.message}` : ""}`,
+          );
+        }
       }
       for (const [key, output] of edgeOutputs) {
         const candidates = [...new Set([key, output.id, output.pathname])];
@@ -3420,6 +3871,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
 const isDirectRun =
   typeof require !== "undefined" && typeof module !== "undefined" && require.main === module;
 if (isDirectRun) {
+  assertSupportedNodeVersion("Pool server");
   startPoolServer().catch((err) => {
     console.error("Pool server failed to start:", err);
     process.exit(1);

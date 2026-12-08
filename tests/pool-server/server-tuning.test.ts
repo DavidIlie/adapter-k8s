@@ -16,6 +16,7 @@ import { createPoolServer } from "../../src/pool-server/server.js";
 
 type Pool = ReturnType<typeof createPoolServer>;
 const started: Pool[] = [];
+const originalPort = process.env.PORT;
 
 async function startServer(): Promise<{ pool: Pool; port: number }> {
   const pool = createPoolServer({ onRequest: (_req, res) => void res.end("ok"), port: 0 });
@@ -30,6 +31,8 @@ afterEach(async () => {
   }
   delete process.env.ADAPTER_K8S_KEEP_ALIVE_TIMEOUT_MS;
   delete process.env.__NEXT_PRIVATE_ORIGIN;
+  if (originalPort === undefined) delete process.env.PORT;
+  else process.env.PORT = originalPort;
 });
 
 describe("keep-alive tuning (survey Tier 1 #6)", () => {
@@ -52,15 +55,53 @@ describe("keep-alive tuning (survey Tier 1 #6)", () => {
 });
 
 describe("__NEXT_PRIVATE_ORIGIN (survey Tier 5 #27)", () => {
-  it("is set pod-local (loopback + bound port) once the server is listening", async () => {
+  it("is set to a dedicated pod-local loopback listener distinct from the public serving port", async () => {
     delete process.env.__NEXT_PRIVATE_ORIGIN;
-    const { port } = await startServer();
-    expect(process.env.__NEXT_PRIVATE_ORIGIN).toBe(`http://127.0.0.1:${port}`);
+    const { pool, port } = await startServer();
+    expect(pool.privatePort).toBeDefined();
+    expect(pool.privatePort).not.toBe(port);
+    expect(process.env.__NEXT_PRIVATE_ORIGIN).toBe(`http://127.0.0.1:${pool.privatePort}`);
+  });
+
+  it("forgets its own origin on close/stop, so a later pool gets a live listener", async () => {
+    delete process.env.__NEXT_PRIVATE_ORIGIN;
+    const first = createPoolServer({ onRequest: (_req, res) => void res.end("ok"), port: 0 });
+    await first.start();
+    await first.close();
+    expect(process.env.__NEXT_PRIVATE_ORIGIN).toBeUndefined();
+
+    const { pool: second } = await startServer();
+    expect(second.privatePort).toBeDefined();
+    expect(process.env.__NEXT_PRIVATE_ORIGIN).toBe(`http://127.0.0.1:${second.privatePort}`);
+    await second.stop({ graceMs: 50 });
+    started.splice(started.indexOf(second), 1);
+    expect(process.env.__NEXT_PRIVATE_ORIGIN).toBeUndefined();
+  });
+
+  it("leaves an origin it did not publish in place when it closes", async () => {
+    delete process.env.__NEXT_PRIVATE_ORIGIN;
+    const pool = createPoolServer({ onRequest: (_req, res) => void res.end("ok"), port: 0 });
+    await pool.start();
+    process.env.__NEXT_PRIVATE_ORIGIN = "https://operator.example.com";
+    await pool.close();
+    expect(process.env.__NEXT_PRIVATE_ORIGIN).toBe("https://operator.example.com");
   });
 
   it("never overrides an operator-provided origin", async () => {
     process.env.__NEXT_PRIVATE_ORIGIN = "https://public.example.com";
-    await startServer();
+    const { pool } = await startServer();
+    expect(pool.privatePort).toBeUndefined();
     expect(process.env.__NEXT_PRIVATE_ORIGIN).toBe("https://public.example.com");
+  });
+});
+
+describe("process.env.PORT", () => {
+  // `next start` stores the port it bound in process.env.PORT for app code; with `PORT=0`
+  // the pool left "0", breaking `http://localhost:${process.env.PORT}` self-fetches.
+  it("holds the bound port after a port-zero listen", async () => {
+    process.env.PORT = "0";
+    const { port } = await startServer();
+    expect(port).toBeGreaterThan(0);
+    expect(process.env.PORT).toBe(String(port));
   });
 });

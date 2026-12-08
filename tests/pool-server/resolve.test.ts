@@ -1,24 +1,33 @@
 // tests/pool-server/resolve.test.ts
 import { describe, it, expect, vi } from "vitest";
+import type { resolveRoutes as ResolveRoutesFn } from "@next/routing";
 import {
-  createLocalResolver,
+  createLocalResolver as createRealLocalResolver,
   hasCallableMiddlewareExport,
   resolvePlatformRequest,
 } from "../../src/pool-server/resolve.js";
 import { mockRouting } from "../helpers/mock-outputs.js";
+import { rewriteMarkerKey } from "../../src/routing-common.js";
 import type { RoutingManifest } from "../../src/types.js";
 
-vi.mock("@next/routing", async () => {
-  const actual = await vi.importActual("@next/routing");
-  // routing-common.ts imports the CJS default and destructures detect*; expose a
-  // `default` alongside the named exports so both import styles resolve.
-  const mocked = {
-    ...actual,
-    resolveRoutes: vi.fn(),
-  };
-  return { ...mocked, default: mocked };
-});
-import { resolveRoutes } from "@next/routing";
+// Inject the mock resolver explicitly via options (no production mock-detection).
+// The compiled-engine suite at the bottom calls `createRealLocalResolver` with no override.
+const resolveRoutes = vi.fn<typeof ResolveRoutesFn>();
+const createLocalResolver = (
+  manifest: RoutingManifest,
+  middlewareModule?: Parameters<typeof createRealLocalResolver>[1],
+  edgeMiddlewareRunner?: Parameters<typeof createRealLocalResolver>[2],
+  getCloneableBody?: Parameters<typeof createRealLocalResolver>[3],
+  middlewareMatchers?: Parameters<typeof createRealLocalResolver>[4],
+) =>
+  createRealLocalResolver(
+    manifest,
+    middlewareModule,
+    edgeMiddlewareRunner,
+    getCloneableBody,
+    middlewareMatchers,
+    { resolveRoutes },
+  );
 
 function makeManifest(overrides: Partial<RoutingManifest> = {}): RoutingManifest {
   const routing = mockRouting();
@@ -665,10 +674,12 @@ describe("createLocalResolver", () => {
     });
     // @next/routing's current URLSearchParams.set() behavior reports only the final value. The
     // adapter must restore Next's public Pages query contract from the matched route metadata.
+    // rewriteMarkerKey(0) is the provenance marker routing-common.ts resolveRoutesWithProvenance gives the
+    // first rewrite: the mock must say this rewrite ran for its query to be rebuilt.
     (resolveRoutes as any).mockResolvedValue({
       resolvedPathname: "/",
-      resolvedQuery: { items: "2" },
-      invocationTarget: { pathname: "/", query: { items: "2" } },
+      resolvedQuery: { items: "2", [rewriteMarkerKey(0)]: "1" },
+      invocationTarget: { pathname: "/", query: { items: "2", [rewriteMarkerKey(0)]: "1" } },
     });
     const result = await createLocalResolver(manifest).resolve(
       new URL("http://localhost/some-page"),
@@ -846,6 +857,53 @@ describe("createLocalResolver", () => {
 
     expect(result.kind).toBe("route");
     expect(middlewareHandler).toHaveBeenCalledOnce();
+  });
+
+  // Invariant 2: the before-Proxy phase skips middleware when a config redirect
+  // finishes the request. If the main resolution then does NOT answer with that redirect (the two
+  // evaluations disagree), the pool must fail closed — never serve the route without middleware.
+  it("fails closed when the main resolution ignores a terminal config redirect", async () => {
+    vi.mocked(resolveRoutes).mockReset();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const middlewareHandler = vi.fn(async () => new Response(null));
+    (resolveRoutes as any).mockImplementationOnce(
+      async ({ invokeMiddleware, requestBody, headers, url }: any) => {
+        // A main engine that ignores beforeMiddleware: middleware hook, then a route verdict.
+        await invokeMiddleware({ url, requestBody, headers });
+        return { resolvedPathname: "/about", invocationTarget: { pathname: "/about", query: {} } };
+      },
+    );
+    const routing = mockRouting();
+    const resolver = createLocalResolver(
+      makeManifest({
+        middleware: { filePath: "middleware.js" },
+        routeGraph: {
+          ...makeManifest().routeGraph,
+          beforeMiddleware: [
+            {
+              source: "/about",
+              sourceRegex: "^/about(?:/)?$",
+              headers: { Location: "/new-about" },
+              status: 308,
+            },
+            ...routing.beforeMiddleware,
+          ],
+        },
+      }),
+      { handler: middlewareHandler, default: vi.fn() },
+    );
+    try {
+      const result = await resolver.resolve(
+        new URL("http://localhost/about"),
+        new Headers(),
+        "GET",
+        new ReadableStream<Uint8Array>(),
+      );
+      expect(result).toEqual({ kind: "error", status: 500 });
+      expect(middlewareHandler).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 
   it("runs middleware once on the i18n trailing-slash retry path (POST body single consumption)", async () => {
@@ -1109,5 +1167,91 @@ describe("hasCallableMiddlewareExport", () => {
     expect(hasCallableMiddlewareExport({ middleware: vi.fn() })).toBe(true);
     expect(hasCallableMiddlewareExport({ default: { default: vi.fn() } })).toBe(true);
     expect(hasCallableMiddlewareExport({})).toBe(false);
+  });
+});
+
+describe("createLocalResolver compiled routing engine (unmocked default)", () => {
+  const emptyBody = () =>
+    new ReadableStream<Uint8Array>({
+      start(c) {
+        c.close();
+      },
+    });
+
+  it("resolves static routes, rewrites, redirects, and middleware directly through @next/routing", async () => {
+    const manifest = makeManifest({
+      pathnames: ["/", "/about", "/posts/[slug]"],
+      poolAssignments: { "/": "ssr", "/about": "ssr", "/posts/[slug]": "ssr" },
+      routeGraph: {
+        beforeMiddleware: [],
+        beforeFiles: [
+          {
+            sourceRegex: "^\\/legacy(?:\\/)?$",
+            destination: "/about",
+            status: 308,
+            headers: { Location: "/about" },
+          } as never,
+        ],
+        afterFiles: [
+          {
+            sourceRegex: "^\\/read\\/(?<slug>[^/]+)(?:\\/)?$",
+            destination: "/posts/$slug",
+          } as never,
+        ],
+        dynamicRoutes: [
+          {
+            sourceRegex: "^\\/posts\\/(?<nxtPslug>[^/]+)(?:\\/)?$",
+            destination: "/posts/[slug]",
+          } as never,
+        ],
+        onMatch: [],
+        fallback: [],
+        shouldNormalizeNextData: false,
+      },
+    });
+
+    const mw = vi.fn(
+      async () => new Response(null, { headers: { "x-middleware-next": "1", "x-mw-ran": "yes" } }),
+    );
+    const resolver = createRealLocalResolver(manifest, { handler: mw });
+
+    const staticRes = await resolver.resolve(
+      new URL("http://localhost/about"),
+      new Headers(),
+      "GET",
+      emptyBody(),
+    );
+    expect(staticRes.kind).toBe("route");
+    if (staticRes.kind === "route") {
+      expect(staticRes.pool).toBe("ssr");
+      expect(staticRes.matchedPathname).toBe("/about");
+      expect(staticRes.resolvedHeaders?.get("x-mw-ran")).toBe("yes");
+    }
+
+    const rewriteRes = await resolver.resolve(
+      new URL("http://localhost/read/hello"),
+      new Headers(),
+      "GET",
+      emptyBody(),
+    );
+    expect(rewriteRes.kind).toBe("route");
+    if (rewriteRes.kind === "route") {
+      expect(rewriteRes.matchedPathname).toBe("/posts/[slug]");
+      expect(rewriteRes.invokePath).toBe("/posts/hello");
+      expect(rewriteRes.routeMatches).toMatchObject({ nxtPslug: "hello" });
+    }
+
+    const redirectRes = await resolver.resolve(
+      new URL("http://localhost/legacy"),
+      new Headers(),
+      "GET",
+      emptyBody(),
+    );
+    expect(redirectRes.kind).toBe("redirect");
+    if (redirectRes.kind === "redirect") {
+      expect(redirectRes.status).toBe(308);
+      expect(redirectRes.url.pathname).toBe("/about");
+    }
+    expect(mw).toHaveBeenCalledTimes(3);
   });
 });

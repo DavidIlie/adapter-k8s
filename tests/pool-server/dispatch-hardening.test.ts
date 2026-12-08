@@ -291,6 +291,37 @@ describe("static-serve header hygiene", () => {
     }
   });
 
+  // Next 16.5 keeps `x-next-prelude-metadata: 0` on an HTML response whose static shell lacks
+  // metadata — the marker a platform's bot policy keys on, asserted publicly by e2e
+  // metadata-streaming-cache-components (default bots) — and removes it only from RSC
+  // responses (app-page-runtime.ts; build-complete.ts already drops it from RSC variants).
+  it("keeps the prelude-metadata marker on an HTML prerender", async () => {
+    const dispatcher = createDispatcher({
+      handlerLoader: noopHandlerLoader(),
+      poolName: "ssr",
+      buildId: "test123",
+      staticAssets: [
+        {
+          pathname: "/page",
+          filePath: "page.html",
+          cacheControl: "public, max-age=3600",
+          prerender: true,
+          headers: { "x-next-prelude-metadata": "0" },
+        },
+      ],
+    });
+    const res = mockRes();
+    await dispatcher.dispatch(mockReq("/page"), res as unknown as ServerResponse, {
+      kind: "route",
+      pool: "ssr",
+      matchedPathname: "/page",
+      routeMatches: null,
+      resolvedHeaders: undefined,
+    });
+    expect(res._status).toBe(200);
+    expect(res._headers["x-next-prelude-metadata"]).toBe("0");
+  });
+
   it("augments Vary using the CONFIGURED rsc header name", async () => {
     const dispatcher = createDispatcher({
       handlerLoader: noopHandlerLoader(),
@@ -370,6 +401,55 @@ describe("mergeResolvedHeadersIntoHeadersArg", () => {
     expect(out["x-from-middleware"]).toBe("present");
     expect(out["content-type"]).toBe("text/html");
     expect(out["set-cookie"]).toEqual(["app=2; Path=/", "mw=1; Path=/"]);
+  });
+
+  // Next 16.5 e2e app-dir/proxy-link-header-cache-revalidation: `next start` sets the routing
+  // `Link` first and React APPENDS its preload hints, so both must survive — once each.
+  it("combines Link (routing value first) instead of replacing the handler's", () => {
+    const routing = '<https://a.example/ru>; rel="alternate"; hreflang="ru"';
+    const font = '</_next/static/media/font.woff2>; rel=preload; as="font"; crossorigin=""';
+    const obj = mergeResolvedHeadersIntoHeadersArg(new Headers({ link: routing }), {
+      Link: font,
+    }) as Record<string, string | string[]>;
+    expect(obj.Link).toBeUndefined();
+    expect(obj.link).toEqual([routing, font]);
+
+    const tuples = mergeResolvedHeadersIntoHeadersArg(new Headers({ link: routing }), [
+      ["link", font],
+      ["link", routing],
+    ]) as [string, string][];
+    expect(tuples.filter(([n]) => n === "link").map(([, v]) => v)).toEqual([routing, font]);
+
+    // No handler Link: the routing value alone, as a plain string.
+    const only = mergeResolvedHeadersIntoHeadersArg(new Headers({ link: routing }), {}) as Record<
+      string,
+      string
+    >;
+    expect(only.link).toBe(routing);
+  });
+
+  // Review recommendation (Vary): base-server APPENDS its RSC tokens to the Vary already on the
+  // response, so a middleware/config Vary must widen the handler's, never replace it.
+  it("unions Vary tokens case-insensitively instead of replacing the handler's", () => {
+    const rscVary = "rsc, next-router-state-tree, next-router-prefetch";
+    const obj = mergeResolvedHeadersIntoHeadersArg(new Headers({ vary: "Accept-Language, RSC" }), {
+      Vary: rscVary,
+    }) as Record<string, string>;
+    expect(obj.Vary).toBeUndefined();
+    expect(obj.vary).toBe("Accept-Language, RSC, next-router-state-tree, next-router-prefetch");
+
+    const tuples = mergeResolvedHeadersIntoHeadersArg(new Headers({ vary: "Accept-Language" }), [
+      ["vary", rscVary],
+    ]) as [string, string][];
+    expect(tuples.filter(([n]) => n === "vary").map(([, v]) => v)).toEqual([
+      "Accept-Language, rsc, next-router-state-tree, next-router-prefetch",
+    ]);
+
+    // `*` already varies on everything.
+    const star = mergeResolvedHeadersIntoHeadersArg(new Headers({ vary: "*" }), {
+      vary: rscVary,
+    }) as Record<string, string>;
+    expect(star.vary).toBe("*");
   });
 
   it("merges into the tuple-array form", () => {

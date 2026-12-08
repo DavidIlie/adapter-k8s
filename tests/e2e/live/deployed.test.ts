@@ -320,6 +320,22 @@ describe("middleware at the ext_proc edge (traffic extension, after the CDN cach
       expect(r.headers.get("x-mw-tier")).toBe("edge");
     });
 
+    // Behind GXLB the traffic-extension callout must receive the balancer's
+    // `x-forwarded-proto: https`. The edge does not synthesize it from `:scheme`, so if the
+    // callout gets none, edge middleware sees no scheme header, and an app that redirects when
+    // it is not "https" answers 308 at the edge before the pool can correct it: a redirect loop.
+    // Envoy always writes the header before ext_proc; GXLB is the unmeasured case . Needs a deployment whose fixture echoes
+    // x-mw-forwarded-proto (fixtures/main/proxy.ts); an older one reads null here. Only
+    // meaningful when the suite itself reaches the deployment over https.
+    it.skipIf(!BASE.startsWith("https://"))(
+      "edge middleware saw the balancer's x-forwarded-proto: https",
+      async () => {
+        const r = await req("/");
+        expect(r.headers.get("x-mw-tier")).toBe("edge");
+        expect(r.headers.get("x-mw-forwarded-proto")).toBe("https");
+      },
+    );
+
     it("uses the edge's REWRITE verdict rather than recomputing it in the pool", async () => {
       // The strongest form: the pool acted on a trusted x-output-id + rewrite target, so the
       // rewritten body and the edge-authored headers arrive together from one middleware run.

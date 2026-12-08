@@ -86,11 +86,189 @@
         "by the single-process `next start` baseline; the fixture's other GSSP cases still run."
       ],
       "failed": ["getServerSideProps should dedupe server data requests"]
+    },
+    "test/e2e/app-dir/otel-span-end/otel-span-end.test.ts": {
+      "_reason": [
+        "These cases call NextDeployInstance.getRuntimeLogs(), which requires the Vercel CLI.",
+        "The Next test harness exposes only build logs to custom deploy scripts.",
+        "The clock-read cases without partial prefetching still run because they only assert HTTP output."
+      ],
+      "failed": [
+        "partialPrefetching: false OpenTelemetry enabled: false allows span-end metrics while rendering and revalidating cached content",
+        "partialPrefetching: false OpenTelemetry enabled: true allows span-end metrics while rendering and revalidating cached content",
+        "partialPrefetching: true OpenTelemetry enabled: false allows span-end metrics while rendering and revalidating cached content",
+        "partialPrefetching: true OpenTelemetry enabled: false still validates application clock reads inside startActiveSpan",
+        "partialPrefetching: true OpenTelemetry enabled: true allows span-end metrics while rendering and revalidating cached content",
+        "partialPrefetching: true OpenTelemetry enabled: true still validates application clock reads inside startActiveSpan"
+      ]
+    },
+    "test/e2e/app-dir/avif-svg-signature-confusion/avif-svg-signature-confusion.test.ts": {
+      "_reason": [
+        "The deploy-mode branch asserts the reference platform's image CDN, not Next's optimizer:",
+        "its `INVALID_IMAGE_OPTIMIZE_REQUEST` error code, and an SVG prefixed with",
+        "`<!--ftypavif-->` passed through byte-for-byte labelled `image/avif`. The adapter runs",
+        "Next's own optimizer and answers both exactly as `next start` does (400 \"image type is",
+        "not allowed\"), which is also the safe answer for the signature-confusion attack the",
+        "suite exists to check. Matching the platform would mean serving SVG bytes as AVIF."
+      ],
+      "failed": [
+        "avif-svg-signature-confusion rejects an ordinary SVG when dangerouslyAllowSVG is false",
+        "avif-svg-signature-confusion rejects an SVG prefixed with <!--ftypavif-->"
+      ]
+    },
+    "test/e2e/incremental-cache-path-traversal/index.test.ts": {
+      "_reason": [
+        "The traversal is NOT served (200 with the page's own props, no manifest contents) — only",
+        "the shape of `params.rest` differs. For `..%2F..%2Fserver-reference-manifest` the",
+        "adapter passes one catch-all segment `../../server-reference-manifest`, exactly what",
+        "`next start` renders. The adapter-deploy expectation (three segments) reflects a",
+        "platform that decodes the route capture BEFORE splitting it on `/`; splitting a",
+        "decoded `%2F` would turn an encoded slash into a path separator, against `next start`."
+      ],
+      "failed": ["incremental-cache path traversal serves arbitrary json files"]
+    },
+    "test/e2e/app-dir/empty-generate-static-params/empty-generate-static-params.test.ts": {
+      "_reason": [
+        "Build-log SHAPE, not adapter behaviour. Under `isTurbopack && isNextDeploy` the inline",
+        "snapshot is Vercel's build log, which strips leading indentation from stack and code-frame",
+        "lines; the custom deploy script's log keeps Next's own indentation, so the diff is leading",
+        "whitespace only (error text, location and frames identical, measured on 16.4.5). Next 16.5",
+        "gates exactly these blocks `@force-gate !deploy || vercel` (\"Other hosts format their",
+        "build logs differently\"); 16.4.x predates that gate, and 16.3 runs the suite with",
+        "skipDeployment. Not reformatting the harness log: rewriting Next's output to imitate one",
+        "host's log would hide real indentation-sensitive regressions in every other suite."
+      ],
+      "failed": [
+        "empty-generate-static-params literal empty array points the literal empty array build error at the array",
+        "empty-generate-static-params computed empty array points the computed empty array build error at the declaration"
+      ]
+    },
+    "test/e2e/app-dir/use-cache-segment-configs/use-cache-segment-configs.test.ts": {
+      "_reason": [
+        "Same Vercel build-log shape as empty-generate-static-params (see that entry); Next 16.5 gates this block `@force-gate !deploy || vercel` as well."
+      ],
+      "failed": [
+        "use-cache-segment-configs it should error when using segment configs that aren't supported by useCache"
+      ]
+    },
+    "test/e2e/app-dir/prerender-encoding/prerender-encoding.test.ts": {
+      "_reason": [
+        "Next 16.4+ (16.4.5 and 16.5; not 16.3) gates these two cases `@gate !deploy` / `!deploy || !adapter` because Vercel's",
+        "routing and its adapter's catch-all splitting decode the captured `%2F` (upstream comments).",
+        "The pool preserves the encoded slash exactly like `next start`, so the cases PASS and the",
+        "inverted gate reports 'Failing test passed'. Matching the deviation would be a regression."
+      ],
+      "failed": [
+        "prerender-encoding should preserve an encoded slash in an exact closed catch-all path",
+        "prerender-encoding should preserve an encoded slash in an open catch-all fallback"
+      ]
+    },
+    "test/e2e/app-dir/metadata-streaming-parallel-routes/metadata-streaming-parallel-routes.test.ts": {
+      "_reason": [
+        "Gated `@gate !deploy` in Next 16.4+ (16.4.5 and 16.5; not 16.3) because the Vercel deploy harness does not expose the",
+        "emitted server bundle. The local adapter harness builds in the test directory, so the",
+        "bundle IS readable, the assertion passes, and the inverted gate reports a failure."
+      ],
+      "failed": [
+        "app-dir - metadata-streaming (parallelRouteMetadata: false) should only bundle the selected metadata resolution implementation",
+        "app-dir - metadata-streaming (parallelRouteMetadata: true) should only bundle the selected metadata resolution implementation"
+      ]
+    },
+    "test/e2e/app-dir/segment-cache/metadata/segment-cache-metadata.test.ts": {
+      "_reason": [
+        "Gated `@gate !deploy` in Next 16.4+ (16.4.5 and 16.5; not 16.3): on Vercel a cold ISR path is served from a completed",
+        "static prerender that cannot vary on the request tree, so the body is sent with the head.",
+        "The pool lets Next's own cache serve it like `next start` and sends only the head, so the",
+        "case passes and the inverted gate reports a failure."
+      ],
+      "failed": [
+        "segment cache (metadata) requests only the head when the page segments are cached"
+      ]
+    },
+    "test/e2e/app-dir/non-ascii-cache-item-name/non-ascii-cache-item-name.test.ts": {
+      "_reason": [
+        "The fixture's next.config.js selects the real cache only when `process.env.VERCEL` is set;",
+        "everywhere else it registers a probe cacheHandler whose get() always returns null and whose",
+        "set() stores nothing. The deploy-only case then asserts that unstable_cache and fetch values",
+        "stay stable across requests, which no adapter can satisfy against a cache that never stores.",
+        "The harness must not set VERCEL (it switches Next.js into Vercel-specific behavior)."
+      ],
+      "failed": [
+        "non-ASCII cache item name keeps caching a request with a non-ASCII query parameter"
+      ]
+    },
+    "test/e2e/app-dir/segment-cache/cached-navigations/cached-navigations.test.ts": {
+      "_reason": [
+        "Documented divergence from Vercel (docs/verification.md, \"Two Next.js 16.5 deploy-mode",
+        "cases diverge\"): the first client navigation to a param that was not prerendered is rendered",
+        "on request, as `next start` does; Vercel answers it with a static prerender the client router",
+        "keeps. Here the next navigation requests the page again and it is served from the cache",
+        "(`x-nextjs-cache: HIT`). The page renders correctly. Fails on 16.4.5 and 16.5; the case does",
+        "not exist on 16.3."
+      ],
+      "failed": [
+        "cached navigations caches a fully static on-demand param for repeated navigations"
+      ]
+    },
+    "test/e2e/app-dir/metadata-streaming-cache-components/metadata-streaming-cache-components-wildcard-bots.test.ts": {
+      "_reason": [
+        "Upstream test gates on `conditions.vercel` (`NEXT_TEST_DEPLOY_TARGET_VERCEL=1`) instead of",
+        "`isNextDeploy` (docs/verification.md, \"Known coverage gaps\"). With `htmlLimitedBots: /.*/`,",
+        "Next's adapter build contract (`build-complete.ts`) emits `.segment.rsc` prerenders with",
+        "`bypassFor: undefined`, `x-next-prelude-metadata` stripped, and `x-nextjs-postponed: 2`.",
+        "Both Vercel and this adapter honour that contract: prefetch serves the cached partial PPR",
+        "segments (`Suspenseful Layout` only), so clicking the link reuses the cached layout segment",
+        "and makes one dynamic `?_rsc=` request for `SuspendedComponent` (`await connection()`). On",
+        "`next start`, `app-page-runtime.ts` sets `shouldForceDynamicPPRRender = true` even on",
+        "segment prefetches, dynamically rendering the full page (including `SuspendedComponent`,",
+        "without `x-nextjs-postponed: 2`) during prefetch so navigation makes `'no-requests'`.",
+        "Because the test routes non-Vercel deploy hosts into `'no-requests'` (`isVercel ? undefined",
+        ": 'no-requests'`), conforming deploy adapters fail on the required dynamic navigation fetch.",
+        "Matching `next start` would break the adapter prerender contract by running dynamic SSR on",
+        "every segment prefetch. New in 16.5 (absent on 16.4.5 and 16.3)."
+      ],
+      "failed": [
+        "metadata streaming with Cache Components and a wildcard bot list reuses cached segment prefetches when every user agent requires blocking metadata"
+      ]
+    },
+    "test/e2e/app-dir/non-root-project-monorepo/non-root-project-monorepo.test.ts": {
+      "_reason": [
+        "Host build path, not adapter behaviour. The import.meta.url cases assert the deployed bundle's",
+        "embedded source path is Vercel's build directory (`file:///vercel/path0/apps/web/...`); the",
+        "adapter builds in the test directory, so the URL is correct for where it was built. Next 16.5",
+        "gates this block `@force-gate !deploy || vercel` (\"Other hosts build in a different",
+        "directory\"); 16.4.x predates that gate (measured failing on 16.4.5 with only the path prefix",
+        "differing)."
+      ],
+      "failed": [
+        "non-root-project-monorepo import.meta.url should work during RSC",
+        "non-root-project-monorepo import.meta.url should work during SSR",
+        "non-root-project-monorepo import.meta.url non-url-safe characters should encode special chars during RSC",
+        "non-root-project-monorepo import.meta.url non-url-safe characters should encode special chars during SSR"
+      ]
+    },
+    "test/e2e/routing-server/router/rsc-contract/rsc-contract.test.ts": {
+      "_reason": [
+        "Inverted gate: the adapter is the documented behaviour. Next 16.5 marks this case",
+        "`@gate !deploy` because on Vercel Proxy does not run for the `/_next/image` request itself",
+        "(upstream TODO: \"The docs say Proxy without a matcher runs on every request, including image",
+        "optimizations\"). The adapter runs Proxy on it, as `next start` does, so the case passes and",
+        "the inverted gate reports 'Failing test passed'. Matching the deviation would skip Proxy on",
+        "image optimizations. The suite does not exist on 16.4.5 or 16.3."
+      ],
+      "failed": [
+        "RSC cache discriminator validation=false runs Proxy without a matcher on image optimization",
+        "RSC cache discriminator validation=true runs Proxy without a matcher on image optimization"
+      ]
     }
   },
   "rules": {
     "include": [],
-    "exclude": ["test/e2e/app-dir/next-dist-client-esm-import/next-dist-client-esm-import.test.ts"]
+    "exclude": [
+      "test/e2e/app-dir/next-dist-client-esm-import/next-dist-client-esm-import.test.ts",
+      "test/e2e/app-dir/on-request-error-render-scope/on-request-error-render-scope.test.ts",
+      "test/e2e/app-dir/otel-middleware-trace/otel-middleware-trace.test.ts"
+    ]
   },
   "_excludeReasons": {
     "test/e2e/app-dir/next-dist-client-esm-import/next-dist-client-esm-import.test.ts": [
@@ -99,6 +277,16 @@
       "parse ordinary JSX (`return <p>hello world</p>;`) in the fixture. Excluded at FILE level",
       "rather than case level because the deploy never completes — a case exclusion would still",
       "pay for the build and still emit a panic log every run."
+    ],
+    "test/e2e/app-dir/on-request-error-render-scope/on-request-error-render-scope.test.ts": [
+      "All deploy cases assert async instrumentation output through NextDeployInstance.getRuntimeLogs().",
+      "The helper rejects custom deploy scripts before reading any logs. The suite still runs in Next dev/start mode."
+    ],
+    "test/e2e/app-dir/otel-middleware-trace/otel-middleware-trace.test.ts": [
+      "The Node proxy and Edge middleware cases run in deploy mode, but collect all spans with",
+      "NextDeployInstance.getRuntimeLogs(), which requires the Vercel CLI. Their deploy snapshots",
+      "also describe Vercel’s separate middleware and render invocations. The custom-server cases",
+      "are separately skipped by Next in deploy mode."
     ]
   }
 }

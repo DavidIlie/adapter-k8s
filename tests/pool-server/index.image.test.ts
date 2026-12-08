@@ -121,6 +121,7 @@ function writeStagedDir(
   images: Record<string, unknown> | null,
   options: {
     middlewareMatcher?: string;
+    middlewareWithoutMatcher?: boolean;
     middlewareSource?: string;
     publicFiles?: string[];
     basePath?: string;
@@ -152,6 +153,11 @@ function writeStagedDir(
   // SVG bytes hiding behind a raster extension: the dangerouslyAllowSVG gate must
   // fire on the sniffed type, not the claimed one.
   writeFileSync(path.join(dir, "public", "evil.png"), SVG_BODY);
+  // Next 16.5 e2e avif-svg-signature-confusion's payload: an SVG whose leading comment carries
+  // the AVIF `ftyp` brand, labelled .avif. The upstream deploy assertion is excluded in
+  // test/deploy-tests-manifest.adapter-k8s.json (it expects a platform CDN's passthrough), so
+  // the adapter keeps its own rejection test below.
+  writeFileSync(path.join(dir, "public", "confused.avif"), `<!--ftypavif-->${SVG_BODY}`);
   writeFileSync(path.join(dir, "public", "favicon.ico"), ICO_BODY);
   writeFileSync(path.join(dir, "public", "bitmap.bmp"), BMP_BODY);
   // ICO bytes under a .png name: the bypass decision must come from the sniff too.
@@ -196,13 +202,14 @@ function writeStagedDir(
       i18n: null,
       buildId: "imgbuild1",
       basePath: options.basePath ?? "",
-      middleware: options.middlewareMatcher
-        ? {
-            filePath: path.join(dir, "mw.mjs"),
-            runtime: "nodejs",
-            matchers: [{ regexp: options.middlewareMatcher }],
-          }
-        : null,
+      middleware:
+        options.middlewareMatcher || options.middlewareWithoutMatcher
+          ? {
+              filePath: path.join(dir, "mw.mjs"),
+              runtime: "nodejs",
+              matchers: options.middlewareMatcher ? [{ regexp: options.middlewareMatcher }] : [],
+            }
+          : null,
       poolAssignments: options.poolAssignments ?? {},
       pprRoutes: {},
       nextVersion: "16.3.8",
@@ -249,6 +256,7 @@ const envKeys = [
   "CONFIG_DIR",
   "RELEASE_NAME",
   "INTERNAL_HEADER_SECRET",
+  "__NEXT_PRIVATE_ORIGIN",
 ];
 
 interface BootedServer {
@@ -270,6 +278,7 @@ function makeBooter() {
       images: Record<string, unknown> | null,
       options: {
         middlewareMatcher?: string;
+        middlewareWithoutMatcher?: boolean;
         middlewareSource?: string;
         publicFiles?: string[];
         basePath?: string;
@@ -278,6 +287,8 @@ function makeBooter() {
         pathnames?: string[];
         poolAssignments?: Record<string, string>;
         internalSecret?: string;
+        /** Listen port; 0 asks the kernel for one, as the local e2e topology does. */
+        port?: number;
       } = {},
     ): Promise<BootedServer> {
       listenersBefore = Object.fromEntries(
@@ -286,16 +297,20 @@ function makeBooter() {
       savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
       savedCwd = process.cwd();
       staged = writeStagedDir(images, options);
-      const port = await getFreePort();
+      const port = options.port ?? (await getFreePort());
       process.env.POOL_NAME = "main";
       process.env.NEXT_BUILD_ID = "imgbuild1";
       process.env.PORT = String(port);
+      // start() records the bound origin here when unset; it is how a port-0 boot learns its port.
+      delete process.env.__NEXT_PRIVATE_ORIGIN;
       process.env.CONFIG_DIR = staged.configDir;
       if (options.internalSecret) process.env.INTERNAL_HEADER_SECRET = options.internalSecret;
       else delete process.env.INTERNAL_HEADER_SECRET;
       process.chdir(staged.dir);
       server = await startPoolServer();
-      return { port, close: () => server!.close() };
+      const addr = server.server.address();
+      const boundPort = typeof addr === "object" && addr ? addr.port : 0;
+      return { port: port === 0 ? boundPort : port, close: () => server!.close() };
     },
     async cleanup(): Promise<void> {
       if (server) await server.close().catch(() => undefined);
@@ -558,6 +573,14 @@ describe("image optimizer parity — default config", () => {
     // An SVG at /evil.png previously classified as image/png from the extension and
     // sailed past the dangerouslyAllowSVG gate into sharp.
     const res = await fetch(`http://127.0.0.1:${port}/_next/image?url=/evil.png&w=640&q=75`);
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe('"url" parameter is valid but image type is not allowed');
+  });
+
+  it("400s an SVG disguised with an AVIF ftyp brand (signature confusion)", async () => {
+    const res = await fetch(`http://127.0.0.1:${port}/_next/image?url=/confused.avif&w=256&q=75`, {
+      headers: { accept: "image/webp" },
+    });
     expect(res.status).toBe(400);
     expect(await res.text()).toBe('"url" parameter is valid but image type is not allowed');
   });
@@ -1388,6 +1411,32 @@ export function proxy(request) {
     }
   });
 
+  // Next 16.5 e2e og-api "after image optimization": `PORT=0` binds an ephemeral port, and the
+  // loopback re-entry used the CONFIGURED port — `127.0.0.1:0`, EADDRNOTAVAIL — so every
+  // route-served source answered 500. The re-entry must target the port the pool listens on.
+  it("re-enters on the bound port when the pool was started with PORT=0", async () => {
+    const scoped = makeBooter();
+    try {
+      const { port: bound } = await scoped.boot(null, {
+        port: 0,
+        middlewareMatcher: "^\\/dynamic-image$",
+        middlewareSource: `const GIF = Buffer.from("${ANIMATED_GIF_BODY.toString("base64")}", "base64");
+export function proxy() {
+  return new Response(GIF, { headers: { "content-type": "image/gif" } });
+}\n`,
+      });
+      expect(bound).toBeGreaterThan(0);
+      const res = await fetch(
+        `http://127.0.0.1:${bound}/_next/image?url=${encodeURIComponent("/dynamic-image")}&w=640&q=75`,
+      );
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("image/gif");
+      await res.arrayBuffer();
+    } finally {
+      await scoped.cleanup();
+    }
+  });
+
   it("continues the optimizer after middleware when an app catch-all also matches", async () => {
     const scoped = makeBooter();
     try {
@@ -1689,5 +1738,63 @@ export function proxy() {
     const denied = await rawGet(port, endpoint, {});
     expect(denied.status).toBe(400);
     expect(denied.headers["content-type"] ?? "").not.toContain("image/");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Next 16.5 `rsc-contract` inverted-gate parity:
+// `rsc-contract.test.ts` marks "runs Proxy without a matcher on image optimization"
+// `@gate !deploy` because Vercel skips Proxy on `/_next/image` itself. Our deploy manifest
+// skips those two inverted-gate cases so the suite passes, so pin the documented `next start`
+// behaviour here directly at the HTTP boundary.
+// ---------------------------------------------------------------------------
+describe("image optimizer — Proxy without a matcher (rsc-contract parity)", () => {
+  const booter = makeBooter();
+  afterEach(async () => booter.cleanup());
+
+  it("runs Proxy without a matcher on /_next/image and preserves its response headers", async () => {
+    const { port } = await booter.boot(null, {
+      middlewareWithoutMatcher: true,
+      middlewareSource: `export function proxy(request) {
+  const { pathname } = new URL(request.url);
+  return new Response(null, {
+    headers: {
+      "x-middleware-next": "1",
+      "x-contract-proxy-path": pathname,
+    },
+  });
+}
+`,
+      publicFiles: ["photo.jpg"],
+      pathnames: ["/photo.jpg"],
+      poolAssignments: { "/photo.jpg": "main" },
+    });
+    const res = await fetch(`http://127.0.0.1:${port}/_next/image?url=%2Fphoto.jpg&w=64&q=75`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-contract-proxy-path")).toBe("/_next/image");
+    expect(res.headers.get("content-type")).toMatch(/^image\//);
+    expect((await res.arrayBuffer()).byteLength).toBeGreaterThan(0);
+  });
+
+  it("lets Proxy without a matcher block /_next/image before optimization runs", async () => {
+    const { port } = await booter.boot(null, {
+      middlewareWithoutMatcher: true,
+      middlewareSource: `export function proxy(request) {
+  const { pathname } = new URL(request.url);
+  if (pathname === "/_next/image") {
+    return new Response("blocked by proxy", {
+      status: 403,
+      headers: { "x-contract-proxy-path": pathname },
+    });
+  }
+  return new Response(null, { headers: { "x-middleware-next": "1" } });
+}
+`,
+      publicFiles: ["photo.jpg"],
+    });
+    const res = await fetch(`http://127.0.0.1:${port}/_next/image?url=%2Fphoto.jpg&w=64&q=75`);
+    expect(res.status).toBe(403);
+    expect(res.headers.get("x-contract-proxy-path")).toBe("/_next/image");
+    expect(await res.text()).toBe("blocked by proxy");
   });
 });

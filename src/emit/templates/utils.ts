@@ -306,7 +306,7 @@ export function findBuildIdNameCollision(
 // ("cannot unmarshal bool into … metadata.labels"). N61 quoted the POOL name at every label
 // and selector for exactly this reason but left the release name bare; every template now
 // quotes it too, which is the fix that also covers names added later.
-const RELEASE_NAME_RE = /^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$/;
+const RELEASE_NAME_RE = /^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$/;
 const PROJECT_ID_RE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 const GCP_RESOURCE_NAME_RE = /^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$/;
 const REGION_RE = /^[a-z0-9-]+$/;
@@ -338,7 +338,7 @@ export function assertSafeReleaseName(releaseName: string): void {
     throw new Error(
       `Invalid releaseName "${releaseName}": must match ${RELEASE_NAME_RE} ` +
         `(lowercase letters, digits, and hyphens only, max 40 chars, ` +
-        `must start and end with a letter or digit).`,
+        `must start with a lowercase letter and end with a letter or digit).`,
     );
   }
 }
@@ -373,8 +373,34 @@ export function assertSafeImageRegistry(registry: string): void {
 // A COMPLETE OCI image reference for a direct Deployment render:
 // `<registry>/<repo>[:tag][@sha256:…]`. Deliberately excludes the `"`/`\`/whitespace that
 // could break the scalar, and any scheme.
+const IMAGE_REPOSITORY_RE =
+  /^[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*(?:\/[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*)*$/;
 const IMAGE_REFERENCE_RE =
-  /^[a-z0-9][a-z0-9._-]*(:[0-9]+)?(\/[a-z0-9]+([._-][a-z0-9]+)*)*(:[A-Za-z0-9._-]{1,128})?(@sha256:[a-f0-9]{64})?$/;
+  /^[a-z0-9][a-z0-9._-]*(:[0-9]+)?(\/[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*)*(:[A-Za-z0-9._-]{1,128})?(@sha256:[a-f0-9]{64})?$/;
+
+/**
+ * Validate an OCI repository path (no registry host, no tag, no digest, no leading/trailing
+ * slash), matching OCI Distribution Spec repository path components (`[a-z0-9]` with `.`,
+ * `_`, `__`, `-+` separators and `/` path segments).
+ */
+export function assertSafeImageRepository(
+  repository: unknown,
+  field = "image repository",
+  maxLength = 255,
+): asserts repository is string {
+  if (
+    typeof repository !== "string" ||
+    repository.length === 0 ||
+    repository.length > maxLength ||
+    !IMAGE_REPOSITORY_RE.test(repository)
+  ) {
+    throw new Error(
+      `Invalid ${field} ${JSON.stringify(repository)}: must be a lowercase OCI repository path ` +
+        `(e.g. "my-app", "apps/my-app", or "my-app-ssr"; lowercase letters, digits, ".", "_", ` +
+        `"-", and "/" separators only, max ${maxLength} chars, no tag, digest, or scheme).`,
+    );
+  }
+}
 
 export function assertSafeImageReference(image: string): void {
   if (image.length > 512 || !IMAGE_REFERENCE_RE.test(image)) {
@@ -384,6 +410,45 @@ export function assertSafeImageReference(image: string): void {
         `"@sha256:<64 hex>"), with no scheme, quotes, or whitespace.`,
     );
   }
+}
+
+/**
+ * Debian Policy §5.6.1 package name charset: lowercase letters, digits, `+`, `-`, `.`;
+ * at least 2 characters, starting with alphanumeric (forbids leading `-` so no package
+ * name can be parsed as an `apt-get` flag, and excludes all shell/Dockerfile metachars).
+ */
+const DEBIAN_PACKAGE_NAME_RE = /^[a-z0-9][a-z0-9.+-]{1,127}$/;
+
+export function assertSafeSystemPackageName(
+  pkg: unknown,
+  field = "image.systemPackages",
+): asserts pkg is string {
+  if (typeof pkg !== "string" || !DEBIAN_PACKAGE_NAME_RE.test(pkg)) {
+    throw new Error(
+      `Invalid Debian package name ${JSON.stringify(pkg)} in ${field}: must match ` +
+        `${DEBIAN_PACKAGE_NAME_RE} (lowercase letters, digits, ".", "+", "-" only, 2-128 chars, ` +
+        `starting with a letter or digit). Package names are interpolated into the emitted ` +
+        `Dockerfile's RUN apt-get install command.`,
+    );
+  }
+}
+
+/**
+ * Base image reference interpolated into emitted `FROM <baseImage>` lines.
+ * Accepts standard OCI image references (tag and/or `@sha256:<64 hex>` digest), rejecting
+ * whitespace, quotes, newlines, or Dockerfile instruction breakouts.
+ */
+export function assertSafeBaseImage(
+  baseImage: unknown,
+  field = "image.baseImage",
+): asserts baseImage is string {
+  if (typeof baseImage !== "string" || baseImage.length === 0) {
+    throw new Error(
+      `Invalid ${field} ${JSON.stringify(baseImage)}: expected a non-empty OCI image reference ` +
+        `(e.g. "node:24-slim" or "node:24-trixie-slim@sha256:<64 hex>").`,
+    );
+  }
+  assertSafeImageReference(baseImage);
 }
 
 export function assertSafeBuildId(buildId: string): void {
@@ -783,6 +848,47 @@ export function assertSafeQuantity(value: string, field: string): void {
   }
 }
 
+/**
+ * Parse a validated Kubernetes CPU quantity into integer millicores (e.g. `"250m"` -> `250`,
+ * `"0.5"` -> `500`, `"1"` -> `1000`), or `undefined` if the string is not a CPU quantity.
+ */
+export function parseCpuQuantityMillicores(value: string): number | undefined {
+  const match = /^([0-9]+(?:\.[0-9]+)?)(m)?$/.exec(value);
+  if (!match) return undefined;
+  const numeric = Number(match[1]);
+  if (!Number.isFinite(numeric)) return undefined;
+  return match[2] === "m" ? Math.round(numeric) : Math.round(numeric * 1000);
+}
+
+const MEMORY_UNIT_MULTIPLIERS: Record<string, number> = {
+  "": 1,
+  K: 1e3,
+  M: 1e6,
+  G: 1e9,
+  T: 1e12,
+  P: 1e15,
+  E: 1e18,
+  Ki: 1024,
+  Mi: 1024 ** 2,
+  Gi: 1024 ** 3,
+  Ti: 1024 ** 4,
+  Pi: 1024 ** 5,
+  Ei: 1024 ** 6,
+};
+
+/**
+ * Parse a validated Kubernetes memory quantity into bytes (e.g. `"64Mi"` -> `67108864`,
+ * `"1Gi"` -> `1073741824`), or `undefined` if the string is not a memory quantity.
+ */
+export function parseMemoryQuantityBytes(value: string): number | undefined {
+  const match = /^([0-9]+(?:\.[0-9]+)?)([KMGTPE]i?)?$/.exec(value);
+  if (!match) return undefined;
+  const numeric = Number(match[1]);
+  const multiplier = MEMORY_UNIT_MULTIPLIERS[match[2] ?? ""];
+  if (!Number.isFinite(numeric) || multiplier === undefined) return undefined;
+  return numeric * multiplier;
+}
+
 // N85. `readinessProbe.httpGet.path: ${readinessPath}` (deployment.ts) is another BARE YAML
 // scalar sink. Same posture as the quantities above — a narrow charset, rejected rather than
 // escaped. Absolute path, no whitespace, no YAML
@@ -826,6 +932,86 @@ export function assertSafeTargetCPU(value: number, field: string): void {
   assertSafeInteger(value, field, 1, 10_000);
 }
 
+export function assertSafeTargetMemory(value: number, field: string): void {
+  // Same semantics as targetCPU: percentage of requested memory, interpolated as a bare scalar.
+  assertSafeInteger(value, field, 1, 10_000);
+}
+
+const VALID_SELECT_POLICIES = new Set(["Max", "Min", "Disabled"]);
+const VALID_SCALING_POLICY_TYPES = new Set(["Pods", "Percent"]);
+
+export function assertSafeHpaScalingRules(
+  rules: {
+    stabilizationWindowSeconds?: number;
+    selectPolicy?: string;
+    policies?: Array<{ type: string; value: number; periodSeconds: number }>;
+  },
+  field: string,
+): void {
+  if (!rules || typeof rules !== "object" || Array.isArray(rules)) {
+    throw new Error(`Invalid ${field}: expected an object.`);
+  }
+  if (rules.stabilizationWindowSeconds !== undefined) {
+    assertSafeInteger(
+      rules.stabilizationWindowSeconds,
+      `${field}.stabilizationWindowSeconds`,
+      0,
+      3600,
+    );
+  }
+  if (rules.selectPolicy !== undefined && !VALID_SELECT_POLICIES.has(rules.selectPolicy)) {
+    throw new Error(
+      `Invalid ${field}.selectPolicy: expected "Max", "Min", or "Disabled", got ` +
+        `${JSON.stringify(rules.selectPolicy)}.`,
+    );
+  }
+  if (rules.policies !== undefined) {
+    if (!Array.isArray(rules.policies) || rules.policies.length === 0) {
+      throw new Error(`Invalid ${field}.policies: expected a non-empty array of scaling policies.`);
+    }
+    for (const [i, policy] of rules.policies.entries()) {
+      const pField = `${field}.policies[${i}]`;
+      if (!policy || typeof policy !== "object" || Array.isArray(policy)) {
+        throw new Error(`Invalid ${pField}: expected an object.`);
+      }
+      if (!VALID_SCALING_POLICY_TYPES.has(policy.type)) {
+        throw new Error(
+          `Invalid ${pField}.type: expected "Pods" or "Percent", got ` +
+            `${JSON.stringify(policy.type)}.`,
+        );
+      }
+      assertSafeInteger(policy.value, `${pField}.value`, 1, 10_000);
+      assertSafeInteger(policy.periodSeconds, `${pField}.periodSeconds`, 1, 1800);
+    }
+  }
+}
+
+export function assertSafeHpaBehavior(
+  behavior: {
+    scaleUp?: {
+      stabilizationWindowSeconds?: number;
+      selectPolicy?: string;
+      policies?: Array<{ type: string; value: number; periodSeconds: number }>;
+    };
+    scaleDown?: {
+      stabilizationWindowSeconds?: number;
+      selectPolicy?: string;
+      policies?: Array<{ type: string; value: number; periodSeconds: number }>;
+    };
+  },
+  field: string,
+): void {
+  if (!behavior || typeof behavior !== "object" || Array.isArray(behavior)) {
+    throw new Error(`Invalid ${field}: expected an object.`);
+  }
+  if (behavior.scaleUp !== undefined) {
+    assertSafeHpaScalingRules(behavior.scaleUp, `${field}.scaleUp`);
+  }
+  if (behavior.scaleDown !== undefined) {
+    assertSafeHpaScalingRules(behavior.scaleDown, `${field}.scaleDown`);
+  }
+}
+
 // N61. Pool names are operator-supplied (`next.config` `pools` keys) and land in K8s
 // LABEL VALUES (`app.kubernetes.io/component`), label SELECTORS, and an HTTPRoute header
 // match value. Two failures the old `/^[a-z0-9-]+$/` allowed:
@@ -862,13 +1048,130 @@ export function assertSafeTelemetryProviderName(providerName: string): void {
   }
 }
 
+/**
+ * Validate the `trustForwardedHost` opt-in at config time and at every template/manifest
+ * consumption point (AGENTS.md). Rejects non-boolean values (e.g. `"true"` or `1`) rather than
+ * coercing them: flipping the forwarding-host trust boundary must be an explicit boolean.
+ */
+export function assertSafeTrustForwardedHost(
+  value: unknown,
+  field = "trustForwardedHost",
+): asserts value is boolean {
+  if (typeof value !== "boolean") {
+    throw new Error(
+      `Invalid ${field} ${JSON.stringify(value)}: expected a boolean (true or false).`,
+    );
+  }
+}
+
+/**
+ * The forwarding-rule list filter for one IP address, accepted by both Compute's REST `filter`
+ * parameter (AIP-160) and gcloud's `--filter`: `IPAddress = "<address>"`.
+ *
+ * Validated at the point of consumption (the address comes back from the Compute API, then
+ * reaches a filter expression), then quoted: in both grammars a bare IPv6 literal's `:` is the
+ * "has" operator, so `IPAddress=2001:db8::1` is not an equality test at all, and the REST list
+ * fails with HTTP 400. A double-quoted value is one string literal in both; an IP address never
+ * needs escaping inside it. `init` reserves an IPv4 address today, so the IPv6 half is defensive
+ * and has not been exercised against live GCP (integration review F4).
+ */
+export function forwardingRuleIpFilter(address: string): string {
+  // isIP accepts an IPv6 zone id (`fe80::1%eth0`); a global forwarding rule never has one, and
+  // the Job's shell twin refuses `%` too.
+  if (isIP(address) === 0 || address.includes("%")) {
+    throw new Error(
+      `Refusing to build a Compute forwarding-rule filter from a non-IP address value ` +
+        `${JSON.stringify(address)}.`,
+    );
+  }
+  return `IPAddress = ${JSON.stringify(address)}`;
+}
+
 import type { EnvValue, EnvFromSource } from "../../types.js";
+
+// Reserved independently of which optional fields the current build emits. The
+// template inventory regression test checks this list against the emitted names.
+const RESERVED_ENV_NAMES = new Set([
+  "ROUTING_DRAIN_DELAY_MS",
+  "NODE_ENV",
+  "NEXT_BUILD_ID",
+  "POOL_NAME",
+  "RELEASE_NAME",
+  "ADAPTER_K8S_PROVIDER_NAME",
+  "ADAPTER_K8S_LISTEN_HOST",
+  "ADAPTER_K8S_MIDDLE_CACHE",
+  "ADAPTER_K8S_RETENTION_FILE",
+  "INTERNAL_HEADER_SECRET",
+  "VALKEY_URL",
+  "VALKEY_AUTH",
+  "VALKEY_CA_CERT",
+  "PORT",
+  "CONFIG_DIR",
+  "BAKED_CONFIG_DIR",
+  "HEALTH_PORT",
+  "ROUTING_TRANSPORT",
+  "ROUTING_FAIL_OPEN",
+  "ROUTING_REQUEST_TIMEOUT_MS",
+  "NAMESPACE",
+  "NEXT_DEPLOYMENT_ID",
+  "TLS_CERT_FILE",
+  "TLS_KEY_FILE",
+  "ADAPTER_K8S_ROUTING_INSECURE_PLAINTEXT",
+  "ADAPTER_K8S_SHUTDOWN_GRACE_MS",
+  "GOMEMLIMIT",
+  "MIDDLE_CACHE_LISTEN_ADDRESS",
+  "EMIT_METADATA_PATH",
+  "FORCE_PROMOTION",
+  "CLOUDSDK_CORE_PROJECT",
+  "CLOUDSDK_CONFIG",
+  "TRUST_INTERNAL_HEADERS",
+  "ADAPTER_K8S_TRUST_FORWARDED_HOST",
+  "__NEXT_PRIVATE_ORIGIN",
+  "ADAPTER_K8S_DIST_DIR",
+  "ADAPTER_K8S_DEBUG_ACTIONS",
+  "NEXT_ENABLE_ADAPTER",
+  // Cache keyspace identity (valkey-secret.ts / keyspace.ts): emitted on every pool pod so
+  // neither user env nor envFrom can move an app's Valkey keys into another app's keyspace.
+  "POD_NAMESPACE",
+  "ADAPTER_K8S_CACHE_KEYSPACE",
+]);
+
+/**
+ * Names a template emits but the operator may ALSO set, because the template folds the user's
+ * value into its own single entry instead of rendering both (so no Kubernetes duplicate-key
+ * "last one wins" can drop either side). Deliberately not in RESERVED_ENV_NAMES; the template
+ * inventory test (tests/emit/deployment-env.test.ts) exempts exactly these.
+ *
+ * NODE_OPTIONS: the routing Deployment derives `--max-old-space-size` from its memory limit and
+ * merges the user's own flags into that one entry; a user heap flag or a Secret/ConfigMap ref
+ * replaces the derived entry (routing-service-deployment.ts).
+ */
+export const ADAPTER_MERGED_ENV_NAMES: ReadonlySet<string> = new Set(["NODE_OPTIONS"]);
+
+// POSIX-ish, and the subset Kubernetes accepts for an env var name. Deliberately excludes
+// lowercase: a lowercase name is almost always a typo for the uppercase one, and admitting
+// both invites a pair that differs only by case.
+const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/;
+
+export function assertSafeUserEnvName(name: string, where: string): void {
+  if (!ENV_NAME_RE.test(name)) {
+    throw new Error(
+      `${where} env has an invalid environment variable name ${JSON.stringify(name)}. ` +
+        `Names must match ${ENV_NAME_RE.source} (uppercase letters, digits and underscores, ` +
+        `not starting with a digit).`,
+    );
+  }
+  if (RESERVED_ENV_NAMES.has(name) || name.startsWith("__NEXT_PREVIEW_MODE_")) {
+    throw new Error(
+      `${where} env sets ${name}, which is reserved by the adapter. Choose a different name.`,
+    );
+  }
+}
 
 /**
  * User-supplied runtime environment, rendered for a container spec whose fields sit at
- * 10-space indent (both the pool and routing-service Deployments). Rendered AFTER the
- * adapter's own entries — Kubernetes takes the last occurrence of a duplicated name, so the
- * ordering makes "user config can never shadow a built-in" a property of the output.
+ * 10-space indent (both the pool and routing-service Deployments). Kubelet walks env
+ * in order and overwrites duplicate names, so adapter entries follow user entries.
  *
  * Every interpolated string is JSON.stringify'd (env values must be YAML strings; a bare
  * `1.20` or `yes` would parse as a float/bool and be rejected at apply time) and then
@@ -883,15 +1186,16 @@ export function renderUserEnvBlocks(
 ): { userEnv: string; userEnvFrom: string } {
   const yamlStr = (value: string): string => escapeHelmActions(JSON.stringify(value));
   const envEntries = Object.entries(env ?? {}).map(([name, value]) => {
+    assertSafeUserEnvName(name, "Pod");
     if (typeof value === "string") {
-      return `            - name: ${name}\n              value: ${yamlStr(value)}`;
+      return `            - name: ${yamlStr(name)}\n              value: ${yamlStr(value)}`;
     }
     const isSecret = "secret" in value;
     const refKind = isSecret ? "secretKeyRef" : "configMapKeyRef";
     const refName = isSecret ? value.secret : value.configMap;
     const optional = value.optional === true ? `\n                  optional: true` : "";
     return (
-      `            - name: ${name}\n` +
+      `            - name: ${yamlStr(name)}\n` +
       `              valueFrom:\n` +
       `                ${refKind}:\n` +
       `                  name: ${yamlStr(refName)}\n` +

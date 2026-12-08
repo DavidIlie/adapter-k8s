@@ -137,6 +137,23 @@ describe("validateRscCacheBustingParam (per-request verdict)", () => {
     expect(unvalidated(headers, "?_rsc=DEADBEEFdeadbeef")).toBe(true);
   });
 
+  it("validates Next 16.5 runtime-navigation prefetches (`next-router-prefetch: 4`)", () => {
+    // Values computed by Next 16.5.0's own cache-busting-search-param module
+    // (computeCacheBustingSearchParam("4", undefined, stateTree, undefined) and the legacy
+    // form). Treating `4` as unknown hashed it as header-less and forced every such request
+    // uncacheable (G11).
+    const headers = {
+      rsc: "1",
+      "next-router-prefetch": "4",
+      "next-router-state-tree": "%5B%22%22%2C%7B%7D%5D",
+    };
+    expect(verdict(headers, "").expected).toBe("UxZXMOy6mLutlyy0");
+    expect(unvalidated(headers, "?_rsc=UxZXMOy6mLutlyy0")).toBe(false);
+    expect(unvalidated(headers, "?_rsc=fxaer")).toBe(false);
+    // A header-less hash must not authenticate the runtime-navigation variant.
+    expect(unvalidated(headers, "?_rsc=OxBCQ2sR9P8GlKR3")).toBe(true);
+  });
+
   it("rejects a hash bound to a DIFFERENT header set (the poisoning attempt)", () => {
     // Same URL + same `_rsc`, one header flipped: the hash no longer authenticates the
     // headers, so the response must not be storable under that URL.

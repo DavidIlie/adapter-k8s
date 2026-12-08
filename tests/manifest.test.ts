@@ -3,7 +3,11 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildRoutingManifest, collectOutputPathnames } from "../src/manifest.js";
+import {
+  buildRoutingManifest,
+  collectOutputPathnames,
+  separateConfigSetCookies,
+} from "../src/manifest.js";
 import {
   mockAppPage,
   mockAppRoute,
@@ -745,7 +749,7 @@ describe("buildRoutingManifest", () => {
       });
     }
 
-    function build(prerenders: ReturnType<typeof mockPrerender>[]) {
+    function build(prerenders: ReturnType<typeof mockPrerender>[], basePath = "") {
       const outputs = mockOutputs({
         appPages: [mockAppPage({ pathname: "/x/[id]" })],
         prerenders,
@@ -758,7 +762,7 @@ describe("buildRoutingManifest", () => {
         outputs,
         pools,
         buildId: "test123",
-        basePath: "",
+        basePath,
         i18n: null,
         nextVersion: "16.2.0",
         projectDir: dir,
@@ -787,6 +791,52 @@ describe("buildRoutingManifest", () => {
       ]);
       expect(manifest.pprCapableRoutes).toEqual({
         "/[lang]/x/[id]": { rootParams: ["lang"] },
+      });
+    });
+
+    // prerender-manifest.json keys routes without the basePath; adapter outputs carry it. A raw
+    // lookup missed every template of a basePath app (Next 16.5 e2e adapter-route-navigation).
+    it("matches prerender-manifest routes under a basePath", () => {
+      writePrerenderManifest({
+        dynamicRoutes: { "/[team]/x/[id]": { fallbackRootParams: ["team"] } },
+      });
+      const manifest = build(
+        [template("/base/[team]/x/[id]", 1), rscSibling("/base/[team]/x/[id]", 1, undefined)],
+        "/base",
+      );
+      expect(manifest.pprCapableRoutes).toEqual({
+        "/base/[team]/x/[id]": { rootParams: ["team"] },
+      });
+    });
+
+    it("matches basePath-prefixed output pathnames against the basePath-free manifest", () => {
+      // build-complete.ts prefixes output pathnames with basePath; prerender-manifest keys are
+      // unprefixed (G10).
+      writePrerenderManifest({
+        dynamicRoutes: { "/[lang]/x/[id]": { fallbackRootParams: ["lang"] } },
+      });
+      const outputs = mockOutputs({
+        appPages: [mockAppPage({ pathname: "/docs/[lang]/x/[id]" })],
+        prerenders: [
+          template("/docs/[lang]/x/[id]", 1),
+          rscSibling("/docs/[lang]/x/[id]", 1, undefined),
+        ],
+      });
+      const pools = new Map<string, PoolDefinition>([
+        ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
+      ]);
+      const manifest = buildRoutingManifest({
+        routing: mockRouting(),
+        outputs,
+        pools,
+        buildId: "test123",
+        basePath: "/docs",
+        i18n: null,
+        nextVersion: "16.2.0",
+        projectDir: dir,
+      });
+      expect(manifest.pprCapableRoutes).toEqual({
+        "/docs/[lang]/x/[id]": { rootParams: ["lang"] },
       });
     });
 
@@ -951,5 +1001,408 @@ describe("buildRoutingManifest public files", () => {
     } finally {
       rmSync(projectDir, { recursive: true, force: true });
     }
+  });
+
+  it("emits ONLY basePath-prefixed public pathnames (no unprefixed leak) and adds default-locale variants only when i18n is set", async () => {
+    const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+    const os = await import("node:os");
+    const nodePath = await import("node:path");
+    const projectDir = mkdtempSync(nodePath.join(os.tmpdir(), "manifest-public-bp-"));
+    try {
+      mkdirSync(nodePath.join(projectDir, "public"), { recursive: true });
+      writeFileSync(nodePath.join(projectDir, "public", "file.txt"), "PUBLIC-FILE");
+      writeFileSync(nodePath.join(projectDir, "public", "hello world.txt"), "SPACE");
+      const outputs = mockOutputs({
+        appPages: [mockAppPage({ pathname: "/basepath/hello" })],
+      });
+      const pools = new Map<string, PoolDefinition>([
+        ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
+      ]);
+
+      // 1) basePath without i18n: ONLY basePath-prefixed entries (no unprefixed /file.txt, no locale entries)
+      const bpOnly = buildRoutingManifest({
+        routing: mockRouting(),
+        outputs,
+        pools,
+        buildId: "b",
+        basePath: "/basepath",
+        i18n: null,
+        trailingSlash: false,
+        nextVersion: "16.5.0",
+        projectDir,
+      } as any);
+      expect(bpOnly.pathnames).toContain("/basepath/file.txt");
+      expect(bpOnly.pathnames).toContain("/basepath/hello world.txt");
+      expect(bpOnly.pathnames).toContain("/basepath/hello%20world.txt");
+      expect(bpOnly.pathnames).not.toContain("/file.txt");
+      expect(bpOnly.pathnames).not.toContain("/hello world.txt");
+      expect(bpOnly.poolAssignments["/basepath/file.txt"]).toBeUndefined();
+
+      // 2) basePath + i18n (defaultLocale + domain defaultLocale): adds ONLY default locales, never non-default
+      const bpI18n = buildRoutingManifest({
+        routing: mockRouting(),
+        outputs,
+        pools,
+        buildId: "b",
+        basePath: "/basepath",
+        i18n: {
+          locales: ["en", "sv", "nl"],
+          defaultLocale: "en",
+          domains: [{ domain: "example.nl", defaultLocale: "nl" }],
+        },
+        trailingSlash: false,
+        nextVersion: "16.5.0",
+        projectDir,
+      } as any);
+      expect(bpI18n.pathnames).toContain("/basepath/file.txt");
+      expect(bpI18n.pathnames).toContain("/basepath/en/file.txt");
+      expect(bpI18n.pathnames).toContain("/basepath/nl/file.txt");
+      expect(bpI18n.pathnames).toContain("/basepath/en/hello%20world.txt");
+      expect(bpI18n.pathnames).not.toContain("/file.txt");
+      expect(bpI18n.pathnames).not.toContain("/en/file.txt");
+      expect(bpI18n.pathnames).not.toContain("/basepath/sv/file.txt");
+    } finally {
+      rmSync(projectDir, { recursive: true, force: true });
+    }
+  });
+
+  it("lets ext_proc routing-service match i18n public files ahead of a catch-all page and fallback rewrite", async () => {
+    const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+    const os = await import("node:os");
+    const nodePath = await import("node:path");
+    const { createRequestHandler } = await import("../src/routing-service/handler.js");
+    const projectDir = mkdtempSync(nodePath.join(os.tmpdir(), "manifest-extproc-i18n-"));
+    try {
+      mkdirSync(nodePath.join(projectDir, "public"), { recursive: true });
+      writeFileSync(nodePath.join(projectDir, "public", "file.txt"), "PUBLIC-FILE");
+      const pages = ["en", "sv", "nl"].map((l) =>
+        mockAppPage({ id: `/basepath/${l}/[...slug]`, pathname: `/basepath/${l}/[...slug]` }),
+      );
+      const outputs = mockOutputs({ pages });
+      const pools = new Map<string, PoolDefinition>([
+        ["main", { name: "main", outputs: pages, config: { routes: ["pages"] } }],
+      ]);
+      const manifest = buildRoutingManifest({
+        routing: mockRouting({
+          dynamicRoutes: [
+            {
+              source: "/basepath/:nextLocale/[...slug]",
+              sourceRegex: "^\\/basepath[/]?(?<nextLocale>[^/]{1,})/(?<nxtPslug>.+?)(?:/)?$",
+              destination: "/basepath/$nextLocale/[...slug]?nxtPslug=$nxtPslug",
+            },
+          ],
+          fallback: [
+            {
+              source: "/basepath/:path*",
+              sourceRegex: "^\\/basepath(?:/(.*))?$",
+              destination: "https://legacy.example.com/$1",
+            },
+          ],
+        }),
+        outputs,
+        pools,
+        buildId: "b",
+        basePath: "/basepath",
+        i18n: {
+          locales: ["en", "sv", "nl"],
+          defaultLocale: "en",
+          domains: [{ domain: "example.nl", defaultLocale: "nl" }],
+        },
+        trailingSlash: false,
+        nextVersion: "16.5.0",
+        projectDir,
+      } as any);
+
+      const handle = createRequestHandler(manifest, null);
+      const dispatch = async (reqPath: string, authority = "example.com") => {
+        const res = await handle([
+          { key: ":method", value: "GET" },
+          { key: ":path", value: reqPath },
+          { key: ":authority", value: authority },
+          { key: ":scheme", value: "https" },
+          { key: "host", value: authority },
+        ]);
+        const setHeaders = res.requestHeaders?.response?.headerMutation?.setHeaders ?? [];
+        const map = new Map(setHeaders.map((h) => [h.header.key, h.header.value]));
+        return {
+          immediateStatus: res.immediateResponse?.status?.code,
+          outputId: map.get("x-output-id"),
+          invokePath: map.get("x-invoke-path"),
+          extRewrite: map.get("x-external-rewrite-url"),
+        };
+      };
+
+      // Default locale (implicit + explicit) and domain default locale resolve to the public file,
+      // NOT the catch-all page and NOT the external fallback rewrite.
+      expect(await dispatch("/basepath/file.txt")).toEqual({
+        immediateStatus: undefined,
+        outputId: "/basepath/en/file.txt",
+        invokePath: "/basepath/en/file.txt",
+        extRewrite: undefined,
+      });
+      expect(await dispatch("/basepath/en/file.txt")).toEqual({
+        immediateStatus: undefined,
+        outputId: "/basepath/en/file.txt",
+        invokePath: undefined,
+        extRewrite: undefined,
+      });
+      expect(await dispatch("/basepath/file.txt", "example.nl")).toEqual({
+        immediateStatus: undefined,
+        outputId: "/basepath/nl/file.txt",
+        invokePath: "/basepath/nl/file.txt",
+        extRewrite: undefined,
+      });
+      expect(await dispatch("/basepath/nl/file.txt")).toEqual({
+        immediateStatus: undefined,
+        outputId: "/basepath/nl/file.txt",
+        invokePath: undefined,
+        extRewrite: undefined,
+      });
+      // Non-default locale falls through check_fs to the catch-all page.
+      expect(await dispatch("/basepath/sv/file.txt")).toEqual({
+        immediateStatus: undefined,
+        outputId: "/basepath/sv/[...slug]",
+        invokePath: undefined,
+        extRewrite: undefined,
+      });
+      // Manifest itself omits unprefixed public pathnames when basePath is set.
+      expect(manifest.pathnames).not.toContain("/file.txt");
+      expect(manifest.pathnames).not.toContain("/en/file.txt");
+
+      // Non-i18n basePath app with a fallback rewrite: ext_proc matches /basepath/file.txt via
+      // check_fs (no fallback rewrite), while /file.txt outside basePath misses check_fs and falls
+      // through to the fallback rewrite (previously /file.txt matched check_fs via manifest.ts).
+      const bpOnlyManifest = buildRoutingManifest({
+        routing: mockRouting({
+          fallback: [
+            {
+              source: "/:path*",
+              sourceRegex: "^(?:/(.*))?$",
+              destination: "https://legacy.example.com/$1",
+            },
+          ],
+        }),
+        outputs: mockOutputs({
+          pages: [mockAppPage({ id: "/basepath/ok", pathname: "/basepath/ok" })],
+        }),
+        pools: new Map<string, PoolDefinition>([
+          [
+            "main",
+            {
+              name: "main",
+              outputs: [mockAppPage({ id: "/basepath/ok", pathname: "/basepath/ok" })],
+              config: { routes: ["pages"] },
+            },
+          ],
+        ]),
+        buildId: "b",
+        basePath: "/basepath",
+        i18n: null,
+        trailingSlash: false,
+        nextVersion: "16.5.0",
+        projectDir,
+      } as any);
+      const bpHandle = createRequestHandler(bpOnlyManifest, null);
+      const bpDispatch = async (reqPath: string) => {
+        const res = await bpHandle([
+          { key: ":method", value: "GET" },
+          { key: ":path", value: reqPath },
+          { key: ":authority", value: "example.com" },
+          { key: ":scheme", value: "https" },
+          { key: "host", value: "example.com" },
+        ]);
+        const setHeaders = res.requestHeaders?.response?.headerMutation?.setHeaders ?? [];
+        const map = new Map(setHeaders.map((h) => [h.header.key, h.header.value]));
+        return {
+          outputId: map.get("x-output-id"),
+          extRewrite: map.get("x-external-rewrite-url"),
+        };
+      };
+      expect(await bpDispatch("/basepath/file.txt")).toEqual({
+        outputId: "/basepath/file.txt",
+        extRewrite: undefined,
+      });
+      expect(await bpDispatch("/file.txt")).toEqual({
+        outputId: undefined,
+        extRewrite: "https://legacy.example.com/file.txt",
+      });
+    } finally {
+      rmSync(projectDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// Review P2: `/r/:path*` -> `/api` and `/r/:path*` -> `/api?path=:path*` compile to the same
+// `/api?path=$1`, but `next start` 16.5 answers `["a","b"]` for the first and `"a/b"` for the
+// second. Only routes-manifest.json keeps the original destination, so the build tags the
+// appended repeat params there.
+describe("appendedArrayParams tagging", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-array-params-"));
+    mkdirSync(path.join(dir, ".next"), { recursive: true });
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  function build(rewrites: unknown, afterFiles: Record<string, unknown>[]) {
+    writeFileSync(path.join(dir, ".next", "routes-manifest.json"), JSON.stringify({ rewrites }));
+    const outputs = mockOutputs({ pagesApi: [] });
+    return buildRoutingManifest({
+      routing: mockRouting({ afterFiles: afterFiles as never }),
+      outputs,
+      pools: new Map<string, PoolDefinition>(),
+      buildId: "test123",
+      basePath: "",
+      i18n: null,
+      nextVersion: "16.5.0",
+      projectDir: dir,
+    });
+  }
+  const compiled = (source: string) => ({
+    source,
+    sourceRegex: "^\\/r(?:\\/((?:[^\\/]+?)(?:\\/(?:[^\\/]+?))*))?(?:\\/)?$",
+    destination: "/api?path=$1",
+  });
+
+  it("tags only the rewrite whose original destination left the param to be appended", () => {
+    const manifest = build(
+      {
+        beforeFiles: [],
+        afterFiles: [
+          { source: "/r/:path*", destination: "/api" },
+          { source: "/r/:path*", destination: "/api?path=:path*" },
+          { source: "/s/:path*", destination: "/api/:path*" },
+        ],
+        fallback: [],
+      },
+      [
+        compiled("/r/:path*"),
+        compiled("/r/:path*"),
+        { ...compiled("/s/:path*"), destination: "/api/$1" },
+      ],
+    );
+    const tags = (manifest.routeGraph.afterFiles as { appendedArrayParams?: string[] }[]).map(
+      (route) => route.appendedArrayParams,
+    );
+    expect(tags).toEqual([["path"], undefined, undefined]);
+  });
+
+  it("reads the legacy bare-array rewrites as afterFiles, and tolerates no manifest", () => {
+    const manifest = build([{ source: "/r/:path*", destination: "/api" }], [compiled("/r/:path*")]);
+    expect(
+      (manifest.routeGraph.afterFiles[0] as { appendedArrayParams?: string[] }).appendedArrayParams,
+    ).toEqual(["path"]);
+    rmSync(path.join(dir, ".next", "routes-manifest.json"));
+    const untagged = buildRoutingManifest({
+      routing: mockRouting({ afterFiles: [compiled("/r/:path*")] as never }),
+      outputs: mockOutputs({}),
+      pools: new Map<string, PoolDefinition>(),
+      buildId: "test123",
+      basePath: "",
+      i18n: null,
+      nextVersion: "16.5.0",
+      projectDir: dir,
+    });
+    expect(
+      (untagged.routeGraph.afterFiles[0] as { appendedArrayParams?: string[] }).appendedArrayParams,
+    ).toBeUndefined();
+  });
+});
+
+// two configured cookies reached the client as one. `next start` 16.5 sends
+// `a=1` and `b=2` for one rule with two Set-Cookie entries and for two rules with one each
+// (/tmp/k8s-impl-scripts/next-probe2.log).
+describe("separateConfigSetCookies", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-config-cookies-"));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  const rules = [
+    {
+      source: "/one-rule",
+      headers: [
+        { key: "Set-Cookie", value: "a=1; Path=/" },
+        { key: "Set-Cookie", value: "b=2; Path=/" },
+      ],
+    },
+    { source: "/two-rules", headers: [{ key: "Set-Cookie", value: "a=1; Path=/" }] },
+    {
+      source: "/two-rules",
+      headers: [
+        { key: "Set-Cookie", value: "b=2; Path=/" },
+        { key: "x-config", value: "yes" },
+      ],
+    },
+    { source: "/param/:id", headers: [{ key: "Set-Cookie", value: "id=:id; Path=/" }] },
+    { source: "/plain", headers: [{ key: "x-plain", value: "1" }] },
+  ];
+  // What Next's convertHeaders emits for those rules: one slot per header name.
+  const compiled = () => [
+    { source: "/one-rule", sourceRegex: "^\\/one-rule$", headers: { "Set-Cookie": "b=2; Path=/" } },
+    {
+      source: "/two-rules",
+      sourceRegex: "^\\/two-rules$",
+      headers: { "Set-Cookie": "a=1; Path=/" },
+    },
+    {
+      source: "/two-rules",
+      sourceRegex: "^\\/two-rules$",
+      headers: { "Set-Cookie": "b=2; Path=/", "x-config": "yes" },
+    },
+    {
+      source: "/param/:id",
+      sourceRegex: "^\\/param(?:\\/([^\\/]+?))$",
+      headers: { "Set-Cookie": "id=$1; Path=/" },
+    },
+    { source: "/plain", sourceRegex: "^\\/plain$", headers: { "x-plain": "1" } },
+    {
+      source: "/:path+/",
+      sourceRegex: "^(?:\\/((?:[^\\/]+?)(?:\\/(?:[^\\/]+?))*))\\/$",
+      headers: { Location: "/$1" },
+      status: 308,
+    },
+  ];
+
+  it("gives every configured cookie its own ordered key, compiled by Next", () => {
+    writeFileSync(path.join(dir, "routes-manifest.json"), JSON.stringify({ headers: rules }));
+    const graph = { beforeMiddleware: compiled() } as never as Parameters<
+      typeof separateConfigSetCookies
+    >[0];
+    separateConfigSetCookies(graph, dir, dir);
+    expect(graph.beforeMiddleware.map((route) => (route as { headers?: unknown }).headers)).toEqual(
+      [
+        {
+          "x-adapter-k8s-config-set-cookie-0000": "a=1; Path=/",
+          "x-adapter-k8s-config-set-cookie-0001": "b=2; Path=/",
+        },
+        { "x-adapter-k8s-config-set-cookie-0002": "a=1; Path=/" },
+        { "x-adapter-k8s-config-set-cookie-0003": "b=2; Path=/", "x-config": "yes" },
+        { "x-adapter-k8s-config-set-cookie-0004": "id=$1; Path=/" },
+        { "x-plain": "1" },
+        { Location: "/$1" },
+      ],
+    );
+  });
+
+  it("leaves a single configured cookie (nothing can collapse) and a missing manifest alone", () => {
+    writeFileSync(
+      path.join(dir, "routes-manifest.json"),
+      JSON.stringify({ headers: [rules[1], rules[4]] }),
+    );
+    const one = {
+      beforeMiddleware: compiled().slice(1, 2).concat(compiled()[4]!),
+    } as never as Parameters<typeof separateConfigSetCookies>[0];
+    separateConfigSetCookies(one, dir, dir);
+    expect((one.beforeMiddleware[0] as { headers?: unknown }).headers).toEqual({
+      "Set-Cookie": "a=1; Path=/",
+    });
+    rmSync(path.join(dir, "routes-manifest.json"));
+    const untouched = { beforeMiddleware: compiled() } as never as Parameters<
+      typeof separateConfigSetCookies
+    >[0];
+    separateConfigSetCookies(untouched, dir, dir);
+    expect(untouched.beforeMiddleware).toEqual(compiled());
   });
 });

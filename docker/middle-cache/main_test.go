@@ -330,3 +330,62 @@ func TestShutdownDrainsInFlightResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestShutdownTimeoutFollowsTheChartsDrainBudget(t *testing.T) {
+	for _, tc := range []struct {
+		env  string
+		want time.Duration
+	}{
+		{"180000", 182 * time.Second},
+		{"15000", 17 * time.Second},
+		// Older charts set nothing; malformed or out-of-range values keep the old default.
+		{"", 60 * time.Second},
+		{"soon", 60 * time.Second},
+		{"0", 60 * time.Second},
+		{"-5", 60 * time.Second},
+		{"86400000", 60 * time.Second},
+	} {
+		t.Setenv(shutdownGraceEnv, tc.env)
+		if got := shutdownTimeout(); got != tc.want {
+			t.Errorf("%s=%q: got %v, want %v", shutdownGraceEnv, tc.env, got, tc.want)
+		}
+	}
+}
+
+func TestShutdownStopsWaitingAtTheBudget(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+	})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- serveUntilStoppedWithin(ctx, server, listener, 100*time.Millisecond) }()
+	go func() {
+		client := &http.Client{Timeout: 3 * time.Second}
+		if res, err := client.Get("http://" + listener.Addr().String()); err == nil {
+			res.Body.Close()
+		}
+	}()
+	<-started
+	stopped := time.Now()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(stopped); elapsed < 100*time.Millisecond {
+			t.Fatalf("returned after %v, before the budget", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("kept waiting past the shutdown budget")
+	}
+}

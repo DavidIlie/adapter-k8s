@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createImageCache } from "../../src/next-runtime/image-cache.js";
 import {
   imageVariantKey,
+  loadImageOptimizerHelpers,
   type ImageParams,
   type OptimizedImage,
 } from "../../src/next-runtime/image-optimizer.js";
@@ -17,7 +18,9 @@ import {
 
 const require = createRequire(import.meta.url);
 const { defaultConfig } = require("next/dist/server/config-shared");
-const { getHash, ImageOptimizerCache } = require("next/dist/server/image-optimizer");
+const { ImageOptimizerCache } = require("next/dist/server/image-optimizer");
+// Same resolution as production: 16.5 moved getHash to image-optimizer/extract-etag.
+const { getHash } = loadImageOptimizerHelpers(require);
 const REPO_ROOT = process.cwd();
 
 function docker(args: string[]): string {

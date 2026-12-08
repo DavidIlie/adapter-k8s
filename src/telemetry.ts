@@ -14,6 +14,7 @@ import {
   type Span,
   type TextMapGetter,
   type TextMapSetter,
+  type UpDownCounter,
 } from "@opentelemetry/api";
 // Type-only: erased at compile time, so this does not couple the telemetry module to the routing
 // module at runtime. The metric's label set is DEFINED there, next to the verdict it reports on.
@@ -36,8 +37,9 @@ let routingRequestInstruments: RequestMetricInstruments | undefined;
 let poolRequestInstruments: RequestMetricInstruments | undefined;
 
 function getRoutingRequestInstruments(): RequestMetricInstruments {
+  if (routingRequestInstruments) return routingRequestInstruments;
   const meter = metrics.getMeter(INSTRUMENTATION_NAME);
-  return (routingRequestInstruments ??= {
+  return (routingRequestInstruments = {
     count: meter.createCounter("adapter_k8s.routing.request.count", {
       description: "Requests processed by the adapter-k8s ext_proc routing service",
       unit: "{request}",
@@ -50,8 +52,9 @@ function getRoutingRequestInstruments(): RequestMetricInstruments {
 }
 
 function getPoolRequestInstruments(): RequestMetricInstruments {
+  if (poolRequestInstruments) return poolRequestInstruments;
   const meter = metrics.getMeter(INSTRUMENTATION_NAME);
-  return (poolRequestInstruments ??= {
+  return (poolRequestInstruments = {
     count: meter.createCounter("adapter_k8s.pool.request.count", {
       description: "Requests processed by an adapter-k8s pool server",
       unit: "{request}",
@@ -64,10 +67,15 @@ function getPoolRequestInstruments(): RequestMetricInstruments {
 }
 
 let dispatchProofRejectedCounter: Counter | undefined;
+let routingActiveStreamsGauge: UpDownCounter | undefined;
+let routingDeadlineExceededCounter: Counter | undefined;
+let routingInFlightGauge: UpDownCounter | undefined;
+let routingHeldPastTimeoutGauge: UpDownCounter | undefined;
 
 function getDispatchProofRejectedCounter(): Counter {
+  if (dispatchProofRejectedCounter) return dispatchProofRejectedCounter;
   const meter = metrics.getMeter(INSTRUMENTATION_NAME);
-  return (dispatchProofRejectedCounter ??= meter.createCounter(
+  return (dispatchProofRejectedCounter = meter.createCounter(
     "adapter_k8s.pool.dispatch_proof.rejected",
     {
       description:
@@ -76,6 +84,100 @@ function getDispatchProofRejectedCounter(): Counter {
       unit: "{request}",
     },
   ));
+}
+
+function getRoutingActiveStreamsGauge(): UpDownCounter {
+  if (routingActiveStreamsGauge) return routingActiveStreamsGauge;
+  const meter = metrics.getMeter(INSTRUMENTATION_NAME);
+  return (routingActiveStreamsGauge = meter.createUpDownCounter(
+    "adapter_k8s.routing.streams.active",
+    {
+      description:
+        "Concurrent HTTP/2 streams currently active on the adapter-k8s ext_proc routing server",
+      unit: "{stream}",
+    },
+  ));
+}
+
+function getRoutingDeadlineExceededCounter(): Counter {
+  if (routingDeadlineExceededCounter) return routingDeadlineExceededCounter;
+  const meter = metrics.getMeter(INSTRUMENTATION_NAME);
+  return (routingDeadlineExceededCounter = meter.createCounter(
+    "adapter_k8s.routing.request.deadline_exceeded",
+    {
+      description:
+        "ext_proc routing requests shed after exceeding the configured per-request handler timeout",
+      unit: "{request}",
+    },
+  ));
+}
+
+function getRoutingInFlightGauge(): UpDownCounter {
+  if (routingInFlightGauge) return routingInFlightGauge;
+  const meter = metrics.getMeter(INSTRUMENTATION_NAME);
+  return (routingInFlightGauge = meter.createUpDownCounter("adapter_k8s.routing.in_flight", {
+    description:
+      "ext_proc requests holding a pod-wide in-flight slot (ROUTING_MAX_IN_FLIGHT_REQUESTS); a " +
+      "request over the cap is handed to the pool untrusted",
+    unit: "{request}",
+  }));
+}
+
+function getRoutingHeldPastTimeoutGauge(): UpDownCounter {
+  if (routingHeldPastTimeoutGauge) return routingHeldPastTimeoutGauge;
+  const meter = metrics.getMeter(INSTRUMENTATION_NAME);
+  return (routingHeldPastTimeoutGauge = meter.createUpDownCounter(
+    "adapter_k8s.routing.in_flight.held_past_timeout",
+    {
+      description:
+        "In-flight slots still held by middleware that outlived its per-request timeout (the " +
+        "slot frees when the middleware promise settles). Near the cap, every new request is " +
+        "handed to the pool: stuck middleware, not load",
+      unit: "{request}",
+    },
+  ));
+}
+
+/** Pod-wide in-flight slot occupancy (+1 reserve, -1 release). See getRoutingInFlightGauge. */
+export function recordRoutingInFlight(delta: 1 | -1, attributes?: Attributes): void {
+  try {
+    getRoutingInFlightGauge().add(delta, attributes);
+  } catch {
+    // See recordRoutingActiveStreams.
+  }
+}
+
+/** Slots held past their request's timeout (+1 on timeout, -1 on settle). */
+export function recordRoutingHeldPastTimeout(delta: 1 | -1, attributes?: Attributes): void {
+  try {
+    getRoutingHeldPastTimeoutGauge().add(delta, attributes);
+  } catch {
+    // See recordRoutingActiveStreams.
+  }
+}
+
+/**
+ * Track concurrent active HTTP/2 streams on the ext_proc server to surface session saturation
+ * before Envoy queues or hits `message_timeout`. Lazily creates the instrument on first stream.
+ */
+export function recordRoutingActiveStreams(delta: 1 | -1, attributes?: Attributes): void {
+  try {
+    getRoutingActiveStreamsGauge().add(delta, attributes);
+  } catch {
+    // A custom meter provider/exporter must never participate in request correctness.
+  }
+}
+
+/**
+ * Record an ext_proc routing request shed because it exceeded its per-request deadline (`timeoutMs`).
+ * Lazily created on first deadline-exceeded event so clean processes emit no extra zero series.
+ */
+export function recordRoutingDeadlineExceeded(attributes: Attributes): void {
+  try {
+    getRoutingDeadlineExceededCounter().add(1, attributes);
+  } catch {
+    // See recordRoutingActiveStreams.
+  }
 }
 
 /**
@@ -108,13 +210,35 @@ export type TraceHeaderCarrier = Record<string, string | string[] | undefined>;
 
 const COMMON_HTTP_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]);
 const PROVIDER_NAME_RE = /^[a-z][a-z0-9-]{0,62}$/;
+const EMPTY_ATTRIBUTES: Readonly<Attributes> = Object.freeze({});
+let cachedProviderEnv: string | undefined;
+let cachedProviderAttrs: Readonly<Attributes> = EMPTY_ATTRIBUTES;
 
 /** Provider identity emitted by the target compiler; ignore an invalid operator override. */
 export function runtimeTelemetryAttributes(): Attributes {
   const providerName = process.env.ADAPTER_K8S_PROVIDER_NAME;
-  return providerName && PROVIDER_NAME_RE.test(providerName)
-    ? { "adapter_k8s.provider.name": providerName }
-    : {};
+  if (providerName !== cachedProviderEnv) {
+    cachedProviderEnv = providerName;
+    cachedProviderAttrs =
+      providerName && PROVIDER_NAME_RE.test(providerName)
+        ? Object.freeze({ "adapter_k8s.provider.name": providerName })
+        : EMPTY_ATTRIBUTES;
+  }
+  return cachedProviderAttrs;
+}
+
+/**
+ * Lowercased header names read by the active global OTel propagator (empty when no propagator is
+ * installed). Lets callers avoid decoding unrelated request headers just to build a trace carrier.
+ */
+export function tracePropagationFields(): readonly string[] {
+  try {
+    const fields = propagation.fields();
+    if (!fields || fields.length === 0) return [];
+    return fields.map((f) => f.toLowerCase());
+  } catch {
+    return [];
+  }
 }
 
 /** Bound the user-controlled HTTP method metric dimension. */
@@ -236,16 +360,18 @@ export function injectTraceHeaders(
   spanContext: Context,
   setHeader: (key: "traceparent" | "tracestate", value: string) => void,
 ): void {
+  const activeSpanContext = trace.getSpanContext(spanContext);
+  if (!activeSpanContext || !isSpanContextValid(activeSpanContext)) return;
   const carrier: Record<string, string> = {};
   try {
     propagation.inject(spanContext, carrier, traceHeaderSetter);
   } catch {
     return;
   }
-  for (const key of ["traceparent", "tracestate"] as const) {
-    const value = carrier[key];
-    if (value) setHeader(key, value);
-  }
+  const traceparent = carrier.traceparent;
+  if (traceparent) setHeader("traceparent", traceparent);
+  const tracestate = carrier.tracestate;
+  if (tracestate) setHeader("tracestate", tracestate);
 }
 
 function recordRequestMetrics(

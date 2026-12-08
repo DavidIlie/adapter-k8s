@@ -41,16 +41,6 @@ import {
 import type { RoutingManifest, MiddlewareMatcher } from "../src/types.js";
 import type { HeaderValue } from "../src/routing-service/ext-proc-types.js";
 
-vi.mock("@next/routing", async (importOriginal) => {
-  const mocked = {
-    ...(await importOriginal<typeof import("@next/routing")>()),
-    resolveRoutes: vi.fn(),
-  };
-  return { ...mocked, default: mocked };
-});
-
-import { resolveRoutes } from "@next/routing";
-
 const SECRET = "s3cr3t";
 const AUTHORITY = "app.example.com";
 
@@ -219,14 +209,12 @@ async function edgeToPool(args: {
 }): Promise<PoolVerdict & { proof: string | undefined }> {
   const manifest = makeManifest(args.matchers);
   const proofHeaderNames = buildProofHeaderNames(manifest);
-  vi.mocked(resolveRoutes).mockResolvedValue(
-    (args.resolution ?? {
-      resolvedPathname: "/about",
-      invocationTarget: { pathname: "/about", query: {} },
-    }) as never,
-  );
   const entries = extProcHeaders(args.target, args.wireHeaders ?? []);
-  const response = await createRequestHandler(manifest, null)(entries);
+  const response = await createRequestHandler(
+    manifest,
+    null,
+    args.resolution ? { resolveRoutes: async () => args.resolution as any } : undefined,
+  )(entries);
   const mutation = response.requestHeaders!.response!.headerMutation!;
   const proof = mutation.setHeaders?.find((h) => h.header.key === INTERNAL_DISPATCH_PROOF_HEADER)
     ?.header.value;
@@ -285,10 +273,6 @@ describe("A0-DP-2 — the two tiers canonicalize the same wire octets (edge → 
   it("still refuses a tampered covered value (the byte-level rule is not a weakening)", async () => {
     const manifest = makeManifest(COOKIE_MATCHER);
     const proofHeaderNames = buildProofHeaderNames(manifest);
-    vi.mocked(resolveRoutes).mockResolvedValue({
-      resolvedPathname: "/about",
-      invocationTarget: { pathname: "/about", query: {} },
-    } as never);
     const entries = extProcHeaders("/about", [["cookie", Buffer.from([0xc3, 0xa9])]]);
     const response = await createRequestHandler(manifest, null)(entries);
     const mutation = response.requestHeaders!.response!.headerMutation!;
@@ -590,10 +574,6 @@ describe("A0-DP-5 — the pool enforces the body binding and the freshness windo
     // ext_proc exchange — which is exactly the observer in the PR's threat model.
     const manifest = makeManifest();
     const proofHeaderNames = buildProofHeaderNames(manifest);
-    vi.mocked(resolveRoutes).mockResolvedValue({
-      resolvedPathname: "/about",
-      invocationTarget: { pathname: "/about", query: {} },
-    } as never);
     const entries = extProcHeaders("/about");
     const response = await createRequestHandler(manifest, null)(entries);
     const mutation = response.requestHeaders!.response!.headerMutation!;

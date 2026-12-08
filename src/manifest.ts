@@ -1,6 +1,7 @@
 // src/manifest.ts
 import path from "node:path";
 import { readFileSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import type {
   AdapterOutputs,
   BuildCompleteContext,
@@ -8,13 +9,18 @@ import type {
   RoutingManifest,
 } from "./types.js";
 import {
+  CONFIG_SET_COOKIE_HEADER_PREFIX,
   mapRouteGraphRoutes,
   PREVIEW_MODE_ID_PLACEHOLDER,
   unsafeConditionPattern,
   type RouteHasCondition,
 } from "./routing-common.js";
-import { assertSafePathname } from "./emit/templates/utils.js";
-import { collectPublicPathnames } from "./pool-server/public-files.js";
+import { assertSafePathname, assertSafeTrustForwardedHost } from "./emit/templates/utils.js";
+import {
+  buildPublicRoutingPathnames,
+  collectPublicPathnames,
+  extractDefaultLocales,
+} from "./pool-server/public-files.js";
 import { normalizeNextDistDir } from "./next-runtime/dist-dir.js";
 
 // Build-time middleware matcher shape (outputs.middleware.config.matchers).
@@ -320,6 +326,195 @@ function readDynamicRouteFallbackRootParams(distDir: string): Map<string, string
   return byRoute;
 }
 
+type RewritePhase = "beforeFiles" | "afterFiles" | "fallback";
+const REWRITE_PHASES: readonly RewritePhase[] = ["beforeFiles", "afterFiles", "fallback"];
+
+/** The user rewrites as `next build` recorded them, with their ORIGINAL destinations. */
+function readRoutesManifestRewrites(
+  distDir: string,
+): Record<RewritePhase, { source: string; destination: string }[]> {
+  const empty = { beforeFiles: [], afterFiles: [], fallback: [] };
+  try {
+    const rewrites = (
+      JSON.parse(readFileSync(path.join(distDir, "routes-manifest.json"), "utf-8")) as {
+        rewrites?: unknown;
+      }
+    ).rewrites;
+    // Older manifests record a bare array, which Next treats as afterFiles.
+    const phases = (
+      Array.isArray(rewrites) ? { afterFiles: rewrites } : (rewrites ?? {})
+    ) as Partial<Record<RewritePhase, unknown>>;
+    const pick = (phase: RewritePhase) =>
+      (Array.isArray(phases[phase]) ? (phases[phase] as unknown[]) : []).filter(
+        (r): r is { source: string; destination: string } =>
+          typeof (r as { source?: unknown })?.source === "string" &&
+          typeof (r as { destination?: unknown })?.destination === "string",
+      );
+    return {
+      beforeFiles: pick("beforeFiles"),
+      afterFiles: pick("afterFiles"),
+      fallback: pick("fallback"),
+    };
+  } catch {
+    return empty;
+  }
+}
+
+/**
+ * The source REPEAT parameters (`:path*` / `:path+`) that `next start` appends to a rewrite's
+ * destination query as ARRAYS of raw segments. prepareDestination appends source params only
+ * when none of them appears in the destination path (or host), and only under keys the
+ * destination query does not already name; a repeat param is an array there. Next's adapter
+ * output compiles BOTH `/r/:path*` → `/api` and `/r/:path*` → `/api?path=:path*` to the same
+ * `/api?path=$1`, yet the first answers `{"path":["a","b"]}` and the second `{"path":"a/b"}`
+ * (measured on `next start` 16.5), so the distinction exists only in the original destination.
+ */
+export function appendedArrayParams(source: string, destination: string): string[] {
+  const params = [...source.matchAll(/:([A-Za-z_][A-Za-z0-9_]*)(?:\([^)]*\))?([*+?])?/g)]
+    .map((m) => ({ name: m[1]!, repeat: m[2] === "*" || m[2] === "+" }))
+    .filter((p) => p.name !== "nextInternalLocale");
+  if (!params.some((p) => p.repeat)) return [];
+  const queryStart = destination.indexOf("?");
+  const pathAndHost = (queryStart === -1 ? destination : destination.slice(0, queryStart)).split(
+    "#",
+  )[0]!;
+  const pathParams = new Set(
+    [...pathAndHost.matchAll(/:([A-Za-z_][A-Za-z0-9_]*)/g)].map((m) => m[1]),
+  );
+  if (params.some((p) => pathParams.has(p.name))) return [];
+  const queryKeys = new Set(
+    queryStart === -1
+      ? []
+      : new URLSearchParams(destination.slice(queryStart + 1).split("#")[0]).keys(),
+  );
+  return params.filter((p) => p.repeat && !queryKeys.has(p.name)).map((p) => p.name);
+}
+
+/**
+ * Tag each compiled rewrite in the route graph with the repeat params `next start` would append
+ * as arrays (see appendedArrayParams), read from routes-manifest.json, which keeps the original
+ * destinations. Routes are paired by phase and `source` in order (build-complete emits one
+ * compiled route per manifest rewrite with the same `source`). Untagged routes — older manifests,
+ * adapter-generated rewrites — keep their query values as strings.
+ */
+function annotateAppendedArrayParams(
+  graph: RoutingManifest["routeGraph"],
+  rewrites: Record<RewritePhase, { source: string; destination: string }[]>,
+): void {
+  for (const phase of REWRITE_PHASES) {
+    const pending = [...rewrites[phase]];
+    const routes = (graph as unknown as Record<string, unknown>)[phase];
+    if (!Array.isArray(routes)) continue;
+    for (const route of routes as {
+      source?: string;
+      destination?: string;
+      appendedArrayParams?: string[];
+    }[]) {
+      if (!route.destination || !route.source) continue;
+      const index = pending.findIndex((r) => r.source === route.source);
+      if (index === -1) continue;
+      const [original] = pending.splice(index, 1);
+      const names = appendedArrayParams(original!.source, original!.destination);
+      if (names.length > 0) route.appendedArrayParams = names;
+    }
+  }
+}
+
+interface ManifestHeaderRule {
+  source: string;
+  headers: { key: string; value: string }[];
+  has?: unknown;
+  missing?: unknown;
+}
+
+/**
+ * Keep every next.config `headers()` cookie. Next's compiled header route stores headers in an
+ * object (`convertHeaders`), so a rule with two `Set-Cookie` entries keeps only the last, and
+ * @next/routing merges matching rules with `Headers.set`, so two rules each setting a cookie keep
+ * only the last too. `next start` sends all of them (measured on 16.5: `a=1` + `b=2`, one rule or
+ * two). When the app configures more than one cookie, every `Set-Cookie` value is recompiled — by
+ * Next's own `convertHeaders`, from routes-manifest.json's original rule — under its own
+ * CONFIG_SET_COOKIE_HEADER_PREFIX key, which both tiers turn back into `Set-Cookie` entries right
+ * after resolution (routing-common.ts restoreConfigSetCookies). Rules pair 1:1 with the compiled
+ * header routes at the head of `beforeMiddleware` (build-complete maps routesManifest.headers in
+ * order). Without routes-manifest.json, or Next's compiler, the graph is left as Next built it.
+ */
+export function separateConfigSetCookies(
+  graph: RoutingManifest["routeGraph"],
+  distDir: string,
+  projectDir: string,
+): void {
+  let rules: ManifestHeaderRule[];
+  let convertHeaders: (rules: ManifestHeaderRule[]) => { headers?: Record<string, string> }[];
+  try {
+    const manifest = JSON.parse(
+      readFileSync(path.join(distDir, "routes-manifest.json"), "utf-8"),
+    ) as { headers?: unknown };
+    rules = (Array.isArray(manifest.headers) ? manifest.headers : []).filter(
+      (rule): rule is ManifestHeaderRule =>
+        typeof (rule as ManifestHeaderRule)?.source === "string" &&
+        Array.isArray((rule as ManifestHeaderRule).headers),
+    );
+    const isCookie = (key: string) => key.toLowerCase() === "set-cookie";
+    const cookieCount = rules.reduce(
+      (count, rule) => count + rule.headers.filter((h) => isCookie(h.key)).length,
+      0,
+    );
+    if (cookieCount < 2) return;
+    // The app's own Next first (the build that produced these routes); the adapter's peer copy
+    // otherwise.
+    const routingUtils = "next/dist/compiled/@vercel/routing-utils";
+    let utils: { convertHeaders: typeof convertHeaders };
+    try {
+      utils = createRequire(path.join(projectDir, "package.json"))(routingUtils);
+    } catch {
+      utils = createRequire(import.meta.url)(routingUtils);
+    }
+    convertHeaders = utils.convertHeaders;
+  } catch {
+    return;
+  }
+
+  const routes = graph.beforeMiddleware as {
+    source?: string;
+    status?: number;
+    headers?: unknown;
+  }[];
+  let cursor = 0;
+  let index = 0;
+  for (const rule of rules) {
+    // The compiled header route for this rule: next route with the same source and no status
+    // (redirects follow all header routes).
+    while (
+      cursor < routes.length &&
+      (routes[cursor]!.status !== undefined || routes[cursor]!.source !== rule.source)
+    ) {
+      cursor += 1;
+    }
+    const route = routes[cursor];
+    if (!route) return;
+    cursor += 1;
+    if (!rule.headers.some((h) => h.key.toLowerCase() === "set-cookie")) continue;
+    const renamed = rule.headers.map((h) =>
+      h.key.toLowerCase() === "set-cookie"
+        ? {
+            key: `${CONFIG_SET_COOKIE_HEADER_PREFIX}${String(index++).padStart(4, "0")}`,
+            value: h.value,
+          }
+        : h,
+    );
+    const [compiled] = convertHeaders([{ ...rule, headers: renamed }]);
+    if (compiled?.headers) route.headers = compiled.headers;
+  }
+}
+
+/** An adapter output pathname as prerender-manifest.json keys it: without the basePath. */
+function prerenderManifestRouteKey(pathname: string, basePath: string): string {
+  if (!basePath) return pathname;
+  if (pathname === basePath) return "/";
+  return pathname.startsWith(`${basePath}/`) ? pathname.slice(basePath.length) : pathname;
+}
+
 export function buildRoutingManifest({
   routing,
   outputs,
@@ -330,9 +525,12 @@ export function buildRoutingManifest({
   trailingSlash,
   caseSensitive = false,
   requestLogging,
+  trustForwardedHost,
   nextVersion,
   projectDir,
   distDir,
+  distDirRelative,
+  runtimeFilePath = (source: string) => path.relative(projectDir, source),
 }: {
   routing: BuildCompleteContext["routing"];
   outputs: AdapterOutputs;
@@ -343,6 +541,7 @@ export function buildRoutingManifest({
   trailingSlash: boolean;
   caseSensitive?: boolean;
   requestLogging?: boolean;
+  trustForwardedHost?: boolean;
   nextVersion: string;
   projectDir: string;
   /**
@@ -350,10 +549,15 @@ export function buildRoutingManifest({
    * build contexts and unit tests that predate the parameter.
    */
   distDir?: string;
+  distDirRelative?: string;
+  runtimeFilePath?: (source: string) => string;
 }): RoutingManifest {
+  if (trustForwardedHost !== undefined) {
+    assertSafeTrustForwardedHost(trustForwardedHost);
+  }
   const resolvedDistDir = distDir ?? path.join(projectDir, ".next");
-  const distDirRelative = normalizeNextDistDir(
-    path.relative(projectDir, resolvedDistDir).split(path.sep).join(path.posix.sep) || ".",
+  const runtimeDistDir = normalizeNextDistDir(
+    distDirRelative ?? (path.relative(projectDir, resolvedDistDir) || "."),
   );
   const previewIdentity = readPreviewIdentity(resolvedDistDir);
   // Build pool assignments: pathname → pool name.
@@ -434,7 +638,15 @@ export function buildRoutingManifest({
     // prerender-manifest `dynamicRoutes` members, i.e. route TEMPLATES: an earlier revision keyed
     // this by every PARTIALLY_STATIC output, which pulled in the concrete generateStaticParams
     // prerenders (`/without-io/foo`) and `/_global-error` and flipped them non-minimal.
-    const rootParams = dynamicRouteRootParams.get(prerender.pathname);
+    // prerender-manifest.json keys routes WITHOUT the basePath while adapter outputs carry it, so
+    // a raw lookup never matched under a basePath: no shell-less root-param template was
+    // recognized, the pool rendered it minimal, and the response stopped at the static shell
+    // ("Loading…", the dynamic holes never resumed) — Next 16.5 e2e
+    // app-dir/adapter-route-navigation (`basePath: "/base"`, root params outside
+    // generateStaticParams, and `cash$2` which only the generic template matches encoded).
+    const rootParams = dynamicRouteRootParams.get(
+      prerenderManifestRouteKey(prerender.pathname, basePath),
+    );
     if (config.renderingMode === "PARTIALLY_STATIC" && rootParams !== undefined) {
       // Shell-BEARING templates are handled via pprRoutes/handlerPprInfo and are deliberately
       // DISJOINT from this map, so keep the existing `fallback: null` restriction.
@@ -471,7 +683,7 @@ export function buildRoutingManifest({
             : undefined;
       pprRoutes[prerender.pathname] = {
         postponedState: fb.postponedState,
-        fallbackFilePath: path.relative(projectDir, fb.filePath),
+        fallbackFilePath: runtimeFilePath(fb.filePath),
         ...((prerender as { pprChain?: { headers?: Record<string, string> } }).pprChain?.headers
           ? {
               chainHeaders: (prerender as { pprChain: { headers: Record<string, string> } })
@@ -501,8 +713,19 @@ export function buildRoutingManifest({
   // beforeFiles and afterFiles), so a rewrite destination like `/another.txt` must resolve —
   // without them @next/routing fell through and every rewrite-to-public-file 404'd
   // (full-run v4: custom-routes-catchall, i18n-ignore-rewrite-source-locale).
+  // Emit the same basePath-prefixed and (when i18n is configured) default-locale public
+  // pathnames that the pool builds, so ext_proc (`routing-service`) and the pool's Phase-1
+  // resolver agree on check_fs matches (preventing catch-all/fallback hijacking under i18n
+  // and preventing unprefixed `/file.txt` leaks outside `basePath`).
   const pathnames = [
-    ...new Set([...collectOutputPathnames(outputs), ...collectPublicPathnames(projectDir)]),
+    ...new Set([
+      ...collectOutputPathnames(outputs),
+      ...buildPublicRoutingPathnames(
+        collectPublicPathnames(projectDir),
+        basePath,
+        extractDefaultLocales(i18n),
+      ),
+    ]),
   ].sort();
   for (const pathname of pathnames) {
     assertSafePathname(pathname);
@@ -528,15 +751,16 @@ export function buildRoutingManifest({
     buildId,
     builtAt: stableBuiltAt(resolvedDistDir),
     basePath,
-    distDir: distDirRelative,
+    distDir: runtimeDistDir,
     trailingSlash,
     // Omit the default so retained manifests from older builds remain byte-compatible and
     // continue to log. Next's object-form controls apply to its development logger; this
     // production access-log opt-out deliberately follows only the top-level false contract.
     ...(requestLogging === false ? { requestLogging: false as const } : {}),
+    ...(trustForwardedHost === true ? { trustForwardedHost: true as const } : {}),
     middleware: outputs.middleware
       ? {
-          filePath: path.relative(projectDir, outputs.middleware.filePath),
+          filePath: runtimeFilePath(outputs.middleware.filePath),
           runtime: (outputs.middleware as any).runtime ?? "nodejs",
           matchers: (
             (outputs.middleware as { config?: { matchers?: MiddlewareMatcherBuild[] } }).config
@@ -564,6 +788,8 @@ export function buildRoutingManifest({
     ),
     nextVersion,
   };
+  annotateAppendedArrayParams(manifest.routeGraph, readRoutesManifestRewrites(resolvedDistDir));
+  separateConfigSetCookies(manifest.routeGraph, resolvedDistDir, projectDir);
   // Next also writes the id into the ROUTE GRAPH: `fallback: false` dynamic routes carry
   // `has: [{type: "cookie", key: "__prerender_bypass", value: <previewModeId>}, …]` so a draft-mode
   // request may render an ungenerated path (build-complete.js fallbackFalseHasCondition).

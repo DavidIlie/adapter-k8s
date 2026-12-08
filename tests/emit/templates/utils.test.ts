@@ -322,6 +322,10 @@ describe("findBuildTopologyNameCollision", () => {
 });
 
 describe("assertSafeReleaseName", () => {
+  it("rejects a leading digit before deriving Service and GCP resource names", () => {
+    expect(() => assertSafeReleaseName("1app")).toThrow(/start with a lowercase letter/);
+  });
+
   it("accepts safe release names", () => {
     expect(() => assertSafeReleaseName("nextjs")).not.toThrow();
     expect(() => assertSafeReleaseName("my-app-1")).not.toThrow();

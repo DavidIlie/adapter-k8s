@@ -4,7 +4,10 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { signRetention } from "../../src/retention.js";
-import { createRequestHandler } from "../../src/routing-service/handler.js";
+import {
+  collectCoveredDispatchMutations,
+  createRequestHandler as createRealRequestHandler,
+} from "../../src/routing-service/handler.js";
 import { createProcessHandler, plainResponseToProto } from "../../src/routing-service/server.js";
 import {
   ProcessingRequestSchema,
@@ -21,6 +24,7 @@ import {
   MW_EVALUATED_TRUSTED,
   PREVIEW_MODE_ID_PLACEHOLDER,
   buildProofHeaderNames,
+  rewriteMarkerKey,
   UNTRUSTED_NEXT_REQUEST_HEADERS,
   verifyDispatchProof,
 } from "../../src/routing-common.js";
@@ -30,15 +34,24 @@ import type { HeaderValue } from "../../src/routing-service/ext-proc-types.js";
 vi.mock("@next/routing", async (importOriginal) => {
   // routing-common.ts imports the CJS default and destructures detect*; expose a
   // `default` alongside the named exports so both import styles resolve.
+  const original = await importOriginal<typeof import("@next/routing")>();
   const mocked = {
-    ...(await importOriginal<typeof import("@next/routing")>()),
-    resolveRoutes: vi.fn(),
+    ...original,
     responseToMiddlewareResult: vi.fn(),
   };
   return { ...mocked, default: mocked };
 });
 
-import { resolveRoutes, responseToMiddlewareResult } from "@next/routing";
+import { responseToMiddlewareResult, type resolveRoutes as ResolveRoutesFn } from "@next/routing";
+
+// Inject the mock resolver explicitly via options (no production mock-detection).
+// The compiled-engine suite at the bottom calls `createRealRequestHandler` with no override.
+const resolveRoutes = vi.fn<typeof ResolveRoutesFn>();
+const createRequestHandler = (
+  manifest: RoutingManifest,
+  middlewareModule: Parameters<typeof createRealRequestHandler>[1],
+  opts?: Parameters<typeof createRealRequestHandler>[2],
+) => createRealRequestHandler(manifest, middlewareModule, { ...opts, resolveRoutes });
 
 function makeManifest(overrides: Partial<RoutingManifest> = {}): RoutingManifest {
   const routing = mockRouting();
@@ -77,21 +90,31 @@ function makeHeaders(path: string): HeaderValue[] {
 }
 
 /**
- * The header set the POOL sees after Envoy applies this response's mutation: the stamped dispatch
- * headers, `Host` written from `:authority`, plus whatever of the client's own request survived
- * (the caller passes any context/matcher headers it put on the wire). This is the shape
- * verifyDispatchProof is handed at the pool's trust boundary, so verifying it here checks the two
- * tiers agree on the whole covered set rather than restating the signing side's own arithmetic.
+ * The header set the POOL sees after the load balancer applies this response's mutation: the
+ * stamped dispatch headers, `Host` written from `:authority`, plus whatever of the client's own
+ * request survived (the caller passes any context/matcher headers it put on the wire).
+ *
+ * Models GKE Service Extensions' documented header restriction: callout mutations targeting
+ * `X-Forwarded*` headers are ignored by GXLB, so any test where the handler tried to mutate or
+ * sign a mutated `x-forwarded-*` value would immediately fail proof verification here.
  */
 function poolViewOf(
-  mutation: { setHeaders?: { header: { key?: string; value?: string } }[] },
+  mutation: {
+    setHeaders?: { header: { key?: string; value?: string } }[];
+    removeHeaders?: string[];
+  },
   wireHeaders: Record<string, string> = {},
 ): Record<string, string> {
   const atPool: Record<string, string> = { host: "app.example.com", ...wireHeaders };
+  for (const name of mutation.removeHeaders ?? []) {
+    const lower = name.toLowerCase();
+    if (lower.startsWith("x-forwarded")) continue;
+    delete atPool[lower];
+  }
   for (const h of mutation.setHeaders ?? []) {
-    if ((INTERNAL_DISPATCH_HEADERS as readonly string[]).includes(h.header.key!)) {
-      atPool[h.header.key!] = h.header.value!;
-    }
+    const key = h.header.key?.toLowerCase();
+    if (!key || key === INTERNAL_DISPATCH_PROOF_HEADER || key.startsWith("x-forwarded")) continue;
+    atPool[key] = h.header.value!;
   }
   return atPool;
 }
@@ -300,7 +323,7 @@ describe("createRequestHandler", () => {
     expect(verifyAsPool(proof!, { target: "/proxy", headers: poolViewOf(mutation) })).toBe(true);
   });
 
-  // P1 / council R2: a client that sends the revalidation credential still gets a proof the pool
+  // P1 / a client that sends the revalidation credential still gets a proof the pool
   // accepts — the edge signs the header ABSENT, which is what the pool sees after the egress strip.
   // And re-adding it on the way to the pool breaks the proof.
   it("signs the revalidation credential absent, matching the pool's post-strip view", async () => {
@@ -979,6 +1002,148 @@ describe("createRequestHandler ingress hygiene", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     delete process.env.INTERNAL_HEADER_SECRET;
+  });
+
+  // By default (trustForwardedHost: false), the routing tier owns the forwarding-host trust
+  // boundary (matching Vercel's edge overwrite behavior): client-supplied x-forwarded-host is
+  // overwritten from :authority and x-forwarded-proto is normalized from the LB witness before
+  // resolveRoutes/middleware run, stamped on egress, and bound into the dispatch proof.
+  it("overwrites client x-forwarded-host from :authority and normalizes x-forwarded-proto by default", async () => {
+    process.env.INTERNAL_HEADER_SECRET = "s3cr3t";
+    const handler = createRequestHandler(makeManifest(), null);
+    vi.mocked(resolveRoutes).mockResolvedValue({
+      resolvedPathname: "/about",
+      invocationTarget: { pathname: "/about", query: {} },
+    } as any);
+
+    const response = await handler([
+      ...makeHeaders("/about"),
+      { key: "x-forwarded-host", value: "spoofed.example" },
+      { key: "x-forwarded-proto", value: "https, http" },
+    ]);
+
+    const seenHeaders = vi.mocked(resolveRoutes).mock.calls[0]![0].headers as Headers;
+    expect(seenHeaders.get("x-forwarded-host")).toBe("app.example.com");
+    expect(seenHeaders.get("x-forwarded-proto")).toBe("https");
+    const mutation = response.requestHeaders!.response!.headerMutation!;
+    const setMap = new Map(
+      (mutation.setHeaders ?? []).map((h) => [h.header?.key, h.header?.value]),
+    );
+    // GKE Service Extensions traffic callouts prohibit manipulating `X-Forwarded*` headers.
+    expect(setMap.get("x-forwarded-host")).toBeUndefined();
+    expect(setMap.get("x-forwarded-proto")).toBeUndefined();
+    expect(setMap.get("x-adapter-k8s-forwarded-host")).toBeUndefined();
+    expect(mutation.removeHeaders ?? []).not.toContain("x-forwarded-host");
+    expect(mutation.removeHeaders ?? []).not.toContain("x-forwarded-proto");
+    expect(mutation.removeHeaders ?? []).toContain("x-adapter-k8s-forwarded-host");
+    const proof = setMap.get(INTERNAL_DISPATCH_PROOF_HEADER)!;
+    // Under GXLB, the incoming wire `x-forwarded-host` and `x-forwarded-proto` survive untouched
+    // to the pool; the proof still verifies cleanly because it binds `:authority` + raw
+    // `x-forwarded-proto` + `x-adapter-k8s-forwarded-host` (absent), never wire `x-forwarded-host`.
+    const atPool = poolViewOf(mutation, {
+      "x-forwarded-host": "spoofed.example",
+      "x-forwarded-proto": "https, http",
+    });
+    expect(verifyAsPool(proof, { target: "/about", headers: atPool })).toBe(true);
+    // Tampering with Host/:authority or injecting `x-adapter-k8s-forwarded-host` invalidates the proof.
+    expect(
+      verifyAsPool(proof, {
+        target: "/about",
+        headers: { ...atPool, "x-adapter-k8s-forwarded-host": "spoofed.example" },
+      }),
+    ).toBe(false);
+  });
+
+  it("honors a validated leftmost x-forwarded-host when trustForwardedHost is opted in and carries it in x-adapter-k8s-forwarded-host", async () => {
+    process.env.INTERNAL_HEADER_SECRET = "s3cr3t";
+    const handler = createRequestHandler(makeManifest(), null, { trustForwardedHost: true });
+    vi.mocked(resolveRoutes).mockResolvedValue({
+      resolvedPathname: "/about",
+      invocationTarget: { pathname: "/about", query: {} },
+    } as any);
+
+    // Valid multi-hop chain from an outer CDN/proxy -> leftmost host wins and rides in
+    // `x-adapter-k8s-forwarded-host` inside the dispatch proof without mutating `X-Forwarded*`.
+    const validResponse = await handler([
+      ...makeHeaders("/about"),
+      { key: "x-forwarded-host", value: "public.example.com:8443, origin.internal" },
+    ]);
+    const validCall = vi.mocked(resolveRoutes).mock.calls[0]![0];
+    expect((validCall.url as URL).origin).toBe("https://public.example.com:8443");
+    expect((validCall.headers as Headers).get("x-forwarded-host")).toBe("public.example.com:8443");
+    const validMutation = validResponse.requestHeaders!.response!.headerMutation!;
+    const validSet = new Map(
+      (validMutation.setHeaders ?? []).map((h) => [h.header?.key, h.header?.value]),
+    );
+    expect(validSet.get("x-forwarded-host")).toBeUndefined();
+    expect(validSet.get("x-forwarded-proto")).toBeUndefined();
+    expect(validSet.get("x-adapter-k8s-forwarded-host")).toBe("public.example.com:8443");
+    expect(
+      verifyAsPool(validSet.get(INTERNAL_DISPATCH_PROOF_HEADER)!, {
+        target: "/about",
+        headers: poolViewOf(validMutation, {
+          "x-forwarded-host": "public.example.com:8443, origin.internal",
+        }),
+      }),
+    ).toBe(true);
+
+    // Malformed leftmost value -> falls back to :authority even when trustForwardedHost is true,
+    // so no `x-adapter-k8s-forwarded-host` override is emitted.
+    const malformedResponse = await handler([
+      ...makeHeaders("/about"),
+      { key: "x-forwarded-host", value: "http://evil.example/, public.example.com" },
+    ]);
+    const malformedCall = vi.mocked(resolveRoutes).mock.calls[1]![0];
+    expect((malformedCall.url as URL).origin).toBe("https://app.example.com");
+    expect((malformedCall.headers as Headers).get("x-forwarded-host")).toBe("app.example.com");
+    const malformedMutation = malformedResponse.requestHeaders!.response!.headerMutation!;
+    const malformedSet = new Map(
+      (malformedMutation.setHeaders ?? []).map((h) => [h.header?.key, h.header?.value]),
+    );
+    expect(malformedSet.get("x-adapter-k8s-forwarded-host")).toBeUndefined();
+    expect(malformedMutation.removeHeaders ?? []).toContain("x-adapter-k8s-forwarded-host");
+    expect(
+      verifyAsPool(malformedSet.get(INTERNAL_DISPATCH_PROOF_HEADER)!, {
+        target: "/about",
+        headers: poolViewOf(malformedMutation, {
+          "x-forwarded-host": "http://evil.example/, public.example.com",
+        }),
+      }),
+    ).toBe(true);
+  });
+
+  it("verifies cleanly without mutating X-Forwarded-* when :authority and host are absent", async () => {
+    process.env.INTERNAL_HEADER_SECRET = "s3cr3t";
+    const handler = createRequestHandler(makeManifest(), null);
+    vi.mocked(resolveRoutes).mockResolvedValue({
+      resolvedPathname: "/about",
+      invocationTarget: { pathname: "/about", query: {} },
+    } as any);
+
+    const response = await handler([
+      { key: ":path", value: "/about" },
+      { key: ":method", value: "GET" },
+      { key: ":scheme", value: "https" },
+      { key: "x-forwarded-host", value: "spoofed.example" },
+    ]);
+    const mutation = response.requestHeaders!.response!.headerMutation!;
+    expect(mutation.removeHeaders ?? []).not.toContain("x-forwarded-host");
+    expect(mutation.removeHeaders ?? []).not.toContain("x-forwarded-proto");
+    const setMap = new Map(
+      (mutation.setHeaders ?? []).map((h) => [h.header?.key, h.header?.value]),
+    );
+    expect(setMap.get("x-forwarded-host")).toBeUndefined();
+    expect(setMap.get("x-adapter-k8s-forwarded-host")).toBeUndefined();
+    const atPool: Record<string, string | undefined> = {
+      ...poolViewOf(mutation, { "x-forwarded-host": "spoofed.example" }),
+      host: undefined,
+    };
+    expect(
+      verifyAsPool(setMap.get(INTERNAL_DISPATCH_PROOF_HEADER)!, {
+        target: "/about",
+        headers: atPool,
+      }),
+    ).toBe(true);
   });
 
   it("strips client-spoofed internal dispatch headers before resolveRoutes sees them", async () => {
@@ -1720,8 +1885,13 @@ describe("rewrite invocation transport (x-invoke-path / x-invoke-query)", () => 
     const handler = createRequestHandler(rewriteManifest(), null);
     vi.mocked(resolveRoutes).mockResolvedValue({
       resolvedPathname: "/api/hello",
-      // Collapsed query — what @next/routing currently reports for the destination above.
-      invocationTarget: { pathname: "/api/hello", query: { item: "two" } },
+      // Collapsed query — what @next/routing currently reports for the destination above —
+      // carrying the provenance marker routing-common.ts resolveRoutesWithProvenance gives the
+      // first rewrite, i.e. "this rewrite ran".
+      invocationTarget: {
+        pathname: "/api/hello",
+        query: { item: "two", [rewriteMarkerKey(0)]: "1" },
+      },
       routeMatches: undefined,
       resolvedHeaders: undefined,
     } as any);
@@ -1757,23 +1927,40 @@ describe("rewrite invocation transport (x-invoke-path / x-invoke-query)", () => 
     expect(removeHeaders).toContain("x-invoke-query");
   });
 
-  it("does not stamp an invocation target for RSC requests (client reconciles via headers)", async () => {
+  it("stamps x-invoke-path for a rewritten RSC request and clears it for a non-rewritten RSC request", async () => {
     const manifest = rewriteManifest();
     const handler = createRequestHandler(manifest, null);
-    vi.mocked(resolveRoutes).mockResolvedValue({
+    const rscHeader = manifest.routeGraph.rsc?.header ?? "rsc";
+
+    vi.mocked(resolveRoutes).mockResolvedValueOnce({
       resolvedPathname: "/api/hello",
-      invocationTarget: { pathname: "/api/hello", query: { item: "two" } },
+      invocationTarget: { pathname: "/api/hello", query: { _rsc: "abc12", item: "two" } },
       routeMatches: undefined,
       resolvedHeaders: undefined,
     } as any);
-
-    const rscHeader = manifest.routeGraph.rsc?.header ?? "rsc";
-    const response = await handler([
-      ...makeHeaders("/rewrite-source"),
+    const rewritten = await handler([
+      ...makeHeaders("/rewrite-source?_rsc=abc12"),
       { key: rscHeader, value: "1" },
     ]);
-    const setHeaders = response.requestHeaders!.response!.headerMutation!.setHeaders!;
-    expect(setHeaders.find((h) => h.header.key === "x-invoke-path")).toBeUndefined();
+    const rewrittenSet = rewritten.requestHeaders!.response!.headerMutation!.setHeaders!;
+    expect(rewrittenSet.find((h) => h.header.key === "x-invoke-path")?.header.value).toBe(
+      "/api/hello?item=two",
+    );
+
+    vi.mocked(resolveRoutes).mockResolvedValueOnce({
+      resolvedPathname: "/about",
+      invocationTarget: { pathname: "/about", query: { _rsc: "abc12" } },
+      routeMatches: undefined,
+      resolvedHeaders: undefined,
+    } as any);
+    const direct = await handler([
+      ...makeHeaders("/about?_rsc=abc12"),
+      { key: rscHeader, value: "1" },
+    ]);
+    const directSet = direct.requestHeaders!.response!.headerMutation!.setHeaders!;
+    const directRemove = direct.requestHeaders!.response!.headerMutation!.removeHeaders ?? [];
+    expect(directSet.find((h) => h.header.key === "x-invoke-path")).toBeUndefined();
+    expect(directRemove).toContain("x-invoke-path");
   });
 });
 
@@ -2307,5 +2494,100 @@ describe("N40b: pool header-budget guard", () => {
     expect(parsed["x-authenticated-user"]).toBe("alice");
     expect(parsed).not.toHaveProperty("x-user-id");
     expect(await statusForBlock(upstreamBlock(client, response))).toBe(200);
+  });
+});
+
+describe("createRequestHandler compiled routing engine (unmocked default)", () => {
+  beforeEach(async () => {
+    const actual = await vi.importActual<typeof import("@next/routing")>("@next/routing");
+    vi.mocked(responseToMiddlewareResult).mockImplementation(actual.responseToMiddlewareResult);
+    process.env.INTERNAL_HEADER_SECRET = "compiled-secret";
+  });
+
+  afterEach(() => {
+    delete process.env.INTERNAL_HEADER_SECRET;
+  });
+
+  it("resolves routes, middleware, and signed dispatch proofs directly through @next/routing", async () => {
+    const manifest = makeManifest({
+      pathnames: ["/", "/about", "/articles/[slug]"],
+      poolAssignments: { "/": "ssr", "/about": "ssr", "/articles/[slug]": "ssr" },
+      middleware: {
+        filePath: "middleware.js",
+        matchers: [{ regexp: "^/.*$", originalSource: "/:path*" }],
+      } as never,
+      routeGraph: {
+        beforeMiddleware: [],
+        beforeFiles: [],
+        afterFiles: [
+          {
+            sourceRegex: "^\\/news\\/(?<slug>[^/]+)(?:\\/)?$",
+            destination: "/articles/$slug",
+          } as never,
+        ],
+        dynamicRoutes: [
+          {
+            sourceRegex: "^\\/articles\\/(?<nxtPslug>[^/]+)(?:\\/)?$",
+            destination: "/articles/[slug]",
+          } as never,
+        ],
+        onMatch: [
+          {
+            sourceRegex: "^\\/articles\\/[^/]+(?:\\/)?$",
+            headers: { "x-matched-by": "compiled" },
+          } as never,
+        ],
+        fallback: [],
+        shouldNormalizeNextData: false,
+      },
+    });
+    const mw = vi.fn(
+      async () => new Response(null, { headers: { "x-middleware-next": "1", "x-from-mw": "1" } }),
+    );
+    const handler = createRealRequestHandler(manifest, { handler: mw });
+    const res = await handler(makeHeaders("/news/launch"));
+
+    const mutation = res.requestHeaders?.response?.headerMutation;
+    expect(mutation).toBeDefined();
+    const set = new Map((mutation?.setHeaders ?? []).map((h) => [h.header.key, h.header.value!]));
+    expect(set.get("x-upstream-pool")).toBe("ssr");
+    expect(set.get("x-output-id")).toBe("/articles/[slug]");
+    expect(set.get("x-invoke-path")).toBe("/articles/launch");
+    expect(set.get("x-mw-evaluated")).toBe("ran");
+    expect(JSON.parse(set.get("x-resolved-headers")!)).toMatchObject({
+      "x-from-mw": "1",
+      "x-matched-by": "compiled",
+    });
+
+    const proof = set.get(INTERNAL_DISPATCH_PROOF_HEADER);
+    expect(proof).toBeDefined();
+    const verified = verifyDispatchProof(
+      "compiled-secret",
+      {
+        method: "GET",
+        target: "/news/launch",
+        authority: "app.example.com",
+        headers: poolViewOf(mutation!),
+        proofHeaderNames: buildProofHeaderNames(manifest),
+      },
+      proof!,
+    );
+    expect(verified.trusted).toBe(true);
+    expect(mw).toHaveBeenCalledOnce();
+  });
+
+  it("lowercases mutation keys when collecting proof-covered dispatch headers", () => {
+    expect(
+      collectCoveredDispatchMutations([
+        { key: "X-Upstream-Pool", value: "ssr" },
+        { key: "X-MW-Evaluated", value: "ran" },
+        { key: "x-output-id", value: "/about" },
+        { key: "X-Unrelated-Header", value: "ignored" },
+      ]),
+    ).toEqual({
+      "x-upstream-pool": "ssr",
+      "x-mw-evaluated": "ran",
+      "x-output-id": "/about",
+    });
   });
 });

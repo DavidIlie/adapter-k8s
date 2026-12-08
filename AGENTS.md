@@ -2,7 +2,7 @@
 
 ## What this is
 
-`@next-community/adapter-k8s` — a Next.js adapter (Next >=16.3.8 <17.0.0; tested <16.4.0 `adapterPath` API) that deploys
+`@next-community/adapter-k8s` — a Next.js adapter (Next >=16.3.8 <17.0.0; tested <16.6.0 `adapterPath` API) that deploys
 Next.js apps to Kubernetes (GKE preset plus portable/generic targets). At build time it analyzes
 the route structure and generates pool servers, an ext_proc routing service, a Helm chart, and
 Dockerfiles. A CLI (`adapter-k8s`) provisions GCP infrastructure where the target calls for it
@@ -83,7 +83,8 @@ Run `npm test` and `npx tsc --noEmit` before considering any change done.
   `assertSafe*` validators in `src/emit/templates/utils.ts` before reaching YAML, CEL,
   `helm --set`, or shell argv — even if it was validated upstream.
 - **Secrets**: never on argv, never in logs; secret-bearing files are written mode `0600`;
-  `.k8s-adapter/` must stay gitignored (init scaffolds this).
+  `.k8s-adapter/*` must stay gitignored (only `.k8s-adapter/gitops/` and `gitops.*/` are
+  unignored for committable GitOps bundles; build and init scaffold and verify this).
 - **Dataplane error handling**: fail open to cache-miss / local re-resolution; fail closed on
   auth (middleware throw → 500, never bypass middleware).
 
@@ -95,13 +96,14 @@ Run `npm test` and `npx tsc --noEmit` before considering any change done.
 2. **Middleware is never bypassed.** CDN must not cache middleware-covered routes (pool sends
    `Cache-Control: no-cache`); ext*proc failure mode is \_closed* when the app has middleware.
 3. **Blue/green ordering.** Active Service selectors are patched only after every new pod is
-   verified serving on `/healthz`; the previous build is kept at 0 replicas by default, or one
-   standby replica per pool with opt-in retention (see `docs/configuration.md`); deploy state is
-   committed only after cutover. The selector value comes from the same sanitizer that stamps the
-   pod label (a mismatch drains the Service to zero endpoints).
+   verified serving on `/readyz` (and rollback verifies EndpointSlice readiness); the previous
+   build is kept at 0 replicas by default, or one standby replica per pool with opt-in retention
+   (see `docs/configuration.md`); deploy state is committed only after cutover. The selector value
+   comes from the same sanitizer that stamps the pod label (a mismatch drains the Service to zero
+   endpoints).
 4. **Parity with `next start`.** `routing-common.ts` helpers are pinned to empirically verified
-   upstream behavior — the tests document this. Don't regress it; verify against the real
-   `@next/routing` (see `tests/pool-server/resolve-real-routing.test.ts`).
+   upstream behavior — the tests document this. Don't regress it. Both tiers resolve directly
+   through `@next/routing` (`tests/pool-server/resolve-real-routing.test.ts`).
 5. **Clean chart regeneration.** The generated chart dir is wiped each build so removed
    pools/builds can't leave stale templates that `helm upgrade` would re-apply.
 6. **Kubectl context pinning.** CLI commands that touch the cluster run

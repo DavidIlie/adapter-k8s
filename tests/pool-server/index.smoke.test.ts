@@ -243,6 +243,22 @@ describe("pool-server startup smoke test", () => {
     };
     savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
     staged = writeStagedDir(false);
+    // Stage a real PNG in public/ BEFORE startPoolServer() indexes public/ at startup
+    // (mirroring next start's immutable startup publicFolderItems inventory).
+    const sharp = (await import("sharp")).default;
+    writeFileSync(
+      path.join(staged.dir, "public", "real.png"),
+      await sharp({
+        create: {
+          width: 800,
+          height: 600,
+          channels: 3,
+          background: { r: 10, g: 120, b: 200 },
+        },
+      })
+        .png()
+        .toBuffer(),
+    );
     port = await getFreePort();
 
     process.env.POOL_NAME = "main";
@@ -371,22 +387,6 @@ describe("pool-server startup smoke test", () => {
   });
 
   it("negotiates the image format on Accept and emits Vary: Accept", async () => {
-    // Produce a real PNG with sharp (available in this repo).
-    const sharp = (await import("sharp")).default;
-    writeFileSync(
-      path.join(staged.dir, "public", "real.png"),
-      await sharp({
-        create: {
-          width: 800,
-          height: 600,
-          channels: 3,
-          background: { r: 10, g: 120, b: 200 },
-        },
-      })
-        .png()
-        .toBuffer(),
-    );
-
     // images.formats defaults to ['image/webp'] (next start parity), so a browser that
     // advertises AVIF still gets WebP until the app opts in. This assertion previously
     // pinned image/avif, which is what negotiation produced when it ignored the config.

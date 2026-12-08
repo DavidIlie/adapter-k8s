@@ -108,6 +108,42 @@ describe("deploy-mode 404: prerendered /_not-found preferred over handler invoca
     expect(seen).toEqual([]);
   });
 
+  it("finds the injected not-found prerender under its Next 16.5 route-cache key", async () => {
+    // 16.5 writes `/_not-found` to server/route-cache/APP_PAGE/<sha256("/_not-found/page")>/$/
+    // and emits no static-assets entry for the injected page, so the legacy
+    // server/app/_not-found.html candidate alone always missed (G12).
+    const { mkdirSync } = await import("node:fs");
+    const distDir = path.join(tmpDir, "dist-16-5");
+    const key = "/route-cache/APP_PAGE/OWNER/$/_not-found";
+    mkdirSync(path.dirname(path.join(distDir, "server", `${key}.html`)), { recursive: true });
+    writeFileSync(path.join(distDir, "server", `${key}.html`), "<html>route-cache 404</html>");
+    const seen: string[] = [];
+    const routeCacheKey = vi.fn((pathname: string, owner: { kind: string; sourceRoute: string }) =>
+      owner.sourceRoute === "/_not-found/page"
+        ? `/route-cache/${owner.kind}/OWNER/$${pathname}`
+        : "",
+    );
+    const dispatcher = createDispatcher({
+      handlerLoader: {
+        load: vi.fn().mockResolvedValue(() => seen.push("handler-invoked")),
+        has: vi.fn((p: string) => p === "/_not-found"),
+        get: vi.fn().mockReturnValue({ runtime: "nodejs", type: "APP_PAGE", filePath: "x.js" }),
+      } as any,
+      poolName: "ssr",
+      buildId: "test123",
+      staticAssets: [],
+      distDir,
+      routeCacheKey,
+    } as any);
+    const res = mockRes();
+    await dispatcher.dispatch(mockReq("/missing.png", { "sec-fetch-dest": "image" }), res, {
+      kind: "not-found",
+    } as any);
+    expect(res._status).toBe(404);
+    expect(res._body).toContain("route-cache 404");
+    expect(seen).toEqual([]);
+  });
+
   it("still invokes the /_not-found handler when no prerender exists", async () => {
     const seen: string[] = [];
     const dispatcher = makeDispatcher(seen, []);

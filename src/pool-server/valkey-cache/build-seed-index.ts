@@ -168,7 +168,8 @@ function fetchCacheSeed(appRoot: string, distDir: string, cacheKey: string): See
 }
 
 /**
- * Filesystem-mirror seed: read `<distDir>/server/app/<key>` the way FileSystemCache.get does
+ * Filesystem-mirror seed: read `<distDir>/server/app/<key>` (or `<distDir>/server/<key>` for a
+ * Next 16.5 route-cache key) the way FileSystemCache.get does
  * (file-system-cache.js:138-181 in the installed next) — html, `.meta` (postponed / headers /
  * status / segmentPaths), rscData only when there is NO postponed state, segment files from
  * `<key>.segments/`. Returns null (miss) when the html is absent or the entry would be
@@ -182,7 +183,13 @@ function fsMirrorSeed(
 ): SeedEntry | null {
   const fs = builtin<typeof import("node:fs")>("node:fs");
   const path = builtin<typeof import("node:path")>("node:path");
-  const appServerDir = path.resolve(appRoot, distDir, "server", "app");
+  // Next 16.5 stores every response entry under `/route-cache/<kind>/<sha256(source)>/$<path>`
+  // and the build writes its prerenders to exactly that path below `server/` — not `server/app`
+  // (FileSystemCache.getFilePath roots route-cache keys at serverDistDir). Without this every
+  // seed lookup on 16.5 missed, and a `dynamicParams: false` route 500'd on its own build page.
+  const appServerDir = cacheKey.startsWith("/route-cache/")
+    ? path.resolve(appRoot, distDir, "server")
+    : path.resolve(appRoot, distDir, "server", "app");
   const base = path.join(appServerDir, ...cacheKey.split("/").filter(Boolean));
   const htmlAbs = cacheKey === "/" ? path.join(appServerDir, "index.html") : `${base}.html`;
   if (!fs.existsSync(htmlAbs)) return null;

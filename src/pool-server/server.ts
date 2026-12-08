@@ -4,12 +4,18 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Duplex } from "node:stream";
 import {
   dispatchProofBodyMatches,
+  getRequestForwardedHostTrust,
   INTERNAL_DISPATCH_HEADERS,
   INTERNAL_DISPATCH_PROOF_HEADER,
+  INTERNAL_FORWARDED_HOST_HEADER,
   INTERNAL_SECRET_HEADER,
   PRERENDER_REVALIDATE_REQUEST_HEADERS,
   requestTargetPathname,
+  resolveForwardedHost,
+  resolveForwardedProtocol,
+  setRequestForwardedHostTrust,
   UNTRUSTED_NEXT_REQUEST_HEADERS,
+  validatedHostToken,
   verifyDispatchProof,
   type DispatchProofRejectionReason,
 } from "../routing-common.js";
@@ -108,7 +114,41 @@ function reportDispatchProofRejected(reason: DispatchProofRejectionReason): void
  * arrived, and things between here and there already read `x-output-id`.
  */
 const DISPATCH_BODY_DIGEST = Symbol.for("adapter-k8s.dispatchProofBodyDigest");
-type BodyBoundRequest = IncomingMessage & { [DISPATCH_BODY_DIGEST]?: Buffer | undefined };
+
+type BodyBoundRequest = IncomingMessage & {
+  [DISPATCH_BODY_DIGEST]?: Buffer | undefined;
+};
+
+function firstHeaderString(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+function poolRequestProtocol(req: IncomingMessage): "http" | "https" {
+  const encrypted = Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+  return (
+    resolveForwardedProtocol({
+      forwardedProto: req.headers["x-forwarded-proto"],
+      fallbackScheme: encrypted ? "https" : undefined,
+    }) ?? "http"
+  );
+}
+
+function setNormalizedForwardedHost(
+  req: IncomingMessage,
+  effectiveHost: string | undefined,
+  state: {
+    trustedForwardedHost: boolean;
+    optInTrustForwardedHost: boolean;
+    privateLoopbackForwardedHost?: boolean;
+  },
+): void {
+  if (effectiveHost !== undefined) {
+    req.headers["x-forwarded-host"] = effectiveHost;
+  } else {
+    delete req.headers["x-forwarded-host"];
+  }
+  setRequestForwardedHostTrust(req, state);
+}
 
 /**
  * Decode the routing tier's authenticated dispatch vocabulary after proof verification.
@@ -160,6 +200,24 @@ export function enforceDispatchBodyBinding(
   for (const h of [...INTERNAL_DISPATCH_HEADERS, ...PRERENDER_REVALIDATE_REQUEST_HEADERS]) {
     delete req.headers[h];
   }
+  // Revoking dispatch-proof trust also revokes trust in any proof-carried host override
+  // unless the operator explicitly opted into an upstream proxy via `trustForwardedHost: true`
+  // or the request arrived on the dedicated pod-local `__NEXT_PRIVATE_ORIGIN` listener.
+  const forwardedTrust = getRequestForwardedHostTrust(req);
+  if (
+    forwardedTrust &&
+    !forwardedTrust.optInTrustForwardedHost &&
+    !forwardedTrust.privateLoopbackForwardedHost
+  ) {
+    setNormalizedForwardedHost(
+      req,
+      validatedHostToken(firstHeaderString(req.headers.host), poolRequestProtocol(req)),
+      {
+        trustedForwardedHost: false,
+        optInTrustForwardedHost: false,
+      },
+    );
+  }
   reportDispatchProofRejected("body-mismatch");
   return false;
 }
@@ -176,6 +234,22 @@ export interface RequestTrustOptions {
    * unset, so a client-supplied credential never reaches the matcher, middleware or dispatch.
    */
   allowPrerenderRevalidate?: boolean;
+  /**
+   * Opt in to trusting an incoming `x-forwarded-host` from a proxy/CDN in front of the ingress.
+   * Defaults to `false`: only a verified dispatch proof carrying `x-adapter-k8s-forwarded-host`
+   * or a request on the dedicated pod-local `__NEXT_PRIVATE_ORIGIN` listener may otherwise carry
+   * a distinct `x-forwarded-host`; all other requests replace it with validated `Host`.
+   */
+  trustForwardedHost?: boolean;
+  /**
+   * Internal-only flag set exclusively by the dedicated pod-local `__NEXT_PRIVATE_ORIGIN`
+   * loopback listener (`127.0.0.1:0`): no Kubernetes Service, NetworkPolicy port or emitted
+   * sidecar routes there. It trusts by reachability, so any process in the pod's network
+   * namespace (a sidecar included) can connect; none the adapter emits is configured to.
+   * Preserves a single validated `x-forwarded-host` token carried by Next's Server Action
+   * forwarding and Server Action redirect self-fetches. Never set on the public listener.
+   */
+  trustPrivateLoopbackForwardedHost?: boolean;
 }
 
 /**
@@ -191,6 +265,8 @@ export function applyIncomingRequestTrustBoundary(
     trustInternalHeaders = false,
     proofHeaderNames,
     allowPrerenderRevalidate = false,
+    trustForwardedHost = false,
+    trustPrivateLoopbackForwardedHost = false,
   } = options;
 
   // Establish whether the internal dispatch headers on this request can be trusted. With a
@@ -298,6 +374,64 @@ export function applyIncomingRequestTrustBoundary(
       delete req.headers[h];
     }
   }
+
+  const effectiveProtocol = poolRequestProtocol(req);
+  // Read any proof-authenticated forwarded-host override BEFORE stripping/consuming it, and
+  // unconditionally delete this internal dispatch header so it never leaks to Next or user code.
+  // Strictly single-token validation (`validatedHostToken`, never comma-list splitting).
+  const dispatchedForwardedHost = proofVerified
+    ? validatedHostToken(
+        firstHeaderString(req.headers[INTERNAL_FORWARDED_HOST_HEADER]),
+        effectiveProtocol,
+      )
+    : undefined;
+  delete req.headers[INTERNAL_FORWARDED_HOST_HEADER];
+
+  // Forwarding-host boundary (AGENTS.md invariant 1; GKE-safe edge + pool contract):
+  //   • Proof-verified requests carrying `x-adapter-k8s-forwarded-host` (from `routing-service`
+  //     under opt-in `trustForwardedHost: true` or from a sibling pool hop): materialize that
+  //     single validated token into `req.headers["x-forwarded-host"]`.
+  //   • Proof-verified requests WITHOUT `x-adapter-k8s-forwarded-host`: the proof already bound
+  //     `:authority` / `Host`, and on GKE GXLB any client `x-forwarded-host` survives on the wire
+  //     because traffic callouts cannot mutate `X-Forwarded*`. Overwrite it with validated `Host`.
+  //   • Dedicated pod-local `__NEXT_PRIVATE_ORIGIN` loopback listener (never exposed to any
+  //     Service or sidecar): preserve a single validated `x-forwarded-host` carried by Next's
+  //     Server Action forwarding / redirect self-fetch (falling back to `Host`).
+  //   • Fail-safe path (everything else, including hand-off paths and legacy no-secret
+  //     `trustInternalHeaders` mode): honor a validated leftmost `x-forwarded-host` ONLY when
+  //     the operator explicitly opted in (`trustForwardedHost: true`); otherwise overwrite
+  //     `x-forwarded-host` with validated `Host` (or strip it if `Host` is absent/malformed).
+  let effectiveHost: string | undefined;
+  let trustedForwardedHost: boolean;
+  if (dispatchedForwardedHost !== undefined) {
+    effectiveHost = dispatchedForwardedHost;
+    trustedForwardedHost = true;
+  } else if (proofVerified) {
+    effectiveHost = validatedHostToken(firstHeaderString(req.headers.host), effectiveProtocol);
+    trustedForwardedHost = false;
+  } else if (trustPrivateLoopbackForwardedHost) {
+    const loopbackForwarded = validatedHostToken(
+      firstHeaderString(req.headers["x-forwarded-host"]),
+      effectiveProtocol,
+    );
+    effectiveHost =
+      loopbackForwarded ??
+      validatedHostToken(firstHeaderString(req.headers.host), effectiveProtocol);
+    trustedForwardedHost = loopbackForwarded !== undefined;
+  } else {
+    effectiveHost = resolveForwardedHost({
+      host: req.headers.host,
+      forwardedHost: req.headers["x-forwarded-host"],
+      trustForwardedHost,
+      protocol: effectiveProtocol,
+    });
+    trustedForwardedHost = trustForwardedHost;
+  }
+  setNormalizedForwardedHost(req, effectiveHost, {
+    trustedForwardedHost,
+    optInTrustForwardedHost: trustForwardedHost,
+    ...(trustPrivateLoopbackForwardedHost ? { privateLoopbackForwardedHost: true } : {}),
+  });
 
   return trusted;
 }
@@ -487,6 +621,8 @@ export interface PoolServerOptions {
   poolName?: string;
   /** Whether to emit one completion log per request. Mirrors Next's top-level `logging: false`. */
   requestLogging?: boolean;
+  /** Opt in to trusting an incoming `x-forwarded-host` from an upstream proxy/CDN. Defaults to false. */
+  trustForwardedHost?: boolean;
 }
 
 interface ActiveResponseState {
@@ -576,6 +712,7 @@ export function createPoolServer(options: PoolServerOptions) {
     appOwnsProbePath,
     poolName,
     requestLogging = true,
+    trustForwardedHost = false,
   } = options;
 
   // /readyz detail goes to the pod LOG, not the wire: the probe interception runs before any
@@ -601,11 +738,27 @@ export function createPoolServer(options: PoolServerOptions) {
   let draining = false;
   let drainMetrics: DrainMetrics | undefined;
   let stopPromise: Promise<void> | undefined;
+  let privateServer: Server | undefined;
+  // Forget the private origin this server published, and only that one: an operator-provided
+  // value, or one a later pool in the same process set, is left alone. Without this a second
+  // createPoolServer in the process saw a preset origin pointing at the closed port, created no
+  // listener, and its self-forwards hit a dead port (
+  // production runs one pool per process, so this bit tests and embedders).
+  const forgetPrivateOrigin = (port: number | undefined) => {
+    if (port !== undefined && process.env.__NEXT_PRIVATE_ORIGIN === `http://127.0.0.1:${port}`) {
+      delete process.env.__NEXT_PRIVATE_ORIGIN;
+    }
+  };
+  let privatePort: number | undefined;
 
-  const server: Server = createServer(async (req, res) => {
-    // Probes bypass all routing — unless the app itself owns the pathname (see appOwnsProbePath).
-    // The pathname is parsed rather than compared to the raw target so `/healthz?x=1` is still a
-    // probe, and so a `//healthz` target cannot be mistaken for one.
+  const handleHttpRequest = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    isPrivateOriginListener: boolean,
+  ): Promise<void> => {
+    // Probes bypass all routing on the public listener — unless the app itself owns the pathname
+    // (see appOwnsProbePath). The pathname is parsed rather than compared to the raw target so
+    // `/healthz?x=1` is still a probe, and so a `//healthz` target cannot be mistaken for one.
     let probePath: string;
     try {
       probePath = requestTargetPathname(req.url ?? "/");
@@ -617,6 +770,7 @@ export function createPoolServer(options: PoolServerOptions) {
       return;
     }
     if (
+      !isPrivateOriginListener &&
       (probePath === LIVENESS_PATH || probePath === READINESS_PATH) &&
       !appOwnsProbePath?.(probePath)
     ) {
@@ -644,9 +798,10 @@ export function createPoolServer(options: PoolServerOptions) {
     }
 
     // server.close() stops NEW TCP connections, but an already-established HTTP/1.1 connection
-    // can pipeline another request across the signal boundary. Refuse that new unit of work while
-    // allowing the response already in flight on the same connection to finish.
-    if (draining) {
+    // can pipeline another request across the signal boundary. Refuse that new unit of work on
+    // the public listener while allowing already-admitted requests (and any internal self-forward
+    // they make to the dedicated private-origin listener) to finish within the drain window.
+    if (!isPrivateOriginListener && draining) {
       res.writeHead(503, {
         "content-type": "text/plain",
         "cache-control": "no-store",
@@ -661,6 +816,8 @@ export function createPoolServer(options: PoolServerOptions) {
       internalSecret,
       trustInternalHeaders,
       proofHeaderNames,
+      trustForwardedHost,
+      trustPrivateLoopbackForwardedHost: isPrivateOriginListener,
     });
 
     const responseState: ActiveResponseState = { settled: false, eventStream: false };
@@ -774,6 +931,10 @@ export function createPoolServer(options: PoolServerOptions) {
         }
       },
     );
+  };
+
+  const server: Server = createServer((req, res) => {
+    void handleHttpRequest(req, res, false);
   });
 
   // Node removes upgraded connections from ordinary HTTP connection management. Keep explicit
@@ -792,6 +953,7 @@ export function createPoolServer(options: PoolServerOptions) {
         internalSecret,
         trustInternalHeaders,
         proofHeaderNames,
+        trustForwardedHost,
       });
       const socketState: { ownership: "handshake" | "local" | "tunnel"; serverSignalled: boolean } =
         { ownership: "handshake", serverSignalled: false };
@@ -806,7 +968,12 @@ export function createPoolServer(options: PoolServerOptions) {
       // EventEmitter error that terminates the whole pool.
       socket.on("error", () => undefined);
 
-      Promise.resolve(onUpgrade(req, socket, head))
+      // Wrap invocation inside the Promise executor so any synchronous throw inside `onUpgrade`
+      // (e.g. evaluating handler arguments before an async call starts) becomes a caught rejection
+      // instead of escaping Node's `upgrade` EventEmitter as an uncaughtException.
+      new Promise<"accepted-local" | "accepted-tunnel" | "rejected">((resolve) => {
+        resolve(onUpgrade(req, socket, head));
+      })
         .then((disposition) => {
           const state = upgradedSockets.get(socket);
           if (state && disposition !== "rejected") {
@@ -841,22 +1008,54 @@ export function createPoolServer(options: PoolServerOptions) {
   server.headersTimeout = keepAliveTimeout + 1_000;
 
   return {
-    start(): Promise<{ port: number }> {
+    start(): Promise<{ port: number; privatePort?: number }> {
       return new Promise((resolve, reject) => {
         server.once("error", reject);
         const onListening = () => {
+          server.off("error", reject);
           const addr = server.address();
           if (!addr || typeof addr === "string") {
             reject(new Error("Failed to get server address"));
             return;
           }
-          // Next's forwarded Server Action redirects fetch against __NEXT_PRIVATE_ORIGIN. In a
-          // multi-replica pool an unset origin resolves through service DNS and can land the
-          // internal fetch on a DIFFERENT pod — pin it to this process. Never a wildcard bind
-          // address (0.0.0.0/:: are valid binds but invalid fetch targets), and never override
-          // an operator-provided value.
+          // `next start` stores the port it actually bound in process.env.PORT
+          // (server/lib/start-server.ts: "expose it to render workers"), and app code relies on
+          // it for same-origin fetches. With `PORT=0` (the local e2e topology) the pool left
+          // "0" there, so an app's `http://localhost:${process.env.PORT}` self-fetch — e.g. an
+          // onRequestError hook reporting through the app (on-demand-prerender-error-boundary)
+          // — failed. A configured non-zero port is unchanged. Set before either resolve path:
+          // the private-origin listener below resolves on its own branch and used to skip this.
+          process.env.PORT = String(addr.port);
+          // Next's forwarded Server Action redirects and cross-worker action forwarding fetch
+          // against `__NEXT_PRIVATE_ORIGIN`. Bind a DEDICATED ephemeral loopback listener
+          // (`127.0.0.1:0`) that is separate from the public serving port — no Kubernetes Service
+          // and no in-pod sidecar (`compression` or `middle-cache`) routes to it, so external
+          // requests relayed over loopback by a sidecar can never reach this listener or borrow
+          // its `x-forwarded-host` preservation. Never override an operator-provided value.
           if (!process.env.__NEXT_PRIVATE_ORIGIN) {
-            process.env.__NEXT_PRIVATE_ORIGIN = `http://127.0.0.1:${addr.port}`;
+            const internalServer = createServer((req, res) => {
+              void handleHttpRequest(req, res, true);
+            });
+            internalServer.keepAliveTimeout = keepAliveTimeout;
+            internalServer.headersTimeout = keepAliveTimeout + 1_000;
+            internalServer.once("error", (err) => {
+              server.close(() => reject(err));
+            });
+            internalServer.listen(0, "127.0.0.1", () => {
+              const privateAddr = internalServer.address();
+              if (!privateAddr || typeof privateAddr === "string") {
+                internalServer.close(() => {
+                  server.close(() => reject(new Error("Failed to get private server address")));
+                });
+                return;
+              }
+              privateServer = internalServer;
+              privatePort = privateAddr.port;
+              process.env.__NEXT_PRIVATE_ORIGIN = `http://127.0.0.1:${privatePort}`;
+              console.log(`Pool server listening on port ${addr.port}`);
+              resolve({ port: addr.port, privatePort });
+            });
+            return;
           }
           console.log(`Pool server listening on port ${addr.port}`);
           resolve({ port: addr.port });
@@ -871,12 +1070,22 @@ export function createPoolServer(options: PoolServerOptions) {
     },
 
     close(): Promise<void> {
-      return new Promise((resolve, reject) => {
+      const closePublic = new Promise<void>((resolve, reject) => {
         server.close((err) => {
           if (err) reject(err);
           else resolve();
         });
       });
+      if (!privateServer) return closePublic;
+      const internal = privateServer;
+      privateServer = undefined;
+      forgetPrivateOrigin(privatePort);
+      privatePort = undefined;
+      internal.closeIdleConnections?.();
+      const closePrivate = new Promise<void>((resolve) => {
+        internal.close(() => resolve());
+      });
+      return Promise.all([closePublic, closePrivate]).then(() => undefined);
     },
 
     /**
@@ -1034,7 +1243,18 @@ export function createPoolServer(options: PoolServerOptions) {
         // Catches a connection still receiving headers and therefore not yet represented by a
         // ServerResponse. Node intentionally excludes upgraded sockets; those were handled above.
         server.closeAllConnections?.();
-        await Promise.race([closed, delay(250)]);
+        let privateClosed: Promise<void> = Promise.resolve();
+        if (privateServer) {
+          const internal = privateServer;
+          privateServer = undefined;
+          forgetPrivateOrigin(privatePort);
+          privatePort = undefined;
+          privateClosed = new Promise<void>((resolve) => {
+            internal.close(() => resolve());
+          });
+          internal.closeAllConnections?.();
+        }
+        await Promise.race([Promise.all([closed, privateClosed]), delay(250)]);
 
         const elapsedMs = Date.now() - startedAt;
         console.log(
@@ -1055,6 +1275,16 @@ export function createPoolServer(options: PoolServerOptions) {
 
     get server() {
       return server;
+    },
+
+    /** Test seam only: the private `__NEXT_PRIVATE_ORIGIN` listener, for real-socket tests. Not
+     * part of any exported entry point or documented API. */
+    get privateServer() {
+      return privateServer;
+    },
+
+    get privatePort() {
+      return privatePort;
     },
   };
 }

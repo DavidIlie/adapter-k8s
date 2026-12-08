@@ -310,6 +310,8 @@ export interface RoutingManifest {
   trailingSlash?: boolean;
   /** False only when the app set `logging: false`; absent preserves legacy request logging. */
   requestLogging?: false;
+  /** True only when the operator explicitly opted into an upstream proxy setting `x-forwarded-host`. */
+  trustForwardedHost?: true;
   middleware: {
     filePath: string;
     runtime?: string;
@@ -384,6 +386,12 @@ export interface PoolManifest {
       pathname: string;
       type: string;
       runtime?: string;
+      /**
+       * Next 16.5 response-cache owner (`routeModule.cacheOwner`) for Node App Router outputs,
+       * computed at build time from the output's `sourcePage` so the pool can derive
+       * route-cache keys without importing the page module.
+       */
+      cacheOwner?: { kind: string; sourceRoute: string };
     }
   >;
 }
@@ -403,4 +411,11 @@ export interface StaticAssetEntry {
    * draft mode, and revalidatePath/Tag — including for revalidate:false entries.
    */
   prerender?: boolean;
+  /**
+   * A file of a static export (`output: "export"`). An export has no render path — `next start`
+   * refuses to serve one; any static host does — so every such file is served like a static
+   * host serves it, byte ranges included. Its copies of public/ files are listed as `out/<file>`
+   * (the export entry wins the pathname dedup), which the public/ origin check cannot recognise.
+   */
+  staticExport?: true;
 }

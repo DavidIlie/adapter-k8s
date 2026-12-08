@@ -18,25 +18,41 @@ import { mockRouting } from "./helpers/mock-outputs.js";
 import type { RoutingManifest } from "../src/types.js";
 import type { HeaderValue } from "../src/routing-service/ext-proc-types.js";
 
-vi.mock("@next/routing", async (importOriginal) => {
-  // routing-common.ts imports the CJS default and destructures detect*; expose a
-  // `default` alongside the named exports so both import styles resolve.
-  const mocked = {
-    ...(await importOriginal<typeof import("@next/routing")>()),
-    resolveRoutes: vi.fn(),
-  };
-  return { ...mocked, default: mocked };
-});
-
-import { resolveRoutes } from "@next/routing";
-import { createLocalResolver } from "../src/pool-server/resolve.js";
-import { createRequestHandler } from "../src/routing-service/handler.js";
+import type { resolveRoutes as ResolveRoutesFn } from "@next/routing";
+import { createLocalResolver as createRealLocalResolver } from "../src/pool-server/resolve.js";
+import { createRequestHandler as createRealRequestHandler } from "../src/routing-service/handler.js";
 import {
   INTERNAL_DISPATCH_HEADERS,
   INTERNAL_DISPATCH_PROOF_HEADER,
   INTERNAL_SECRET_HEADER,
   parseRequestUrl,
+  rewriteMarkerKey,
 } from "../src/routing-common.js";
+
+// Inject the mock resolver explicitly via options rather than patching `@next/routing` and
+// sniffing for mocks in production code. The unmocked compiled-engine parity suite below calls
+// `createRealLocalResolver` and `createRealRequestHandler` directly with no override.
+const resolveRoutes = vi.fn<typeof ResolveRoutesFn>();
+const createLocalResolver = (
+  manifest: RoutingManifest,
+  middlewareModule?: Parameters<typeof createRealLocalResolver>[1],
+  edgeMiddlewareRunner?: Parameters<typeof createRealLocalResolver>[2],
+  getCloneableBody?: Parameters<typeof createRealLocalResolver>[3],
+  middlewareMatchers?: Parameters<typeof createRealLocalResolver>[4],
+) =>
+  createRealLocalResolver(
+    manifest,
+    middlewareModule,
+    edgeMiddlewareRunner,
+    getCloneableBody,
+    middlewareMatchers,
+    { resolveRoutes },
+  );
+const createRequestHandler = (
+  manifest: RoutingManifest,
+  middlewareModule: Parameters<typeof createRealRequestHandler>[1],
+  opts?: Parameters<typeof createRealRequestHandler>[2],
+) => createRealRequestHandler(manifest, middlewareModule, { ...opts, resolveRoutes });
 
 const ORIGIN = "http://app.example.com";
 
@@ -69,16 +85,25 @@ function makeManifest(overrides: Partial<RoutingManifest> = {}): RoutingManifest
 /** A next.config rewrite whose destination repeats a query key. @next/routing applies
  * destinations with URLSearchParams.set() (collapsing to the last value), so both tiers must
  * restore the repetition from the route metadata — the shared restoreRepeatedRewriteQuery. */
-function withRewrite(manifest: RoutingManifest, destination: string): RoutingManifest {
+function withRewrite(
+  manifest: RoutingManifest,
+  destination: string,
+  sourceRegex = "^\\/rewrite-source(?:\\/)?$",
+): RoutingManifest {
   manifest.routeGraph.afterFiles = [
     {
       source: "/rewrite-source",
-      sourceRegex: "^\\/rewrite-source(?:\\/)?$",
+      sourceRegex,
       destination,
     },
   ] as never;
   return manifest;
 }
+
+/** The provenance marker @next/routing carries for the first traced rewrite once it ran
+ * (routing-common.ts resolveRoutesWithProvenance). A mocked resolution must name the rewrite it
+ * claims was applied, or the adapter (correctly) declines to rebuild that rewrite's query. */
+const RAN_FIRST_REWRITE = { [rewriteMarkerKey(0)]: "1" };
 
 interface TierInvocation {
   invokePath: string | undefined;
@@ -262,13 +287,18 @@ async function bothTiersWithMiddleware(args: {
 
   // --- Phase 1 ---------------------------------------------------------------
   // The pool's TRUST BOUNDARY is pool-server/server.ts, which deletes every
-  // INTERNAL_DISPATCH_HEADER from a request that did not prove the internal secret — so the
-  // local resolver is entitled to assume a sanitized header set. The edge does its own strip
-  // inside the handler (it IS the boundary). Model that here, or the harness would report a
-  // divergence that the deployment does not have.
+  // INTERNAL_DISPATCH_HEADER from a request that did not prove the internal secret and normalizes
+  // `x-forwarded-host` from `Host` — so the local resolver is entitled to assume a sanitized
+  // header set. The edge does its own normalization inside the handler (it IS the boundary), and
+  // neither tier invents `x-forwarded-proto` when the wire carries none. Model that here, or the
+  // harness would report a divergence that the deployment does not have.
   install();
   const m1 = args.makeModule();
-  const p1Headers = new Headers({ host: "app.example.com", ...extra });
+  const p1Headers = new Headers({
+    host: "app.example.com",
+    ...extra,
+    "x-forwarded-host": "app.example.com",
+  });
   for (const name of [
     ...INTERNAL_DISPATCH_HEADERS,
     INTERNAL_SECRET_HEADER,
@@ -865,7 +895,7 @@ describe("Phase 1 / Phase 2 rewrite-invocation parity", () => {
       resolution: {
         resolvedPathname: "/api/hello",
         // Collapsed query — what @next/routing currently reports for the destination above.
-        resolvedQuery: { item: "two" },
+        resolvedQuery: { ...RAN_FIRST_REWRITE, item: "two" },
         invocationTarget: { pathname: "/api/hello", query: { item: "two" } },
       },
     });
@@ -903,7 +933,13 @@ describe("Phase 1 / Phase 2 rewrite-invocation parity", () => {
       target: "/rewrite-source",
       resolution: {
         resolvedPathname: "/api/hello",
-        resolvedQuery: { q: "au lait", plus: "a+b", slash: "x/y", amp: "a&b" },
+        resolvedQuery: {
+          ...RAN_FIRST_REWRITE,
+          q: "au lait",
+          plus: "a+b",
+          slash: "x/y",
+          amp: "a&b",
+        },
         invocationTarget: { pathname: "/api/hello", query: { q: "au lait" } },
       },
     });
@@ -963,7 +999,7 @@ describe("Phase 1 / Phase 2 rewrite-invocation parity", () => {
       target: "/rewrite-source?foo=1&item=client",
       resolution: {
         resolvedPathname: "/api/hello",
-        resolvedQuery: { foo: "1", item: "two" },
+        resolvedQuery: { ...RAN_FIRST_REWRITE, foo: "1", item: "two" },
         invocationTarget: { pathname: "/api/hello", query: { foo: "1", item: "two" } },
       },
     });
@@ -987,24 +1023,40 @@ describe("Phase 1 / Phase 2 rewrite-invocation parity", () => {
     expect(r.phase2.invokePath).toBeUndefined();
   });
 
-  it("derives NO invocation target for an RSC request (client reconciles via headers)", async () => {
+  it("derives invokePath identically for a rewritten RSC request (next start parity)", async () => {
     const manifest = withRewrite(makeManifest(), "/api/hello?item=one&item=two");
     const rscHeader = manifest.routeGraph.rsc?.header ?? "rsc";
     const r = await bothTiers({
       manifest,
-      target: "/rewrite-source",
+      target: "/rewrite-source?_rsc=abc12",
       headers: { [rscHeader]: "1" },
       resolution: {
         resolvedPathname: "/api/hello",
-        resolvedQuery: { item: "two" },
-        invocationTarget: { pathname: "/api/hello", query: { item: "two" } },
+        resolvedQuery: { ...RAN_FIRST_REWRITE, _rsc: "abc12", item: "two" },
+        invocationTarget: { pathname: "/api/hello", query: { _rsc: "abc12", item: "two" } },
+      },
+    });
+    expectTiersAgree(r);
+    expect(r.phase1.invokePath).toBe("/api/hello?item=one&item=two");
+    expect(r.phase1.invocationQuery).toEqual({ item: ["one", "two"] });
+  });
+
+  it("derives NO invokePath for a non-rewritten RSC request carrying ?_rsc", async () => {
+    const manifest = makeManifest();
+    const rscHeader = manifest.routeGraph.rsc?.header ?? "rsc";
+    const r = await bothTiers({
+      manifest,
+      target: "/about?foo=1&_rsc=abc12",
+      headers: { [rscHeader]: "1" },
+      resolution: {
+        resolvedPathname: "/about",
+        resolvedQuery: { foo: "1", _rsc: "abc12" },
+        invocationTarget: { pathname: "/about", query: { foo: "1", _rsc: "abc12" } },
       },
     });
     expectTiersAgree(r);
     expect(r.phase1.invokePath).toBeUndefined();
-    // The query record is still derived (and restored) on both tiers — only the path is
-    // withheld — so the pool/client see the same rewrite query either way.
-    expect(r.phase1.invocationQuery).toEqual({ item: ["one", "two"] });
+    expect(r.phase2.invokePath).toBeUndefined();
   });
 
   it("derives NO invocation target for a Pages /_next/data request", async () => {
@@ -1055,6 +1107,7 @@ describe("Phase 1 / Phase 2 rewrite-invocation parity", () => {
         poolAssignments: { "/": "ssr", "/rewritten": "ssr" },
       }),
       "/rewritten?item=one&item=two",
+      "^(?:\\/(?:en|fr))?\\/rewrite-source(?:\\/)?$",
     );
     const r = await bothTiers({
       manifest,
@@ -1063,7 +1116,7 @@ describe("Phase 1 / Phase 2 rewrite-invocation parity", () => {
         // prefixRequestLocale prefixed the internal URL, so routing reports locale-prefixed
         // internals; the handler must be invoked with the UNPREFIXED path.
         resolvedPathname: "/en/rewritten",
-        resolvedQuery: { item: "two" },
+        resolvedQuery: { ...RAN_FIRST_REWRITE, item: "two" },
         invocationTarget: { pathname: "/en/rewritten", query: { item: "two" } },
       },
     });
@@ -1106,7 +1159,7 @@ describe("Phase 1 / Phase 2 client rewrite-signal parity", () => {
       resolution: {
         resolvedPathname: "/api/hello",
         // Collapsed query — what @next/routing reports for the destination above.
-        resolvedQuery: { item: "two" },
+        resolvedQuery: { ...RAN_FIRST_REWRITE, item: "two" },
         invocationTarget: { pathname: "/api/hello", query: { item: "two" } },
       },
     });
@@ -1143,7 +1196,13 @@ describe("Phase 1 / Phase 2 client rewrite-signal parity", () => {
       target: "/rewrite-source",
       resolution: {
         resolvedPathname: "/api/hello",
-        resolvedQuery: { q: "au lait", plus: "a+b", slash: "x/y", amp: "a&b" },
+        resolvedQuery: {
+          ...RAN_FIRST_REWRITE,
+          q: "au lait",
+          plus: "a+b",
+          slash: "x/y",
+          amp: "a&b",
+        },
         invocationTarget: { pathname: "/api/hello", query: { q: "au lait" } },
       },
     });
@@ -1221,7 +1280,7 @@ describe("Phase 1 / Phase 2 client rewrite-signal parity", () => {
       target: "/rewrite-source",
       resolution: {
         resolvedPathname: "/api/hello",
-        resolvedQuery: { item: "two" },
+        resolvedQuery: { ...RAN_FIRST_REWRITE, item: "two" },
         invocationTarget: { pathname: "/api/hello", query: { item: "two" } },
       },
     });
@@ -1420,5 +1479,96 @@ describe("no tier re-declares a shared routing helper", () => {
       (name) => !new RegExp(`^export function ${name}\\b`, "m").test(src),
     );
     expect(missing).toEqual([]);
+  });
+});
+
+describe("compiled routing engine tier parity (unmocked)", () => {
+  it("resolves rewrites with repeated query params, RSC signal headers, and middleware identically across both tiers", async () => {
+    const manifest = makeManifest({
+      pathnames: ["/", "/about", "/api/hello", "/target"],
+      poolAssignments: {
+        "/": "ssr",
+        "/about": "ssr",
+        "/api/hello": "api",
+        "/target": "ssr",
+        "/target.rsc": "ssr",
+      },
+      routeGraph: {
+        beforeMiddleware: [],
+        beforeFiles: [],
+        afterFiles: [
+          {
+            source: "/rewrite-source",
+            sourceRegex: "^\\/rewrite-source(?:\\/)?$",
+            destination: "/target?item=one&item=two",
+          } as never,
+        ],
+        dynamicRoutes: [],
+        onMatch: [
+          {
+            source: "/target",
+            sourceRegex: "^\\/target(?:\\/)?$",
+            headers: { "x-on-match": "1" },
+          } as never,
+        ],
+        fallback: [],
+        shouldNormalizeNextData: false,
+        rsc: {
+          header: "rsc",
+          varyHeader: "rsc",
+          prefetchHeader: "next-router-prefetch",
+          didPostponeHeader: "x-nextjs-postponed",
+          contentTypeHeader: "text/x-component",
+          suffix: ".rsc",
+          prefetchSuffix: ".prefetch.rsc",
+          prefetchSegmentDirSuffix: ".segments",
+          prefetchSegmentSuffix: ".segment.rsc",
+        },
+      },
+    });
+
+    const p1 = await createRealLocalResolver(manifest).resolve(
+      new URL(`${ORIGIN}/rewrite-source`),
+      new Headers({ host: "app.example.com", rsc: "1" }),
+      "GET",
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.close();
+        },
+      }),
+    );
+    if (p1.kind !== "route") throw new Error(`Phase 1 did not route: ${JSON.stringify(p1)}`);
+
+    const p2 = await createRealRequestHandler(
+      manifest,
+      null,
+    )([
+      { key: ":path", value: "/rewrite-source" },
+      { key: ":method", value: "GET" },
+      { key: ":scheme", value: "http" },
+      { key: ":authority", value: "app.example.com" },
+      { key: "host", value: "app.example.com" },
+      { key: "rsc", value: "1" },
+    ]);
+    const set = new Map(
+      (p2.requestHeaders?.response?.headerMutation?.setHeaders ?? []).map((h) => [
+        h.header.key,
+        h.header.value ?? "",
+      ]),
+    );
+    const p2Headers = JSON.parse(set.get("x-resolved-headers")!) as Record<string, string>;
+
+    expect(set.get("x-upstream-pool")).toBe(p1.pool);
+    expect(set.get("x-output-id")).toBe(p1.matchedPathname);
+    expect(p1.matchedPathname).toBe("/target.rsc");
+    expect(JSON.parse(set.get("x-invoke-query")!)).toEqual(p1.invocationQuery);
+    expect(p1.invocationQuery).toEqual({ item: ["one", "two"] });
+    expect(p2Headers["x-on-match"]).toBe(p1.resolvedHeaders?.get("x-on-match"));
+    expect(p2Headers["x-nextjs-rewritten-path"]).toBe(
+      p1.resolvedHeaders?.get("x-nextjs-rewritten-path"),
+    );
+    expect(p2Headers["x-nextjs-rewritten-query"]).toBe(
+      p1.resolvedHeaders?.get("x-nextjs-rewritten-query"),
+    );
   });
 });
