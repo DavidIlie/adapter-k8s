@@ -260,9 +260,15 @@ export function renderHTTPRoute({
   // not a correctness guarantee — the pool's proxyToPool (dispatch.ts) recovers a wrong-pool
   // landing at the cost of one extra hop. They still get reserved slots before path-prefix
   // rules so the fast path works whenever precedence allows.
+  //
+  // Council B1: gate each per-pool header rule on `.Values.establishedPools`. During an
+  // upgrade that adds a pool, `<release>-<newPool>` selects the outgoing build (zero pods)
+  // until E1 flips selectors; withholding the rule sends those requests to an established
+  // pool (which serves or proxies within its own build) instead of 503'ing for minutes.
   const headerRules = [...pools.keys()].map((poolName) => {
     const backendName = sanitizeK8sName(`${releaseName}-${poolName}`);
-    return `    - matches:
+    return `{{- if or (not $hasEstablished) (has "${poolName}" .Values.establishedPools) }}
+    - matches:
         - headers:
             - name: x-upstream-pool
               # N61: QUOTED. An unquoted pool name like "on"/"no"/"y"/"off"/"true"/"123"
@@ -271,7 +277,8 @@ export function renderHTTPRoute({
               value: "${poolName}"${requestTimeoutYaml}
       backendRefs:
         - name: ${backendName}
-          port: 3000${filtersYaml}`;
+          port: 3000${filtersYaml}
+{{- end }}`;
   });
 
   // Gateway API caps an HTTPRoute at 16 rules TOTAL (path-prefix + header + catch-all).
@@ -285,23 +292,34 @@ export function renderHTTPRoute({
 
   // All HTTPRoute rules point to the stable "active" Service (no buildId).
   // The active Service's selector is patched by deploy/rollback to point to the live build.
+  // Council B1: withhold path-prefix rules for pools not yet in `.Values.establishedPools`
+  // so traffic lands on the established catch-all backend instead of an empty Service.
   const pathRulesYaml = pathPrefixRules.map((rule) => {
     const backendName = sanitizeK8sName(`${releaseName}-${rule.poolName}`);
-    return `    - matches:
+    return `{{- if or (not $hasEstablished) (has "${rule.poolName}" .Values.establishedPools) }}
+    - matches:
         - path: { type: ${rule.matchType}, value: "${encodeGatewayPath(rule.path)}" }
 ${requestTimeoutYaml}
       backendRefs:
         - name: ${backendName}
-          port: 3000${filtersYaml}`;
+          port: 3000${filtersYaml}
+{{- end }}`;
   });
 
+  // Council B1: when the catch-all pool itself is newly added (not in establishedPools),
+  // route `/` to the established default pool's Service instead of 503'ing every unmatched
+  // path on the site until E1 cutover.
   const catchAllRuleYaml = (() => {
     const backendName = sanitizeK8sName(`${releaseName}-${catchAllRule.poolName}`);
     return `    - matches:
         - path: { type: ${catchAllRule.matchType}, value: "${encodeGatewayPath(catchAllRule.path)}" }
 ${requestTimeoutYaml}
       backendRefs:
+{{- if or (not $hasEstablished) (has "${catchAllRule.poolName}" .Values.establishedPools) }}
         - name: ${backendName}
+{{- else }}
+        - name: {{ $fallbackService }}
+{{- end }}
           port: 3000${filtersYaml}`;
   })();
 
@@ -319,7 +337,61 @@ ${requestTimeoutYaml}
       sectionName: https`
     : `    - name: ${releaseName}-gateway`;
 
-  const appRoute = `apiVersion: gateway.networking.k8s.io/v1
+  // Derive the pre-cutover fallback Service identically to sanitizeK8sName(`${releaseName}-${pool}`):
+  // both releaseName (starts with [a-z], [a-z0-9-]) and pool ([a-z0-9-]) are validated at
+  // consumption, so truncating to 63 chars and stripping trailing hyphens matches sanitizeK8sName.
+  //
+  // Council R1: only fall back to a pool that is BOTH established AND rendered by this chart
+  // (`$chartPools`), preferring the previous default pool when it qualifies. On GitOps
+  // (`cutover.mode: none` / `job`), removed pools' stable Services are pruned during sync, so
+  // pointing `/` at an unrendered Service breaks the catch-all until the next built bundle.
+  // Only CLI `deploy`, which explicitly retains removed Services via `retainRemovedPoolResources`,
+  // sets `.Values.retainedFallbackPool` for the disjoint-rename case; when no pool qualifies and
+  // no retained fallback is supplied, fall back to the catch-all pool itself (rendered by this
+  // chart, bounded pre-E1 window).
+  //
+  // `.Values.retainedFallbackPool` is validated HERE, at consumption,
+  // not only in the CLI. A GitOps override naming a pruned pool (or a multi-line value) would
+  // otherwise reopen R1 or inject YAML into the HTTPRoute, so the chart fails the render unless
+  // the value is a valid pool name that is an established (outgoing) pool and not one of this
+  // chart's pools — exactly the disjoint-rename case CLI deploy sets it for.
+  const chartPoolsLiteral = [...pools.keys()].map((p) => JSON.stringify(p)).join(" ");
+  const establishedHeader = `{{- $chartPools := list ${chartPoolsLiteral} }}
+{{- $hasEstablished := kindIs "slice" .Values.establishedPools }}
+{{- $cutoverMode := "none" }}
+{{- if .Values.cutover }}
+{{- $cutoverMode = .Values.cutover.mode | default "none" }}
+{{- end }}
+{{- $defaultFallback := ternary .Values.previousDefaultPool .Values.activeDefaultPool (eq $cutoverMode "job") }}
+{{- $fallbackPool := "" }}
+{{- if and $hasEstablished (gt (len .Values.establishedPools) 0) }}
+{{- if and $defaultFallback (has $defaultFallback .Values.establishedPools) (has $defaultFallback $chartPools) }}
+{{- $fallbackPool = $defaultFallback }}
+{{- else }}
+{{- range $p := $chartPools }}
+{{- if and (not $fallbackPool) (has $p $.Values.establishedPools) }}
+{{- $fallbackPool = $p }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and (not $fallbackPool) .Values.retainedFallbackPool }}
+{{- $retained := toString .Values.retainedFallbackPool }}
+{{- if not (and (le (len $retained) 63) (regexMatch "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" $retained) $hasEstablished (has $retained .Values.establishedPools) (not (has $retained $chartPools))) }}
+{{- fail (printf "retainedFallbackPool %q must be a valid pool name that is listed in establishedPools and is not one of this chart's pools" $retained) }}
+{{- end }}
+{{- $fallbackPool = $retained }}
+{{- end }}
+{{- if and (not $fallbackPool) $defaultFallback (has $defaultFallback $chartPools) }}
+{{- $fallbackPool = $defaultFallback }}
+{{- end }}
+{{- if not $fallbackPool }}
+{{- $fallbackPool = "${catchAllRule.poolName}" }}
+{{- end }}
+{{- $fallbackService := regexReplaceAll "-+$" (trunc 63 (printf "${releaseName}-%s" $fallbackPool)) "" }}
+`;
+
+  const appRoute = `${establishedHeader}apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: ${httpRouteName(releaseName)}

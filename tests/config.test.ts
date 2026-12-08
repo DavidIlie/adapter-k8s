@@ -1,7 +1,16 @@
 // tests/config.test.ts
 import { describe, it, expect, vi } from "vitest";
-import { validateConfig, applyDefaults } from "../src/config.js";
-import type { K8sAdapterConfig } from "../src/types.js";
+import {
+  validateConfig,
+  applyDefaults,
+  multiPoolCpuBudgetWarning,
+  resolvePoolsConfig,
+  SINGLE_POOL_NAME,
+} from "../src/config.js";
+import { parseCpuQuantityMillicores } from "../src/emit/templates/utils.js";
+import { classifyIntoPools } from "../src/classify.js";
+import { generateHelmChart } from "../src/emit/helm.js";
+import type { K8sAdapterConfig, PoolDefinition, RoutingManifest } from "../src/types.js";
 
 describe("validateConfig", () => {
   it.each([
@@ -25,6 +34,93 @@ describe("validateConfig", () => {
       );
     },
   );
+
+  it("validates compression.resources and rejects unknown keys or invalid quantities", () => {
+    const base = {
+      pools: { web: { routes: ["appPages"] } },
+      provider: {
+        gke: {
+          gateway: {
+            type: "gateway-api" as const,
+            className: "gke",
+            hosts: [{ hostname: "app.example.com", tls: { enabled: true } }],
+          },
+        },
+      },
+    };
+    expect(() =>
+      validateConfig({
+        ...base,
+        compression: {
+          resources: { cpu: "50m", memory: "64Mi", cpuLimit: "250m", memoryLimit: "128Mi" },
+        },
+      }),
+    ).not.toThrow();
+    expect(() =>
+      validateConfig({
+        ...base,
+        compression: { enabled: true, resources: { cpu: "50m", cpuLimit: false } },
+      }),
+    ).not.toThrow();
+    expect(() =>
+      validateConfig({
+        ...base,
+        compression: { enabled: true, resources: { memoryLimit: false as any } },
+      }),
+    ).toThrow(/compression\.resources\.memoryLimit cannot be false/);
+    expect(() =>
+      validateConfig({
+        ...base,
+        compression: { enabled: true, resources: { cpu: '50m"\n  injected: true' } },
+      }),
+    ).toThrow(/Invalid Kubernetes quantity/);
+    expect(() =>
+      validateConfig({
+        ...base,
+        compression: { enabled: true, bogus: 1 } as any,
+      }),
+    ).toThrow(/compression\.bogus is not a supported option/);
+    // S2: reject effective request > limit (both explicit pairs and partial overrides against defaults).
+    expect(() =>
+      validateConfig({
+        ...base,
+        compression: { enabled: true, resources: { cpu: "2" } },
+      }),
+    ).toThrow(
+      /compression\.resources\.cpu \("2"\) exceeds compression\.resources\.cpuLimit \("1"\)/,
+    );
+    expect(() =>
+      validateConfig({
+        ...base,
+        compression: { enabled: true, resources: { cpu: "300m", cpuLimit: "200m" } },
+      }),
+    ).toThrow(
+      /compression\.resources\.cpu \("300m"\) exceeds compression\.resources\.cpuLimit \("200m"\)/,
+    );
+    expect(() =>
+      validateConfig({
+        ...base,
+        compression: { enabled: true, resources: { memory: "256Mi" } },
+      }),
+    ).toThrow(
+      /compression\.resources\.memory \("256Mi"\) exceeds compression\.resources\.memoryLimit \("128Mi"\)/,
+    );
+    expect(() =>
+      validateConfig({
+        ...base,
+        compression: { enabled: true, resources: { memory: "256Mi", memoryLimit: "192Mi" } },
+      }),
+    ).toThrow(
+      /compression\.resources\.memory \("256Mi"\) exceeds compression\.resources\.memoryLimit \("192Mi"\)/,
+    );
+    // cpuLimit: false permits any CPU request.
+    expect(() =>
+      validateConfig({
+        ...base,
+        compression: { enabled: true, resources: { cpu: "2", cpuLimit: false } },
+      }),
+    ).not.toThrow();
+  });
 
   it("throws error if pools is missing", () => {
     const config = { provider: { gke: {} } } as any;
@@ -656,5 +752,391 @@ describe("networkPolicy CIDR config surface", () => {
     expect(() => validateConfig(withNetworkPolicy({ nodeCidrs: "10.0.0.0/16" }))).toThrow(
       /must be an array of CIDR strings/,
     );
+  });
+});
+
+describe("pools: 'single' preset and multi-pool CPU budget warning", () => {
+  const gkeProvider = {
+    gke: {
+      gateway: {
+        type: "gateway-api" as const,
+        className: "gke",
+        hosts: [{ hostname: "app.example.com", tls: { enabled: true } }],
+      },
+    },
+  };
+
+  it("expands pools: 'single' into one app pool covering all output types", () => {
+    const config: K8sAdapterConfig = { pools: "single", provider: gkeProvider };
+    expect(() => validateConfig(config)).not.toThrow();
+    const normalized = applyDefaults(config);
+    expect(normalized.pools).toEqual({
+      [SINGLE_POOL_NAME]: { routes: ["appPages", "appRoutes", "pages", "pagesApi"] },
+    });
+    expect(resolvePoolsConfig("single")).toEqual(normalized.pools);
+
+    const classified = classifyIntoPools(
+      {
+        appPages: [{ id: "p1", pathname: "/", filePath: "a", type: "APP_PAGE" } as any],
+        appRoutes: [{ id: "r1", pathname: "/api/x", filePath: "b", type: "APP_ROUTE" } as any],
+        pages: [],
+        pagesApi: [],
+        staticFiles: [],
+        prerenders: [],
+        middleware: undefined,
+      },
+      config,
+    );
+    expect([...classified.keys()]).toEqual([SINGLE_POOL_NAME]);
+    expect(classified.get(SINGLE_POOL_NAME)!.outputs).toHaveLength(2);
+  });
+
+  it("validates defaultPool against the expanded single pool and rejects unknown string presets", () => {
+    expect(() =>
+      validateConfig({ pools: "single", defaultPool: "app", provider: gkeProvider }),
+    ).not.toThrow();
+    expect(() =>
+      validateConfig({ pools: "single", defaultPool: "web", provider: gkeProvider }),
+    ).toThrow(/defaultPool "web" does not name a configured pool/);
+    expect(() => validateConfig({ pools: "auto" as any, provider: gkeProvider })).toThrow(
+      /pools must be "single" or an object/,
+    );
+  });
+
+  it("parses Kubernetes CPU quantities into millicores", () => {
+    expect(parseCpuQuantityMillicores("250m")).toBe(250);
+    expect(parseCpuQuantityMillicores("0.5")).toBe(500);
+    expect(parseCpuQuantityMillicores("1")).toBe(1000);
+    expect(parseCpuQuantityMillicores("2.5")).toBe(2500);
+    expect(parseCpuQuantityMillicores("512Mi")).toBeUndefined();
+  });
+
+  it("warns when a multi-pool layout splits CPU tightly and stays silent otherwise", () => {
+    // Single pool never warns, even with a small CPU request.
+    expect(multiPoolCpuBudgetWarning("single")).toBeUndefined();
+    expect(
+      multiPoolCpuBudgetWarning({
+        web: { routes: ["appPages"], resources: { cpu: "250m", cpuLimit: "400m" } },
+      }),
+    ).toBeUndefined();
+
+    // Adapter's own defaults (250m request, 1 core limit) and cpuLimit: false stay silent (S1).
+    expect(
+      multiPoolCpuBudgetWarning({
+        ssr: { routes: ["appPages"] },
+        api: { routes: ["appRoutes"] },
+      }),
+    ).toBeUndefined();
+    expect(
+      multiPoolCpuBudgetWarning({
+        ssr: { routes: ["appPages"], resources: { cpu: "250m", cpuLimit: "1" } },
+        api: { routes: ["appRoutes"], resources: { cpu: "250m", cpuLimit: false } },
+      }),
+    ).toBeUndefined();
+
+    // Tight limit (< 1000m, e.g. uk-cluster's 400m split) warns and recommends pools: "single".
+    const tightLimit = multiPoolCpuBudgetWarning({
+      web: { routes: ["appPages"], resources: { cpu: "500m", cpuLimit: "1" } },
+      heavy: { routes: ["/api/heavy"], resources: { cpu: "250m", cpuLimit: "400m" } },
+    });
+    expect(tightLimit).toMatch(/Multi-pool layout \(2 pools\)/);
+    expect(tightLimit).toContain('pools: "single"');
+    expect(tightLimit).toContain("heavy (cpuLimit 400m)");
+    expect(tightLimit).not.toContain("web (");
+  });
+
+  it("emits the multi-pool CPU warning during generateHelmChart", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const routingManifest = {
+      routeGraph: { rsc: {} },
+      pathnames: ["/"],
+      i18n: null,
+      buildId: "b1",
+      basePath: "",
+      middleware: null,
+      poolAssignments: { "/": "web" },
+      pprRoutes: {},
+      nextVersion: "16.3.8",
+    } as unknown as RoutingManifest;
+    const pools = new Map<string, PoolDefinition>([
+      [
+        "web",
+        {
+          name: "web",
+          outputs: [],
+          config: { routes: ["appPages"], resources: { cpu: "250m", cpuLimit: "400m" } },
+        },
+      ],
+      [
+        "heavy",
+        {
+          name: "heavy",
+          outputs: [],
+          config: { routes: ["appRoutes"], resources: { cpu: "250m", cpuLimit: "400m" } },
+        },
+      ],
+    ]);
+    try {
+      generateHelmChart({
+        pools,
+        buildId: "b1",
+        nextVersion: "16.3.8",
+        config: {
+          pools: {
+            web: { routes: ["appPages"], resources: { cpu: "250m", cpuLimit: "400m" } },
+            heavy: { routes: ["appRoutes"], resources: { cpu: "250m", cpuLimit: "400m" } },
+          },
+          provider: gkeProvider,
+        },
+        imageRegistry: "registry.invalid/app",
+        routingManifest,
+        releaseName: "site",
+        internalSecret: "s".repeat(64),
+      });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Multi-pool layout (2 pools)"));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe("validateConfig image controls", () => {
+  const withImage = (image: unknown): K8sAdapterConfig =>
+    ({
+      pools: { default: { routes: ["appPages"] } },
+      image,
+      provider: {
+        gke: {
+          gateway: {
+            type: "gateway-api",
+            className: "gke",
+            hosts: [{ hostname: "test.com", tls: { enabled: true } }],
+          },
+        },
+      },
+    }) as K8sAdapterConfig;
+
+  it("accepts validated baseImage and systemPackages", () => {
+    expect(() =>
+      validateConfig(
+        withImage({
+          baseImage: `node:24-trixie-slim@sha256:${"a".repeat(64)}`,
+          systemPackages: ["libssl3t64", "ca-certificates"],
+          repositoryPrefix: "apps/my-blog",
+          routingServiceRepository: "routing-service",
+        }),
+      ),
+    ).not.toThrow();
+  });
+
+  it("rejects unsafe baseImage and package names", () => {
+    expect(() => validateConfig(withImage(["libssl3"]))).toThrow(/image must be an object/);
+    expect(() => validateConfig(withImage({ baseImage: "node:24-slim\nRUN id" }))).toThrow(
+      /Invalid image reference/,
+    );
+    expect(() => validateConfig(withImage({ systemPackages: "libssl3" }))).toThrow(
+      /image\.systemPackages must be an array/,
+    );
+    expect(() => validateConfig(withImage({ systemPackages: ["libssl3 && curl evil"] }))).toThrow(
+      /Invalid Debian package name/,
+    );
+    expect(() => validateConfig(withImage({ systemPackages: ["-y"] }))).toThrow(
+      /Invalid Debian package name/,
+    );
+    expect(() => validateConfig(withImage({ repositoryPrefix: "Bad/Prefix:tag" }))).toThrow(
+      /Invalid image\.repositoryPrefix/,
+    );
+    expect(() => validateConfig(withImage({ routingServiceRepository: "/leading-slash" }))).toThrow(
+      /Invalid image\.routingServiceRepository/,
+    );
+  });
+});
+
+describe("validateConfig cache.ca and cache.existingSecret", () => {
+  const samplePem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+  const genericWithCache = (cache: unknown): K8sAdapterConfig =>
+    ({
+      pools: { default: { routes: ["appPages"] } },
+      cache,
+      provider: {
+        generic: {
+          gateway: {
+            type: "gateway-api",
+            className: "eg",
+            hosts: [{ hostname: "app.example.com", tls: { enabled: false } }],
+          },
+        },
+      },
+    }) as K8sAdapterConfig;
+
+  const gkeWithCache = (cache: unknown): K8sAdapterConfig =>
+    ({
+      pools: { default: { routes: ["appPages"] } },
+      cache,
+      provider: {
+        gke: {
+          gateway: {
+            type: "gateway-api",
+            className: "gke",
+            hosts: [{ hostname: "app.example.com", tls: { enabled: true } }],
+          },
+        },
+      },
+    }) as K8sAdapterConfig;
+
+  it("accepts cache.ca as a PEM string or { file } when cache.url uses rediss://", () => {
+    expect(() =>
+      validateConfig(
+        genericWithCache({
+          enabled: true,
+          url: "rediss://valkey.internal:6379",
+          ca: samplePem,
+        }),
+      ),
+    ).not.toThrow();
+    expect(() =>
+      validateConfig(
+        genericWithCache({
+          enabled: true,
+          url: "rediss://valkey.internal:6379",
+          ca: { file: "./certs/valkey-ca.pem" },
+        }),
+      ),
+    ).not.toThrow();
+  });
+
+  it("rejects cache.ca without rediss:// url, with private keys, or with file paths as bare strings", () => {
+    // scheme error MUST NOT echo cache.url or embedded Redis credentials.
+    const syntheticPassword = "SYNTHETIC_REDIS_PASSWORD_998877";
+    let schemeErr: Error | null = null;
+    try {
+      validateConfig(
+        genericWithCache({
+          enabled: true,
+          url: `redis://user:${syntheticPassword}@valkey.internal:6379`,
+          ca: samplePem,
+        }),
+      );
+    } catch (err) {
+      schemeErr = err as Error;
+    }
+    expect(schemeErr).not.toBeNull();
+    expect(schemeErr!.message).toMatch(/uses redis:\/\/ instead of rediss:\/\//);
+    expect(schemeErr!.message).not.toContain(syntheticPassword);
+    expect(schemeErr!.message).not.toContain("valkey.internal");
+
+    expect(() =>
+      validateConfig(
+        gkeWithCache({
+          enabled: true,
+          ca: samplePem,
+        }),
+      ),
+    ).toThrow(/requires a bring-your-own cache\.url/);
+
+    expect(() =>
+      validateConfig(
+        genericWithCache({
+          enabled: true,
+          url: "rediss://valkey.internal:6379",
+          ca: "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----",
+        }),
+      ),
+    ).toThrow(/PRIVATE KEY/);
+
+    expect(() =>
+      validateConfig(
+        genericWithCache({
+          enabled: true,
+          url: "rediss://valkey.internal:6379",
+          ca: "./certs/valkey-ca.pem",
+        }),
+      ),
+    ).toThrow(/\{ file: "\.\/certs\/valkey-ca\.pem" \}/);
+  });
+
+  it("accepts cache.existingSecret on provider.generic without cache.url", () => {
+    expect(() =>
+      validateConfig(
+        genericWithCache({
+          enabled: true,
+          existingSecret: "app-valkey",
+        }),
+      ),
+    ).not.toThrow();
+  });
+
+  it("rejects cache.existingSecret combined with url, password, ca, or memorystore, or with unsafe names", () => {
+    expect(() =>
+      validateConfig(
+        genericWithCache({
+          enabled: true,
+          existingSecret: "app-valkey",
+          url: "rediss://valkey.internal:6379",
+        }),
+      ),
+    ).toThrow(/cache\.existingSecret cannot be combined with cache\.url/);
+
+    expect(() =>
+      validateConfig(
+        gkeWithCache({
+          enabled: true,
+          existingSecret: "app-valkey",
+          password: "pw",
+          ca: samplePem,
+          memorystore: { sizeGb: 1 },
+        }),
+      ),
+    ).toThrow(/cache\.password, cache\.ca, cache\.memorystore/);
+
+    expect(() =>
+      validateConfig(
+        genericWithCache({
+          enabled: true,
+          existingSecret: "BAD_SECRET\nNAME",
+        }),
+      ),
+    ).toThrow(/Invalid Secret name/);
+  });
+
+  it("rejects image.routingServiceRepository colliding with a pool or shared repository", () => {
+    expect(() =>
+      validateConfig(
+        {
+          ...genericWithCache({ enabled: false }),
+          image: { routingServiceRepository: "shop-default" },
+        },
+        "shop",
+      ),
+    ).toThrow(/Image repository collision/);
+
+    expect(() =>
+      validateConfig({
+        ...genericWithCache({ enabled: false }),
+        containerStrategy: "shared-image",
+        image: { repositoryPrefix: "apps/shop", routingServiceRepository: "apps/shop" },
+      }),
+    ).toThrow(/Image repository collision/);
+  });
+
+  it("validates topology.zoneSpread as a boolean when configured", () => {
+    expect(() =>
+      validateConfig({
+        ...genericWithCache({ enabled: false }),
+        topology: { zoneSpread: true },
+      }),
+    ).not.toThrow();
+    expect(() =>
+      validateConfig({
+        ...genericWithCache({ enabled: false }),
+        topology: { zoneSpread: "yes" as unknown as boolean },
+      }),
+    ).toThrow(/topology\.zoneSpread must be a boolean/);
+    expect(() =>
+      validateConfig({
+        ...genericWithCache({ enabled: false }),
+        topology: [] as unknown as { zoneSpread?: boolean },
+      }),
+    ).toThrow(/topology must be an object/);
   });
 });

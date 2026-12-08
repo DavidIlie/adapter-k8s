@@ -144,3 +144,31 @@ describe("poolHealthCheckPath (first-upgrade probe migration)", () => {
     expect(yaml).toContain('"poolHealthCheckPath": "/readyz"');
   });
 });
+
+describe("per-app image repository derivation in values.yaml", () => {
+  it("defaults repository names from releaseName and honors explicit image overrides", () => {
+    const defaultRaw = render({}, { releaseName: "blog" });
+    const defaultValues = JSON.parse(defaultRaw.slice(defaultRaw.indexOf("{")));
+    expect(defaultValues.global.image.repository).toBe("blog");
+    expect(defaultValues.pools.ssr.image.repository).toBe("blog-ssr");
+    expect(defaultValues.routingService.image.repository).toBe("blog-routing-service");
+
+    const overrideRaw = render(
+      {},
+      {
+        releaseName: "blog",
+        config: {
+          ...config,
+          image: {
+            repositoryPrefix: "apps/blog",
+            routingServiceRepository: "routing-service",
+          },
+        },
+      },
+    );
+    const overrideValues = JSON.parse(overrideRaw.slice(overrideRaw.indexOf("{")));
+    expect(overrideValues.global.image.repository).toBe("apps/blog");
+    expect(overrideValues.pools.ssr.image.repository).toBe("apps/blog-ssr");
+    expect(overrideValues.routingService.image.repository).toBe("routing-service");
+  });
+});

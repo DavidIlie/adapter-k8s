@@ -46,6 +46,22 @@ describe("buildStaticManifest", () => {
     expect(imm.cacheControl).toBe("public, max-age=31536000, immutable");
   });
 
+  it("marks every file of a static export as one (range-eligible in the pool, F2)", () => {
+    const exportOutputs = outputs({
+      staticFiles: [
+        { pathname: "/video.mp4", filePath: `${PROJ}/out/video.mp4` },
+        { pathname: "/index", filePath: `${PROJ}/out/index.html` },
+        { pathname: "/404", filePath: `${PROJ}/out/404.html` },
+      ] as any,
+    });
+    const exported = buildStaticManifest(exportOutputs, PROJ, "", undefined, true);
+    expect(exported.map((e) => e.staticExport)).toEqual([true, true, true]);
+    expect(exported.find((e) => e.pathname === "/404")!.status).toBe(404);
+    // An ordinary build carries no such mark.
+    const normal = buildStaticManifest(exportOutputs, PROJ);
+    expect(normal.every((e) => e.staticExport === undefined)).toBe(true);
+  });
+
   it("serves service workers as mutable with Service-Worker-Allowed (not immutable)", () => {
     const m = buildStaticManifest(
       outputs({
@@ -181,6 +197,17 @@ describe("buildStaticManifest", () => {
       expect(sw.prerender).toBeUndefined();
       const nested = m.find((e) => e.pathname === "/nested/deep.txt")!;
       expect(nested.filePath).toBe("public/nested/deep.txt");
+    });
+
+    // `next start` serves public/ under the basePath only, and every other entry here carries
+    // it — unprefixed keys 404'd every public file of a basePath app (Next 16.5 e2e
+    // i18n-ignore-rewrite-source-locale/rewrites-with-basepath).
+    it("keys public/ files under the basePath, keeping filePath on disk", () => {
+      const m = buildStaticManifest(outputs(), projDir, "/docs");
+      expect(m.some((e) => e.pathname === "/nested/deep.txt")).toBe(false);
+      const nested = m.find((e) => e.pathname === "/docs/nested/deep.txt")!;
+      expect(nested.filePath).toBe("public/nested/deep.txt");
+      expect(m.find((e) => e.pathname === "/docs/image%20probe.svg")).toBeDefined();
     });
 
     // The dispatcher matches manifest pathnames against `new URL(req.url).pathname`

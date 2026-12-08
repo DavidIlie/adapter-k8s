@@ -41,6 +41,7 @@ function helmRender(template: string, values: Values = {}): string {
     if ((m = /^or (\S+) (\S+)$/.exec(expr))) return truthy(lookup(m[1]!)) || truthy(lookup(m[2]!));
     if ((m = /^and (\S+) \(not (\S+)\)$/.exec(expr)))
       return truthy(lookup(m[1]!)) && !truthy(lookup(m[2]!));
+    if (expr === 'and .Values.cutover (eq .Values.cutover.mode "job")') return false;
     return truthy(lookup(expr));
   };
 
@@ -50,7 +51,7 @@ function helmRender(template: string, values: Values = {}): string {
     const out: string[] = [];
     while (i < lines.length) {
       const line = lines[i]!;
-      const m = /^\{\{-\s*(if|else|end|range|fail)\s*(.*?)\s*\}\}$/.exec(line);
+      const m = /^\s*\{\{-\s*(if|else|end|range|fail)\s*(.*?)\s*\}\}$/.exec(line);
       if (!m) {
         if (emit) out.push(line);
         i++;
@@ -200,6 +201,8 @@ describe("renderNetworkPolicies — default (broad) posture", () => {
     const poolDoc = docs.find((d) => d.includes("name: my-app-ssr"))!;
     expect(poolDoc).toBeDefined();
     expect(poolDoc).toContain('app.kubernetes.io/component: "ssr"');
+    expect(poolDoc).toContain("key: app.kubernetes.io/version");
+    expect(poolDoc).toContain('values: ["routing-service"]');
     // Rule (a): LB traffic — same ipBlock-except-CIDRs as the routing tier.
     expect(poolDoc).toContain("- ipBlock:");
     expect(poolDoc).toContain("cidr: 0.0.0.0/0");
@@ -609,5 +612,38 @@ describe("N61: pool names in NetworkPolicy labels, selectors, and the resource n
     expect(() =>
       renderNetworkPolicies({ releaseName: "my-app", poolNames: ['x"\n  y: z'] }),
     ).toThrow(/Invalid pool name/);
+  });
+
+  it("omits the routing-service NetworkPolicy when emitRoutingPolicy is false (portable routing)", () => {
+    const template = renderNetworkPolicies({
+      releaseName: "my-app",
+      poolNames: ["app"],
+      emitRoutingPolicy: false,
+    });
+    const yaml = helmRender(template, { podCidrs: ["10.8.0.0/14"] });
+    const docs = yaml.split("\n---\n").filter((d) => d.includes("kind: NetworkPolicy"));
+    expect(docs).toHaveLength(1);
+    expect(docs[0]).toContain("name: my-app-app");
+    expect(yaml).not.toContain("name: my-app-routing-service");
+  });
+
+  it("wires keep-at-birth annotations onto the routing-service NetworkPolicy for job-mode transitions", () => {
+    const template = renderNetworkPolicies({
+      releaseName: "my-app",
+      poolNames: ["app"],
+      emitRoutingPolicy: true,
+    });
+    const routingSection = template.slice(0, template.indexOf("\n---\n"));
+    expect(routingSection).toContain("name: my-app-routing-service");
+    expect(routingSection).toContain(
+      '{{- if and .Values.cutover (eq .Values.cutover.mode "job") }}',
+    );
+    expect(routingSection).toContain("helm.sh/resource-policy: keep");
+    expect(routingSection).toContain("argocd.argoproj.io/sync-options: Prune=false");
+    expect(routingSection).toContain("kustomize.toolkit.fluxcd.io/prune: disabled");
+    // In non-job mode (cutover.mode != "job"), keep annotations stay absent.
+    const renderedDefault = helmRender(template, { podCidrs: ["10.8.0.0/14"] });
+    const routingDoc = renderedDefault.slice(0, renderedDefault.indexOf("---"));
+    expect(routingDoc).not.toContain("helm.sh/resource-policy");
   });
 });

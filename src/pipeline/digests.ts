@@ -132,7 +132,7 @@ export async function resolveRegistryDigestAny(
   platform: TargetPlatform = targetPlatform(),
 ): Promise<string | null> {
   const safePlatform = parseTargetPlatform(platform, "registry digest target platform");
-  const [targetOs, targetArch, targetVariant] = safePlatform.split("/");
+  const [targetOs, targetArch] = safePlatform.split("/");
   const matches = (candidate: {
     os?: string | undefined;
     architecture?: string | undefined;
@@ -140,7 +140,7 @@ export async function resolveRegistryDigestAny(
   }) =>
     candidate.os === targetOs &&
     candidate.architecture === targetArch &&
-    (candidate.variant ?? undefined) === (targetVariant ?? undefined);
+    (!candidate.variant || (targetArch === "arm64" && candidate.variant === "v8"));
 
   const craneManifest = await execCapture("crane", ["manifest", imageRef], {
     timeoutMs: EXEC_TIMEOUTS.kubectl,
@@ -185,7 +185,6 @@ export async function resolveRegistryDigestAny(
     targetOs!,
     "--override-arch",
     targetArch!,
-    ...(targetVariant ? ["--override-variant", targetVariant] : []),
     `docker://${imageRef}`,
   ];
   const skopeo = await execCapture("skopeo", skopeoArgs, {

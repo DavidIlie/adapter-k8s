@@ -60,8 +60,8 @@ export function renderExternalSecrets({
   // rest of the bundle.
   const header = `{{- if and .Values.externalSecrets .Values.externalSecrets.storeName }}`;
   const storeRef = `  secretStoreRef:
-    name: {{ .Values.externalSecrets.storeName }}
-    kind: {{ .Values.externalSecrets.storeKind | default "ClusterSecretStore" }}`;
+    name: {{ .Values.externalSecrets.storeName | quote }}
+    kind: {{ .Values.externalSecrets.storeKind | default "ClusterSecretStore" | quote }}`;
 
   const dispatch = `apiVersion: external-secrets.io/v1
 kind: ExternalSecret
@@ -82,10 +82,16 @@ ${storeRef}
   target:
     name: ${dispatchName}
     creationPolicy: Owner
+    template:
+      type: Opaque
+      metadata:
+        labels:
+          app.kubernetes.io/name: "${releaseName}"
+          app.kubernetes.io/component: internal-secret
   data:
     # The pool servers and the routing tier read this key via secretKeyRef; the VALUE must
     # be the deterministic per-build dispatch secret (deriveInternalSecret: HMAC-SHA256 of
-    # "<release>\\0<buildId>" under the operator key). Load it into the store from the
+    # "<namespace>\\0<release>\\0<buildId>" under the operator key). Load it into the store from the
     # build pipeline; see the bundle README for the exact name/key table.
     - secretKey: ${INTERNAL_SECRET_KEY}
       remoteRef:
@@ -95,7 +101,9 @@ ${storeRef}
 kind: ExternalSecret
 metadata:
   name: ${valkeyName}
-  labels:
+  annotations:
+    helm.sh/resource-policy: keep
+${renderJobModeReconcilerKeepEntries("    ")}  labels:
     app.kubernetes.io/name: "${releaseName}"
     app.kubernetes.io/component: ${EXTERNAL_SECRET_COMPONENT}
 spec:
@@ -104,6 +112,12 @@ ${storeRef}
   target:
     name: ${valkeyName}
     creationPolicy: Owner
+    template:
+      type: Opaque
+      metadata:
+        labels:
+          app.kubernetes.io/name: "${releaseName}"
+          app.kubernetes.io/component: valkey-secret
   data:
     - secretKey: ${VALKEY_URL_KEY}
       remoteRef:

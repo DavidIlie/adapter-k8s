@@ -269,7 +269,8 @@ function resolveCacheProvisioning(
   if (context.cache === "external") {
     if (declared.length > 0 && declared[0]!.kind !== "external") {
       throw new Error(
-        `Target "${targetName}" declares managed cache provisioning even though cache.url is configured`,
+        `Target "${targetName}" declares managed cache provisioning even though cache.url or ` +
+          `cache.existingSecret is configured`,
       );
     }
     return { kind: "external", lifecycle: "operator-managed" };
@@ -286,9 +287,9 @@ function resolveCacheProvisioning(
   const provisioning = declared[0];
   if (!provisioning || provisioning.kind === "none" || provisioning.kind === "external") {
     throw new Error(
-      `Target "${targetName}" does not provide managed cache provisioning. Set cache.url to ` +
-        `an operator-managed Valkey/Redis endpoint, disable the cache, or use a target component ` +
-        `that contributes a managed CacheProvisioning operation.`,
+      `Target "${targetName}" does not provide managed cache provisioning. Set cache.url or ` +
+        `cache.existingSecret to an operator-managed Valkey/Redis endpoint, disable the cache, ` +
+        `or use a target component that contributes a managed CacheProvisioning operation.`,
     );
   }
   return provisioning;

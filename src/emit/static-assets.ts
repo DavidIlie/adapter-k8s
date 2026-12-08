@@ -2,41 +2,7 @@
 import path from "node:path";
 import type { AdapterOutputs, StaticAssetEntry } from "../types.js";
 import { isNextStaticPath, nextStaticAssetHeaders } from "../static-asset-headers.js";
-import { collectPublicPathnames } from "../pool-server/public-files.js";
-
-// Canonical URL-encoded form of a public file's pathname — the exact string
-// `new URL(req.url, base).pathname` yields when a client requests the file.
-// The dispatcher matches manifest pathnames against that form (the routing
-// extension's x-output-id and Phase-1 matchedPathname both preserve the
-// request's percent-encoding), so `public/image probe.svg` must be keyed
-// "/image%20probe.svg" — its decoded filesystem name can never match.
-// The characters the WHATWG parser would *interpret* rather than encode are
-// pre-escaped by hand; the parser then applies the path percent-encode set
-// (space, non-ASCII, …) exactly the way browsers encode the request target,
-// while leaving characters like &, (, ) untouched — encodeURIComponent would
-// over-encode those and mis-key the entry.
-//
-// N50 (review, Medium): the hand-escaped set used to be only %, ? and #, and the
-// comment claimed the parser encoded everything else. It does not — it FOLDS two
-// classes:
-//   - `\` is mapped to `/` (WHATWG special-scheme path parsing), so `public/a\b.svg`
-//     was keyed "/a/b.svg": it either collided with a real `public/a/b.svg` (the dedup
-//     below silently drops one) or made /a/b.svg serve the backslash file;
-//   - tab, CR and LF are STRIPPED before parsing, so `public/a<TAB>b.svg` was keyed
-//     "/ab.svg" — a pathname no request can ever produce, and one that can collide
-//     with a real `public/ab.svg`.
-// Both are legal POSIX filenames. Percent-encode `\` and every C0 control + DEL by
-// hand alongside %, ? and #. (Percent-escapes are emitted uppercase, matching the
-// WHATWG/RFC-3986 canonical form the parser itself produces for the characters it
-// encodes.)
-function canonicalPublicPathname(decodedPathname: string): string {
-  const preEscaped = decodedPathname.replace(
-    // eslint-disable-next-line no-control-regex
-    /[%?#\\\x00-\x1f\x7f]/g,
-    (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"),
-  );
-  return new URL("http://localhost" + preEscaped).pathname;
-}
+import { canonicalPublicUrlPathname, collectPublicPathnames } from "../pool-server/public-files.js";
 
 // Mutable-file cache policy, for public/ files and for build outputs that are NOT
 // content-addressed under `_next/static`.
@@ -82,6 +48,8 @@ export function buildStaticManifest(
   outputs: AdapterOutputs,
   projectDir: string,
   basePath = "",
+  runtimeFilePath = (source: string) => path.relative(projectDir, source),
+  staticExport = false,
 ): StaticAssetEntry[] {
   const entries: StaticAssetEntry[] = [];
 
@@ -90,7 +58,7 @@ export function buildStaticManifest(
     if (!file.filePath) continue;
     const entry: StaticAssetEntry = {
       pathname: file.pathname,
-      filePath: path.relative(projectDir, file.filePath),
+      filePath: runtimeFilePath(file.filePath),
       cacheControl: MUTABLE_FILE_CACHE_CONTROL,
     };
     if (isNextStaticPath(file.pathname)) {
@@ -106,6 +74,17 @@ export function buildStaticManifest(
       // Content-hashed public asset (rare) — safe to serve immutable.
       entry.cacheControl = "public, max-age=31536000, immutable";
     }
+    if (staticExport && file.filePath.endsWith(".html")) {
+      const pathname =
+        basePath && file.pathname.startsWith(basePath + "/")
+          ? file.pathname.slice(basePath.length)
+          : file.pathname;
+      if (/^\/(?:404|_not-found)(?:\/index)?$/.test(pathname)) entry.status = 404;
+      if (/^\/500(?:\/index)?$/.test(pathname)) entry.status = 500;
+    }
+    // Range-eligible in the pool (isByteRangeEligibleStaticAsset): integration review F2 —
+    // media in an exported site would not play in Safari, which needs byte ranges.
+    if (staticExport) entry.staticExport = true;
     entries.push(entry);
   }
 
@@ -116,13 +95,17 @@ export function buildStaticManifest(
   // while local Phase-1 resolution still found the file on disk — enumerate
   // public/ with the same helper the pool's resolver uses so dispatch shares the
   // fast paths' inventory. filePath stays the decoded on-disk name; the pathname
-  // key is the canonical URL-encoded form requests actually carry. (basePath
-  // handling for public files is an existing gap shared with the pool's
-  // filesystem fast paths — pathnames here are deliberately un-prefixed, matching
-  // the routing manifest's `pathnames` convention.)
+  // key is the canonical URL-encoded form requests actually carry, under the basePath like
+  // every other entry here (`next start` serves public/ files only below it, and the routing
+  // manifest's `pathnames` carry the same prefix — see buildPublicRoutingPathnames).
+  //
+  // The pool still rebases an UNPREFIXED public entry onto `${basePath}` at startup
+  // (pool-server/index.ts, recomputing canonicalPublicUrlPathname from filePath — the reason
+  // both sides share that one helper) for manifests emitted before this prefixing; an entry
+  // emitted here already carries the prefix and passes through unchanged.
   const seenPathnames = new Set(entries.map((e) => e.pathname));
   for (const publicPathname of collectPublicPathnames(projectDir)) {
-    const pathname = canonicalPublicPathname(publicPathname);
+    const pathname = `${basePath}${canonicalPublicUrlPathname(publicPathname)}`;
     if (seenPathnames.has(pathname)) continue;
     seenPathnames.add(pathname);
     entries.push({
@@ -142,7 +125,7 @@ export function buildStaticManifest(
     if (!fallback?.filePath) continue;
     const entry: StaticAssetEntry = {
       pathname: prerender.pathname,
-      filePath: path.relative(projectDir, fallback.filePath),
+      filePath: runtimeFilePath(fallback.filePath),
       cacheControl: "public, max-age=0, must-revalidate",
     };
     if (fallback.initialHeaders) entry.headers = fallback.initialHeaders;

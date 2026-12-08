@@ -43,12 +43,14 @@ const existingConfig = (overrides: Record<string, unknown> = {}) => ({
 describe("cacheInstanceName", () => {
   it("derives a deterministic per-release instance name", () => {
     expect(cacheInstanceName("test-app")).toBe("test-app-cache");
+    expect(cacheInstanceName("test-app", "apps")).not.toBe(cacheInstanceName("test-app", "other"));
+    expect(cacheInstanceName("a".repeat(40), "apps")).toMatch(/^[a-z][a-z0-9-]{0,39}$/);
   });
 });
 
 describe("buildDeleteMemorystoreCommand", () => {
   it("builds a region-scoped delete", () => {
-    const cmd = buildDeleteMemorystoreCommand("test-app", "us-central1", "proj");
+    const cmd = buildDeleteMemorystoreCommand("test-app", "us-central1", "my-project");
     expect(cmd.command).toBe("gcloud");
     expect(cmd.args).toEqual([
       "redis",
@@ -58,7 +60,7 @@ describe("buildDeleteMemorystoreCommand", () => {
       "--region",
       "us-central1",
       "--project",
-      "proj",
+      "my-project",
       "--quiet",
     ]);
   });

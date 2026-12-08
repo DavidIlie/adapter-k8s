@@ -173,3 +173,6 @@ ${indent}      key: ${INTERNAL_SECRET_KEY}`;
 // assertSafeSecretName moved to utils.ts when imagePullSecrets grew a second consumer of
 // the same charset — one validator, one error message, for every Secret-name sink.
 export { assertSafeSecretName } from "./utils.js";
+
+/** Minimum operator key length for deriving the dispatch secret. */
+export const MIN_INTERNAL_SECRET_KEY_BYTES = 32;

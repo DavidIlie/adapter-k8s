@@ -3,9 +3,12 @@
 // Used when `cache.enabled` is set without a BYO `cache.url`. The instance's endpoint is
 // injected into the pods via the `${releaseName}-valkey` Secret, which deploy renders into
 // the chart (Helm-owned) once provisioning reveals the private IP.
+import { createHash } from "node:crypto";
 import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
 import {
   assertSafeProjectId,
+  assertSafeNamespace,
+  assertSafeGcpResourceName,
   assertSafeRegion,
   assertSafeReleaseName,
 } from "../emit/templates/utils.js";
@@ -16,6 +19,7 @@ export interface ProvisionCacheOptions {
   projectId: string;
   region: string;
   releaseName: string;
+  namespace?: string;
   /** VPC the cluster runs on. Defaults to "default". */
   network?: string;
   /** Instance memory size in GB. Defaults to 1. */
@@ -42,8 +46,15 @@ export interface CacheEndpoint {
 }
 
 /** Deterministic instance name, so provisioning is idempotent across deploys. */
-export function cacheInstanceName(releaseName: string): string {
-  return `${releaseName}-cache`;
+export function cacheInstanceName(releaseName: string, namespace = "default"): string {
+  assertSafeReleaseName(releaseName);
+  assertSafeNamespace(namespace);
+  if (namespace === "default") return `${releaseName}-cache`;
+  const digest = createHash("sha256")
+    .update(`${namespace}/${releaseName}`)
+    .digest("hex")
+    .slice(0, 12);
+  return `${releaseName.slice(0, 21)}-cache-${digest}`;
 }
 
 interface InstanceInfo {
@@ -245,6 +256,7 @@ export async function provisionMemorystore(opts: ProvisionCacheOptions): Promise
     projectId,
     region,
     releaseName,
+    namespace,
     network = "default",
     sizeGb = 1,
     tier,
@@ -269,7 +281,7 @@ export async function provisionMemorystore(opts: ProvisionCacheOptions): Promise
   if (auth !== undefined && typeof auth !== "boolean") {
     throw new Error("Memorystore auth must be a boolean");
   }
-  const name = cacheInstanceName(releaseName);
+  const name = cacheInstanceName(releaseName, namespace);
 
   // S8 (SECURITY). AUTH + in-transit encryption now default ON. Memorystore's own defaults are
   // authEnabled=false / transitEncryption=disabled, so the previous `auth = false` handed every
@@ -434,15 +446,20 @@ export function buildDeleteMemorystoreCommand(
   releaseName: string,
   region: string,
   projectId: string,
+  namespace?: string,
 ): { desc: string; command: string; args: string[] } {
+  assertSafeProjectId(projectId);
+  assertSafeRegion(region);
+  const name = cacheInstanceName(releaseName, namespace);
+  assertSafeGcpResourceName(name, "Memorystore instance");
   return {
-    desc: `Memorystore instance "${cacheInstanceName(releaseName)}"`,
+    desc: `Memorystore instance "${name}"`,
     command: "gcloud",
     args: [
       "redis",
       "instances",
       "delete",
-      cacheInstanceName(releaseName),
+      name,
       "--region",
       region,
       "--project",

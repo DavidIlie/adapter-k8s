@@ -104,9 +104,9 @@ describe("renderDeployment", () => {
     ).toThrow(/distDir/);
   });
 
-  it("does NOT set TRUST_INTERNAL_HEADERS — the legacy bypass must not ship in the chart", () => {
+  it("pins TRUST_INTERNAL_HEADERS off even when envFrom supplies it", () => {
     const yaml = renderDeployment({ poolName: "ssr", buildId: "b1", releaseName: "my-app" });
-    expect(yaml).not.toContain("TRUST_INTERNAL_HEADERS");
+    expect(yaml).toContain('- name: TRUST_INTERNAL_HEADERS\n              value: "0"');
   });
 
   // ---------------------------------------------------------------------------
@@ -135,7 +135,28 @@ describe("renderDeployment", () => {
     expect(yaml).toContain('replicas: {{ (index .Values.pools "ssr").replicas.min }}');
     // The value is the same one hpa.ts uses for minReplicas, so a new build can never
     // start below the autoscaler's own floor.
-    expect(yaml).toMatch(/spec:\n {2}replicas:/);
+    expect(yaml).toMatch(
+      /spec:\n\{\{- if not \(and \.Values\.cutover \(eq \.Values\.cutover\.mode "job"\)\) \}\}\n {2}replicas:/,
+    );
+  });
+
+  it("leaves replicas to the HPA under cutover.mode: job, where a reconciler would enforce it", () => {
+    // A rendered `replicas` is a value a GitOps reconciler keeps applying. With the HPA at 8
+    // under load and the bundle saying 2, every drift-correcting sync killed six serving
+    // pods. Only the values-driven line is gated; a literal count (a retained build rendered
+    // at its live size) is a deliberate statement and stays.
+    const yaml = renderDeployment({ poolName: "ssr", buildId: "b1", releaseName: "my-app" });
+    expect(yaml).toMatch(
+      /replicas: \{\{ \(index \.Values\.pools "ssr"\)\.replicas\.min \}\}\n\{\{- end \}\}\n {2}# N63/,
+    );
+    const literal = renderDeployment({
+      poolName: "ssr",
+      buildId: "b1",
+      releaseName: "my-app",
+      replicas: 6,
+    });
+    expect(literal).toMatch(/spec:\n {2}replicas: 6\n {2}# N63/);
+    expect(literal).not.toContain("if not (and .Values.cutover");
   });
 
   it("N64: an explicit replicas literal still wins", () => {
@@ -166,18 +187,36 @@ describe("renderDeployment", () => {
   // ---------------------------------------------------------------------------
   // N65 — anti-affinity
   // ---------------------------------------------------------------------------
-  it("N65: spreads a build's replicas across hostnames, softly", () => {
-    const yaml = renderDeployment({ poolName: "ssr", buildId: "b1", releaseName: "my-app" });
-    expect(yaml).toContain("topologySpreadConstraints:");
-    expect(yaml).toContain("topologyKey: kubernetes.io/hostname");
+  it("N65: spreads a build's replicas across hostnames by default and adds zone spread when enabled", () => {
+    const hostnameOnly = renderDeployment({
+      poolName: "ssr",
+      buildId: "b1",
+      releaseName: "my-app",
+    });
+    expect(hostnameOnly).toContain("topologySpreadConstraints:");
+    expect(hostnameOnly).toContain("topologyKey: kubernetes.io/hostname");
+    expect(hostnameOnly).not.toContain("topologyKey: topology.kubernetes.io/zone");
     // ScheduleAnyway, never DoNotSchedule: a hard constraint would fail a scale-up on a
     // small node pool, turning a capacity event into an outage.
-    expect(yaml).toContain("whenUnsatisfiable: ScheduleAnyway");
-    expect(yamlOnly(yaml)).not.toContain("DoNotSchedule");
+    expect(hostnameOnly).toContain("whenUnsatisfiable: ScheduleAnyway");
+    expect(yamlOnly(hostnameOnly)).not.toContain("DoNotSchedule");
     // Scoped to THIS build's pods, so a cutover's two builds spread independently.
-    expect(yaml).toMatch(
+    expect(hostnameOnly).toMatch(
       /topologySpreadConstraints:[\s\S]*?labelSelector:\n\s+matchLabels:\n\s+app\.kubernetes\.io\/name: "my-app"\n\s+app\.kubernetes\.io\/component: "ssr"\n\s+app\.kubernetes\.io\/version: "b1"/,
     );
+
+    const withZone = renderDeployment({
+      poolName: "ssr",
+      buildId: "b1",
+      releaseName: "my-app",
+      zoneSpread: true,
+    });
+    expect(withZone).toContain("topologyKey: topology.kubernetes.io/zone");
+    expect(withZone).toContain("topologyKey: kubernetes.io/hostname");
+    expect(withZone.indexOf("topologyKey: topology.kubernetes.io/zone")).toBeLessThan(
+      withZone.indexOf("topologyKey: kubernetes.io/hostname"),
+    );
+    expect(yamlOnly(withZone)).not.toContain("DoNotSchedule");
   });
 
   // ---------------------------------------------------------------------------

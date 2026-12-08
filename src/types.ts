@@ -33,6 +33,59 @@ export type EnvFromSource =
   | { secret: string; prefix?: string; optional?: boolean }
   | { configMap: string; prefix?: string; optional?: boolean };
 
+export interface ResourceConfig {
+  cpu?: string;
+  memory?: string;
+  /** A Kubernetes quantity, or `false` to render no CPU limit at all. */
+  cpuLimit?: string | false;
+  memoryLimit?: string;
+}
+
+/**
+ * An init container run to completion before a pool pod's server starts (a schema
+ * migration, a database bootstrap, a config fetch).
+ *
+ * Deliberately a small allowlist rather than a raw Kubernetes container: the security
+ * context is fixed (non-root via the pod, no privilege escalation, all capabilities
+ * dropped, read-only root filesystem with a writable `/tmp`) and no volumes can be
+ * mounted, because the pod it runs in holds the internal dispatch secret.
+ */
+export interface InitContainerConfig {
+  /** DNS-1123 label, unique within the pod. */
+  name: string;
+  /** Plain OCI reference, e.g. `ghcr.io/org/db-init:1.2.3` or `…@sha256:<digest>`. */
+  image: string;
+  command?: string[];
+  args?: string[];
+  env?: Record<string, EnvValue>;
+  envFrom?: EnvFromSource[];
+  /** Defaults to 100m / 128Mi requested, 256Mi memory limit, no CPU limit. */
+  resources?: ResourceConfig;
+}
+
+export interface HpaScalingPolicyConfig {
+  /** Scale by a fixed pod count ("Pods") or percentage of current replicas ("Percent"). */
+  type: "Pods" | "Percent";
+  /** Positive integer (1–10000). */
+  value: number;
+  /** Period length in seconds (1–1800) over which `value` applies. */
+  periodSeconds: number;
+}
+
+export interface HpaScalingRulesConfig {
+  /** Seconds the HPA looks back before acting (0–3600). */
+  stabilizationWindowSeconds?: number;
+  /** Strategy when multiple policies are present ("Max" | "Min" | "Disabled"). */
+  selectPolicy?: "Max" | "Min" | "Disabled";
+  /** Scaling rate policies. */
+  policies?: HpaScalingPolicyConfig[];
+}
+
+export interface ScalingBehaviorConfig {
+  scaleUp?: HpaScalingRulesConfig;
+  scaleDown?: HpaScalingRulesConfig;
+}
+
 export interface PoolConfig {
   /**
    * Output type name (`appPages`, `appRoutes`, `pages`, `pagesApi`) or a glob over the
@@ -42,8 +95,27 @@ export interface PoolConfig {
    * `(.)[slug]`, `(..)[...slug]`, or `(...)[[...slug]]`.
    */
   routes: string[];
-  scaling?: { min: number; max: number; targetCPU: number };
-  resources?: { cpu?: string; memory?: string; cpuLimit?: string; memoryLimit?: string };
+  scaling?: {
+    min: number;
+    max: number;
+    targetCPU: number;
+    /** Optional average memory utilization % of requested memory (1–10000). */
+    targetMemory?: number;
+    /** Optional HPA `spec.behavior` overrides; defaults pace scale-down and allow responsive scale-up. */
+    behavior?: ScalingBehaviorConfig;
+  };
+  /**
+   * Container requests (`cpu`, `memory`) and limits (`cpuLimit`, `memoryLimit`).
+   *
+   * `cpuLimit: false` renders NO CPU limit. A CPU limit is enforced by CFS quota: a pod
+   * that needs a burst (the first server render after boot compiles and loads route
+   * modules) is throttled for the rest of each 100ms period even when the node is idle,
+   * which shows up as slow first requests and failed probes rather than as CPU pressure.
+   * The request still reserves capacity and still drives the HPA's CPU target. There is no
+   * `memoryLimit: false`: memory cannot be throttled, so an unlimited container is evicted
+   * or takes its node down instead.
+   */
+  resources?: ResourceConfig;
   /** Pool time-to-response-headers budget in seconds. Streaming is unbounded after headers. */
   timeout?: number;
   /** Merged OVER the top-level `env`, so a pool can override a shared default. */
@@ -81,8 +153,15 @@ export interface GKEProviderConfig {
   };
 }
 
+/**
+ * Pool layout: either a named map of route-to-pool definitions, or `"single"` to run every
+ * output type (`appPages`, `appRoutes`, `pages`, `pagesApi`) in one `"app"` pool so all routes
+ * share one CPU budget with no cross-pool proxy hop.
+ */
+export type PoolsConfig = "single" | Record<string, PoolConfig>;
+
 export interface K8sAdapterConfig {
-  pools: Record<string, PoolConfig>;
+  pools: PoolsConfig;
   /** Pool that hosts the stable portable origin. Defaults to the first declared pool. */
   defaultPool?: string;
   /**
@@ -109,6 +188,24 @@ export interface K8sAdapterConfig {
     url?: string;
     /** AUTH string for the connection (typically sourced from a secret at deploy time). */
     password?: string;
+    /**
+     * PEM-encoded CA certificate (or bundle) for verifying a TLS (`rediss://`) cache server
+     * signed by a private CA. Mirrors `cache.password`: read from the build environment or a
+     * file (`process.env.VALKEY_CA_CERT`, `readFileSync(..., "utf8")`, or `{ file: "..." }`),
+     * never hardcoded literally in committed config. Rendered into the `ca` key of
+     * `<release>-valkey` and injected into pool pods as `VALKEY_CA_CERT`.
+     */
+    ca?: string | { file: string };
+    /**
+     * Name of an operator-managed Kubernetes Secret in the release namespace holding the
+     * Valkey connection keys (`url` required; `auth` and `ca` optional). When set, the adapter
+     * skips managed cache provisioning, omits `templates/valkey-secret.yaml` (and omits the
+     * Valkey `ExternalSecret` under `emit --secrets external`), and wires pool pods'
+     * `VALKEY_URL`, `VALKEY_AUTH`, and `VALKEY_CA_CERT` directly to this Secret instead.
+     *
+     * Mutually exclusive with `url`, `password`, `ca`, and `memorystore`.
+     */
+    existingSecret?: string;
     /**
      * Managed Memorystore-for-Valkey provisioning, used when `url` is absent (GKE default).
      * The instance's discovery endpoint + AUTH are injected into the pods as `VALKEY_URL` /
@@ -140,11 +237,69 @@ export interface K8sAdapterConfig {
   };
   /** Serve build assets through a Go sidecar after middleware. Its byte cache is per pod/build. */
   middleCache?: { enabled: boolean };
-  /** Compress responses with Envoy outside Node. Enabled by default on every target. */
-  compression?: { enabled: boolean };
+  /**
+   * Compress responses with Envoy outside Node. Enabled by default on every target.
+   * `resources` tunes the per-pool Envoy sidecar's requests and limits (`cpu`, `memory`,
+   * `cpuLimit` or `false`, `memoryLimit`; defaults to `100m`/`64Mi` requested, `1`/`128Mi` limits).
+   */
+  compression?: {
+    enabled?: boolean;
+    resources?: ResourceConfig;
+  };
   /** Keep one previous build routable for old tabs. Disabled by default. */
   retention?: { enabled: boolean; gracePeriodSeconds?: number };
+  /**
+   * Trust an incoming `x-forwarded-host` header from an outer proxy or CDN in front of the
+   * cluster's ingress. Defaults to `false`.
+   *
+   * By default, the adapter owns the forwarding-host trust boundary (matching Vercel's edge
+   * semantics): the pool derives the public host from its validated `Host` header and replaces
+   * any client-supplied `x-forwarded-host` with it. The routing service never mutates
+   * `X-Forwarded-*` (GKE traffic callouts cannot); when it must convey a different host it uses
+   * the internal, proof-covered `x-adapter-k8s-forwarded-host` header. Neither GXLB nor Envoy Gateway sets or strips
+   * `x-forwarded-host` by default, so leaving client-supplied values intact would let a client
+   * trigger Server Action CSRF mismatches or steer same-origin redirect comparisons.
+   *
+   * Enable ONLY when a trusted proxy/CDN in front of your Gateway/load balancer rewrites `Host`
+   * to an internal origin hostname and unconditionally overwrites `x-forwarded-host` with the
+   * public host. Even when enabled, malformed values are rejected and fall back to `Host`.
+   */
+  trustForwardedHost?: boolean;
   containerStrategy?: "traced-assets" | "shared-image";
+  /**
+   * Container base-image and OS-package controls for emitted Dockerfiles.
+   *
+   * By default the adapter emits `FROM node:24-slim`. Use this block to add extra Debian
+   * packages, pin or customize the base image, or override OCI image repository names.
+   */
+  image?: {
+    /**
+     * Base image for emitted Node.js containers (default `node:24-slim`). Accepts a tag
+     * and/or `@sha256:<64 hex>` digest (e.g. `node:24-trixie-slim@sha256:…`). When set,
+     * takes precedence over `ADAPTER_K8S_NODE_BASE_DIGEST`.
+     */
+    baseImage?: string;
+    /**
+     * Additional Debian packages installed via `apt-get install --no-install-recommends` in
+     * a cached Dockerfile layer before `COPY`. Merged with any auto-detected packages.
+     */
+    systemPackages?: string[];
+    /**
+     * Repository prefix appended to `containerRegistry` for emitted pool, shared, and routing
+     * images. Defaults to the release name (`<release>` for `shared-image`, `<release>-<pool>`
+     * for `traced-assets` pools, and `<release>-routing-service` for the routing tier) so
+     * multiple apps sharing one registry do not share packages/repositories.
+     *
+     * Override explicitly (e.g. `"my-app"`, `"apps/my-app"`, or `"nextjs-app"` during migration).
+     */
+    repositoryPrefix?: string;
+    /**
+     * Optional explicit repository name for the routing-service image (overrides the default
+     * `<repositoryPrefix>-routing-service`). Useful when migrating an existing release whose
+     * registry package policies are bound to the legacy `"routing-service"` name.
+     */
+    routingServiceRepository?: string;
+  };
   /**
    * Names of `kubernetes.io/dockerconfigjson` Secrets (e.g. `docker-regcred`) in the app
    * namespace, rendered as `imagePullSecrets` on EVERY pod the chart creates — pool
@@ -155,15 +310,80 @@ export interface K8sAdapterConfig {
    * (kubectl create secret docker-registry, ExternalSecrets, SealedSecrets) into the target
    * namespace before the first deploy/sync.
    *
-   * Top-level rather than under an `image` block because no image config block exists in
-   * this surface (image settings are flat keys, like `containerStrategy`); the name matches
-   * the Kubernetes pod-spec field verbatim so the rendered YAML is greppable from config.
+   * Kept top-level so the key matches the Kubernetes pod-spec field verbatim and rendered
+   * YAML stays directly greppable from config.
    */
   imagePullSecrets?: string[];
+  /**
+   * Annotations for the POD TEMPLATE of every pool and routing-service pod (a scrape
+   * annotation, a mesh sidecar-injection hint). Keys under `adapter-k8s.dev/` are reserved.
+   * These are pod annotations: tools that read the Deployment's own metadata (Reloader,
+   * for example) do not see them.
+   */
+  podAnnotations?: Record<string, string>;
+  /**
+   * Extra labels for the pod template of every pool and routing-service pod. Never added
+   * to a selector. The keys the adapter selects on (`app.kubernetes.io/name`, `component`,
+   * `version`, `instance`, `managed-by`, `adapter-k8s.dev/*`, `pod-template-hash`) are
+   * rejected: overriding one detaches the pods from the Service that routes to them.
+   */
+  podLabels?: Record<string, string>;
+  /**
+   * `runtimeClassName` for every pool and routing-service pod, e.g. `"gvisor"` to sandbox
+   * a semi-trusted app. The RuntimeClass must already exist in the cluster.
+   */
+  runtimeClassName?: string;
+  /** Init containers added to every POOL pod (not the routing service). */
+  initContainers?: InitContainerConfig[];
+  /**
+   * Pod-termination and rollout timings for every Deployment the chart renders (pools and
+   * the routing service). Each key is optional and overrides the target's default.
+   *
+   * Defaults follow what sits in front of the pods:
+   *  - a GKE load balancer (container-native NEGs): `preStopDrainSeconds: 120`,
+   *    `terminationGracePeriodSeconds: 210`, `minReadySeconds: 30` — Google's own drain
+   *    guidance;
+   *  - an in-cluster proxy that follows EndpointSlices (Envoy Gateway, ingress-nginx, a
+   *    mesh, a manual exposure): `15` / `105` / `10`.
+   *
+   * The adapter cannot detect a cloud load balancer that targets pod IPs directly (AWS
+   * ALB/NLB in IP target mode, Azure AGIC). Those deregister as slowly as GKE's NEGs, so
+   * set `preStopDrainSeconds` to their deregistration delay or terminating pods return
+   * 502/503.
+   *
+   * A target is treated as GKE when its cluster is `gkeCluster()`, its exposure selects a
+   * GKE health-check policy, or its routing registers a GCP traffic extension. Set the
+   * keys explicitly when that guess is wrong for your data plane (for example Envoy Gateway
+   * running inside a GKE cluster).
+   */
+  rollout?: {
+    /**
+     * Seconds a Terminating pod keeps serving before SIGTERM (the `preStop` sleep). Size
+     * it to how long your load balancer keeps routing to a pod after it is marked
+     * Terminating. 0 to 120.
+     */
+    preStopDrainSeconds?: number;
+    /**
+     * The kubelet's ceiling on the whole termination. Must leave at least 30 seconds after
+     * `preStopDrainSeconds`; defaults to `preStopDrainSeconds + 90`. Up to 900.
+     */
+    terminationGracePeriodSeconds?: number;
+    /** Seconds a new pod must stay Ready before a rollout counts it as available. 0 to 300. */
+    minReadySeconds?: number;
+  };
   /** ext_proc routing service (the middleware tier) tuning. */
   routingService?: {
-    resources?: { cpu?: string; memory?: string; cpuLimit?: string; memoryLimit?: string };
-    scaling?: { min?: number; max?: number; targetCPU?: number };
+    /** Same shape as a pool's `resources`, including `cpuLimit: false`. */
+    resources?: ResourceConfig;
+    scaling?: {
+      min?: number;
+      max?: number;
+      targetCPU?: number;
+      /** Optional average memory utilization % of requested memory (1–10000). */
+      targetMemory?: number;
+      /** Optional HPA `spec.behavior` overrides. */
+      behavior?: ScalingBehaviorConfig;
+    };
     /** Per-request handler budget in ms (< the 5s ext_proc deadline). Default 4000. */
     requestTimeoutMs?: number;
     /**
@@ -191,6 +411,20 @@ export interface K8sAdapterConfig {
     podCidrs?: string[];
     /** Node/subnet range(s) the strict posture admits for kubelet probes (S22). */
     nodeCidrs?: string[];
+  };
+  /**
+   * Pod topology scheduling options.
+   */
+  topology?: {
+    /**
+     * Spread pool and routing-service pods across `topology.kubernetes.io/zone` in addition to
+     * `kubernetes.io/hostname`. Defaults to `true` on GKE targets (where every node carries zone
+     * labels) and `false` on generic/portable targets: kube-scheduler's `PodTopologySpread`
+     * scoring ignores every node lacking *any* constraint's topologyKey, so emitting a zone
+     * constraint on unlabeled clusters (k3d, kind, most bare metal) would silently disable
+     * hostname spread (N65). Set `true` on multi-AZ EKS/AKS/labeled bare-metal clusters.
+     */
+    zoneSpread?: boolean;
   };
   /** Build-time Kubernetes composition. Legacy `provider` blocks are translated into this. */
   target?: KubernetesTargetDefinition;

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { cacheInstanceName } from "../cli/provision-cache.js";
 import {
   NATIVE_POOL_ROUTING_ANNOTATION,
   NATIVE_POOL_ROUTING_CANDIDATE,
@@ -254,7 +255,16 @@ export function kubernetesCluster(options: KubernetesClusterOptions = {}): Clust
           authentication: options.registry?.authentication ?? { kind: "ambient-credentials" },
           digestLookup: options.registry?.digestLookup ?? { kind: "oci-distribution" },
         },
-        network: options.network ?? DEFAULT_NETWORK,
+        network: options.network
+          ? {
+              ...DEFAULT_NETWORK,
+              ...options.network,
+              podCidrs: options.network.podCidrs ?? DEFAULT_NETWORK.podCidrs,
+              nodeCidrs: options.network.nodeCidrs ?? DEFAULT_NETWORK.nodeCidrs,
+              missingSourcePolicy:
+                options.network.missingSourcePolicy ?? DEFAULT_NETWORK.missingSourcePolicy,
+            }
+          : DEFAULT_NETWORK,
       };
     },
   });
@@ -289,9 +299,26 @@ export function gkeCluster(options: GkeClusterOptions = {}): ClusterComponent {
         if (managedCache.region !== undefined) assertSafeRegion(managedCache.region);
       }
       const clusterName = options.clusterName ?? `${context.releaseName}-cluster`;
-      const registryHost = context.imageRegistry.split("/")[0]!;
-      const usesArtifactRegistry = registryHost.endsWith(".pkg.dev");
-      const registryRepository = context.imageRegistry.split("/").at(-1)!;
+      const [registryHost, registryProject, registryRepository] = context.imageRegistry.split(
+        "/",
+      ) as [string, string | undefined, string | undefined];
+      const usesArtifactRegistry = registryHost.endsWith("-docker.pkg.dev");
+      const registryRegion = registryHost.replace(/-docker\.pkg\.dev$/, "");
+      if (usesArtifactRegistry) {
+        assertSafeProjectId(registryProject ?? "");
+        assertSafeRegion(registryRegion);
+        if (!registryRepository)
+          throw new Error("Artifact Registry image registry must name a repository");
+      }
+      const registryCheck =
+        usesArtifactRegistry && registryProject && registryRepository
+          ? {
+              kind: "gcp-artifact-registry" as const,
+              projectId: registryProject,
+              region: registryRegion,
+              repository: registryRepository,
+            }
+          : null;
       return {
         identity: {
           kind: "gke-resource",
@@ -315,7 +342,7 @@ export function gkeCluster(options: GkeClusterOptions = {}): ClusterComponent {
           digestLookup:
             options.registry?.digestLookup ??
             (usesArtifactRegistry
-              ? { kind: "gcp-artifact-registry", projectId }
+              ? { kind: "gcp-artifact-registry", projectId: registryProject! }
               : { kind: "oci-distribution" }),
         },
         network: {
@@ -339,7 +366,7 @@ export function gkeCluster(options: GkeClusterOptions = {}): ClusterComponent {
                 kind: "gcp-memorystore" as const,
                 projectId,
                 region: managedCache.region ?? region,
-                name: `${context.releaseName}-cache`,
+                name: cacheInstanceName(context.releaseName, context.namespace),
                 network: "default",
                 sizeGb: managedCache.sizeGb,
                 tier: managedCache.tier,
@@ -358,30 +385,9 @@ export function gkeCluster(options: GkeClusterOptions = {}): ClusterComponent {
             clusterName,
             location: { kind: "region", name: region },
           },
-          ...(usesArtifactRegistry
-            ? [
-                {
-                  kind: "gcp-artifact-registry" as const,
-                  projectId,
-                  region,
-                  repository: registryRepository,
-                },
-              ]
-            : []),
+          ...(registryCheck ? [registryCheck] : []),
         ],
-        diagnostics: [
-          { kind: "gcp-auth", projectId },
-          ...(usesArtifactRegistry
-            ? [
-                {
-                  kind: "gcp-artifact-registry" as const,
-                  projectId,
-                  region,
-                  repository: registryRepository,
-                },
-              ]
-            : []),
-        ],
+        diagnostics: [{ kind: "gcp-auth", projectId }, ...(registryCheck ? [registryCheck] : [])],
       };
     },
   });
@@ -1040,6 +1046,7 @@ export function httpRouteExposure(options: HttpRouteExposureOptions): ExposureCo
             kind: "gateway-api",
             className: options.className,
             gateway: parentGatewayRefs[0]!,
+            sharedGateway: true,
             applicationRoutes: [routeRef],
           },
           ...(options.backendHealth
@@ -1227,10 +1234,11 @@ export function envoyNativeRouting(
       const gatewayIsCrossNamespace =
         exposure.gateway.namespace !== undefined &&
         exposure.gateway.namespace !== context.namespace;
-      if (gatewayIsCrossNamespace && options.escapedSlashes === "policy") {
+      const gatewayIsShared = exposure.sharedGateway || gatewayIsCrossNamespace;
+      if (gatewayIsShared && options.escapedSlashes === "policy") {
         throw new Error(
           `envoyNativeRouting cannot emit a ClientTrafficPolicy for Gateway ` +
-            `"${exposure.gateway.namespace}/${exposure.gateway.name}": ClientTrafficPolicy ` +
+            `"${exposure.gateway.namespace ?? context.namespace}/${exposure.gateway.name}": ClientTrafficPolicy ` +
             `targetRefs are namespace-local. Escaped-slash parity (escapedSlashesAction: ` +
             `KeepUnchanged) must be configured by the shared gateway's owner via a ` +
             `ClientTrafficPolicy or EnvoyPatchPolicy in that namespace; set ` +
@@ -1238,7 +1246,7 @@ export function envoyNativeRouting(
         );
       }
       const emitsClientPolicy =
-        !gatewayIsCrossNamespace && (options.escapedSlashes ?? "policy") === "policy";
+        !gatewayIsShared && (options.escapedSlashes ?? "policy") === "policy";
       const readiness: RoutingReadiness[] = [
         {
           kind: "kubernetes-condition",
@@ -1260,7 +1268,11 @@ export function envoyNativeRouting(
           timeoutSeconds: 600,
         },
       ];
-      const timeoutSeconds = Math.max(1, Math.round((options.messageTimeoutMs ?? 4000) / 1000));
+      const messageTimeoutMs = options.messageTimeoutMs ?? 4000;
+      if (!Number.isFinite(messageTimeoutMs) || messageTimeoutMs <= 0) {
+        throw new Error("envoyNativeRouting messageTimeoutMs must be finite and positive");
+      }
+      const timeoutSeconds = Math.max(1, Math.round(messageTimeoutMs / 1000));
       const policy = object(
         "gateway.envoyproxy.io/v1alpha1",
         "EnvoyExtensionPolicy",

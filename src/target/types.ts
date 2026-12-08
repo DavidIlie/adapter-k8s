@@ -73,6 +73,7 @@ export type ExposureCapability =
       kind: "gateway-api";
       className: string;
       gateway: KubernetesObjectRef;
+      sharedGateway?: boolean;
       applicationRoutes: KubernetesObjectRef[];
     }
   | { kind: "ingress"; className: string }
@@ -228,7 +229,7 @@ export interface KubernetesClusterOptions {
     authentication?: RegistryAuthentication;
     digestLookup?: RegistryDigestLookup;
   };
-  network?: NetworkPlan;
+  network?: Partial<NetworkPlan>;
 }
 
 export interface GkeClusterOptions {

@@ -18,7 +18,7 @@
 // gcloud with a Workload-Identity-bound ServiceAccount, and is the credential-bearing entrypoint
 // behind the project-scoped IAM exposure. This is a plain namespaced Kubernetes resource — no
 // cloud IAM, no impersonation surface.
-import { assertSafeReleaseName } from "./utils.js";
+import { assertSafeKubernetesObjectName, assertSafeReleaseName } from "./utils.js";
 
 /** Per-request callout budget. Kept under the routing service's own handler budget. */
 const DEFAULT_MESSAGE_TIMEOUT_MS = 4000;
@@ -44,6 +44,10 @@ export function renderEnvoyExtensionPolicy({
 
   // Seconds, because the CRD takes a Gateway API Duration and whole seconds keep the rendered
   // value unambiguous.
+  assertSafeKubernetesObjectName(routeName, "Envoy extension policy route");
+  if (!Number.isFinite(messageTimeoutMs) || messageTimeoutMs <= 0) {
+    throw new Error("Envoy extension policy messageTimeoutMs must be finite and positive");
+  }
   const timeout = `${Math.max(1, Math.round(messageTimeoutMs / 1000))}s`;
 
   return `apiVersion: gateway.envoyproxy.io/v1alpha1

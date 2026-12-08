@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { retentionName } from "../../src/emit/templates/retention.js";
 // tests/emit/helm.test.ts
 import { describe, it, expect } from "vitest";
@@ -20,6 +23,8 @@ import {
   gkeNativeRouting,
   httpRouteExposure as buildHttpRouteExposure,
   kubernetesCluster,
+  manualExposure,
+  portableRouting,
 } from "../../src/target/index.js";
 
 function gatewayApiExposure(
@@ -260,6 +265,10 @@ describe("generateHelmChart", () => {
       '- name: ADAPTER_K8S_PROVIDER_NAME\n              value: "portable"',
     );
     expect(result["templates/routing-service-deployment.yaml"]).toBeUndefined();
+    expect(result["templates/routing-manifest-configmap.yaml"]).toBeUndefined();
+    expect(result["templates/routing-manifest-snapshot-configmap.yaml"]).toBeUndefined();
+    expect(result["templates/network-policy.yaml"]).not.toContain("name: site-routing-service");
+    expect(result["templates/network-policy.yaml"]).toContain("name: site-ssr");
   });
 
   it("emits an exposure-selected GKE HealthCheckPolicy only for the origin Service", () => {
@@ -333,7 +342,7 @@ describe("generateHelmChart", () => {
         metadata: { name: "custom-chat-policy", namespace: "apps" },
         body: {
           spec: {
-            default: { timeoutSec: 600 },
+            default: { timeoutSec: 600, connectionDraining: { drainingTimeoutSec: 60 } },
             targetRef: { group: "", kind: "Service", name: serviceName },
           },
         },
@@ -357,6 +366,13 @@ describe("generateHelmChart", () => {
       );
       expect(Object.values(result).join("\n")).toContain("custom-chat-policy");
       if (serviceName === "site-origin") {
+        const policy = compiledTarget.plan.operations.resources.objects.at(-1)!;
+        const spec = policy.body!.spec as {
+          default: { connectionDraining: { drainingTimeoutSec: number } };
+        };
+        spec.default.connectionDraining.drainingTimeoutSec = 0;
+        expect(generate).toThrow(/drainingTimeoutSec to at least 60/);
+        spec.default.connectionDraining.drainingTimeoutSec = 60;
         compiledTarget.plan.operations.resources.objects.push({
           ...compiledTarget.plan.operations.resources.objects.at(-1)!,
           metadata: { name: "conflicting-policy", namespace: "apps" },
@@ -539,7 +555,11 @@ describe("generateHelmChart", () => {
     expect(result["templates/ssr-active-service.yaml"]).toContain(".Values.activeBuildId");
     expect(result["templates/ssr-active-service.yaml"]).toContain(".Values.previousBuildId");
     expect(result["templates/ssr-hpa.yaml"]).toBeDefined();
-    expect(result["templates/routing-manifest-configmap.yaml"]).toBeDefined();
+    // Without extensionChainJson on GKE, no routing tier is emitted so its ConfigMaps and
+    // NetworkPolicy are omitted too.
+    expect(result["templates/routing-manifest-configmap.yaml"]).toBeUndefined();
+    expect(result["templates/routing-manifest-snapshot-configmap.yaml"]).toBeUndefined();
+    expect(result["templates/network-policy.yaml"]).not.toContain("name: nextjs-routing-service");
     expect(result["templates/http-route.yaml"]).toBeDefined();
     expect(result["templates/gateway.yaml"]).toBeDefined();
     expect(result["templates/gateway.yaml"]).toContain("type: NamedAddress");
@@ -692,6 +712,9 @@ describe("generateHelmChart", () => {
     expect(result["templates/routing-service-deployment.yaml"]).toBeDefined();
     expect(result["templates/routing-service-service.yaml"]).toBeDefined();
     expect(result["templates/routing-service-hpa.yaml"]).toBeDefined();
+    expect(result["templates/routing-manifest-configmap.yaml"]).toBeDefined();
+    expect(result["templates/routing-manifest-snapshot-configmap.yaml"]).toBeDefined();
+    expect(result["templates/network-policy.yaml"]).toContain("name: nextjs-routing-service");
     expect(result["templates/route-ext-config.yaml"]).toBeDefined();
     expect(result["templates/route-ext-update-job.yaml"]).toBeDefined();
   });
@@ -1024,8 +1047,205 @@ describe("generateHelmChart", () => {
         imageRegistry: "gcr.io/my-project",
         routingManifest: oversizedManifest,
         internalSecret: "deadbeef",
+        extensionChainJson: MINIMAL_CHAIN_JSON,
       }),
     ).toThrow(/too large to embed in a ConfigMap/);
+  });
+
+  it("points an oversized manifest at public/ files × i18n default locales, not only routes", () => {
+    // 5,000 public files under basePath with three default locales measured ~825 KiB of the
+    // budget on their own; the old message only said to reduce routes.
+    const pools = new Map<string, PoolDefinition>([
+      ["ssr", { name: "ssr", outputs: [], config: { routes: ["appPages"] } }],
+    ]);
+    const pathnames = Array.from(
+      { length: 12_000 },
+      (_, i) => `/docs/en/assets/images/gallery/item-${i}-with-a-long-descriptive-name.png`,
+    );
+    expect(() =>
+      generateHelmChart({
+        pools,
+        buildId: "abc123",
+        nextVersion: "16.2.0",
+        config: {
+          pools: { ssr: { routes: ["appPages"] } },
+          provider: { gke: {} },
+        } as K8sAdapterConfig,
+        imageRegistry: "gcr.io/my-project",
+        routingManifest: {
+          ...mockManifest,
+          pathnames,
+          i18n: {
+            locales: ["en", "nl", "fr"],
+            defaultLocale: "en",
+            domains: [
+              { domain: "example.nl", defaultLocale: "nl" },
+              { domain: "example.fr", defaultLocale: "fr" },
+            ],
+          },
+        } as RoutingManifest,
+        internalSecret: "deadbeef",
+        extensionChainJson: MINIMAL_CHAIN_JSON,
+      }),
+    ).toThrow(
+      /lists 12000 pathnames\. Every public\/ file .* \(3 configured\).*object storage or a CDN/s,
+    );
+  });
+
+  it("does not hit the ConfigMap size limit under portableRouting() because no routing-manifest ConfigMap is emitted", () => {
+    const target = defineTarget({
+      cluster: kubernetesCluster(),
+      exposure: manualExposure({ hosts: [{ hostname: "app.example.com" }] }),
+      routing: portableRouting(),
+    });
+    const compiledTarget = compileTarget(target, {
+      releaseName: "site",
+      namespace: "apps",
+      buildId: "abc123",
+      imageRegistry: "ghcr.io/org/site",
+      pools: ["ssr"],
+      defaultPool: "ssr",
+      failurePolicy: "closed",
+    });
+    const bigPoolAssignments: Record<string, string> = {};
+    for (let i = 0; i < 40000; i++) {
+      bigPoolAssignments[`/some/reasonably/long/route/path/number/${i}`] = "ssr";
+    }
+    const result = generateHelmChart({
+      pools: minimalPools(),
+      buildId: "abc123",
+      nextVersion: "16.5.0",
+      config: { pools: { ssr: { routes: ["appPages"] } }, target } as K8sAdapterConfig,
+      imageRegistry: "ghcr.io/org/site",
+      routingManifest: { ...mockManifest, poolAssignments: bigPoolAssignments },
+      releaseName: "site",
+      internalSecret: "deadbeef",
+      compiledTarget,
+    });
+    expect(result["templates/routing-manifest-configmap.yaml"]).toBeUndefined();
+    expect(result["templates/routing-manifest-snapshot-configmap.yaml"]).toBeUndefined();
+  });
+
+  it("emits hostname-only spread on generic/portable targets by default, zone+hostname on GKE, and honors topology.zoneSpread overrides", () => {
+    const portableTarget = defineTarget({
+      cluster: kubernetesCluster(),
+      exposure: manualExposure({ hosts: [{ hostname: "app.example.com" }] }),
+      routing: portableRouting(),
+    });
+    const compiledPortable = compileTarget(portableTarget, {
+      releaseName: "site",
+      namespace: "apps",
+      buildId: "abc123",
+      imageRegistry: "ghcr.io/org/site",
+      pools: ["ssr"],
+      defaultPool: "ssr",
+      failurePolicy: "closed",
+    });
+
+    // Generic/portable default: hostname-only so kube-scheduler does not ignore unlabeled nodes.
+    const portableDefault = generateHelmChart({
+      pools: minimalPools(),
+      buildId: "abc123",
+      nextVersion: "16.5.0",
+      config: {
+        pools: { ssr: { routes: ["appPages"] } },
+        target: portableTarget,
+      } as K8sAdapterConfig,
+      imageRegistry: "ghcr.io/org/site",
+      routingManifest: mockManifest,
+      releaseName: "site",
+      internalSecret: "deadbeef",
+      compiledTarget: compiledPortable,
+    });
+    expect(portableDefault["templates/ssr-deployment.yaml"]).toContain(
+      "topologyKey: kubernetes.io/hostname",
+    );
+    expect(portableDefault["templates/ssr-deployment.yaml"]).not.toContain(
+      "topologyKey: topology.kubernetes.io/zone",
+    );
+
+    // Explicit opt-in on generic/portable target: adds zone spread ahead of hostname spread.
+    const portableOptIn = generateHelmChart({
+      pools: minimalPools(),
+      buildId: "abc123",
+      nextVersion: "16.5.0",
+      config: {
+        pools: { ssr: { routes: ["appPages"] } },
+        topology: { zoneSpread: true },
+        target: portableTarget,
+      } as K8sAdapterConfig,
+      imageRegistry: "ghcr.io/org/site",
+      routingManifest: mockManifest,
+      releaseName: "site",
+      internalSecret: "deadbeef",
+      compiledTarget: compiledPortable,
+    });
+    expect(portableOptIn["templates/ssr-deployment.yaml"]).toContain(
+      "topologyKey: topology.kubernetes.io/zone",
+    );
+    expect(portableOptIn["templates/ssr-deployment.yaml"]).toContain(
+      "topologyKey: kubernetes.io/hostname",
+    );
+
+    // GKE target: zone spread defaults ON on both pool and routing-service Deployments.
+    const gkeTarget = defineTarget({
+      cluster: gkeCluster({ projectId: "p-123456", region: "us-central1" }),
+      exposure: gatewayApiExposure({
+        className: "gke-l7-global-external-managed",
+        addresses: [{ type: "NamedAddress", value: "site-ip" }],
+        hosts: [{ hostname: "app.example.com", tls: { enabled: false } }],
+      }),
+      routing: gkeNativeRouting({ projectId: "p-123456" }),
+    });
+    const compiledGke = compileTarget(gkeTarget, {
+      releaseName: "site",
+      namespace: "apps",
+      buildId: "abc123",
+      imageRegistry: "us-central1-docker.pkg.dev/p-123456/nextjs",
+      pools: ["ssr"],
+      defaultPool: "ssr",
+      failurePolicy: "closed",
+    });
+    const gkeDefault = generateHelmChart({
+      pools: minimalPools(),
+      buildId: "abc123",
+      nextVersion: "16.5.0",
+      config: { pools: { ssr: { routes: ["appPages"] } }, target: gkeTarget } as K8sAdapterConfig,
+      imageRegistry: "us-central1-docker.pkg.dev/p-123456/nextjs",
+      routingManifest: mockManifest,
+      releaseName: "site",
+      internalSecret: "deadbeef",
+      compiledTarget: compiledGke,
+    });
+    expect(gkeDefault["templates/ssr-deployment.yaml"]).toContain(
+      "topologyKey: topology.kubernetes.io/zone",
+    );
+    expect(gkeDefault["templates/routing-service-deployment.yaml"]).toContain(
+      "topologyKey: topology.kubernetes.io/zone",
+    );
+
+    // Explicit opt-out on GKE: falls back to hostname-only spread.
+    const gkeOptOut = generateHelmChart({
+      pools: minimalPools(),
+      buildId: "abc123",
+      nextVersion: "16.5.0",
+      config: {
+        pools: { ssr: { routes: ["appPages"] } },
+        topology: { zoneSpread: false },
+        target: gkeTarget,
+      } as K8sAdapterConfig,
+      imageRegistry: "us-central1-docker.pkg.dev/p-123456/nextjs",
+      routingManifest: mockManifest,
+      releaseName: "site",
+      internalSecret: "deadbeef",
+      compiledTarget: compiledGke,
+    });
+    expect(gkeOptOut["templates/ssr-deployment.yaml"]).not.toContain(
+      "topologyKey: topology.kubernetes.io/zone",
+    );
+    expect(gkeOptOut["templates/routing-service-deployment.yaml"]).not.toContain(
+      "topologyKey: topology.kubernetes.io/zone",
+    );
   });
 });
 
@@ -1070,4 +1290,84 @@ it("keeps retention index and inventory names distinct for valid build IDs and l
   const prefix = "a".repeat(37);
   expect(retentionName(prefix + "one")).not.toBe(retentionName(prefix + "two"));
   expect(retentionName(prefix + "one", "build").length).toBeLessThanOrEqual(63);
+});
+
+describe("Valkey cache.ca and cache.existingSecret chart rendering", () => {
+  const samplePem = "-----BEGIN CERTIFICATE-----\nMIIBCg==\n-----END CERTIFICATE-----\n";
+
+  it("renders cache.ca (inline PEM and { file }) into templates/valkey-secret.yaml", () => {
+    const inlineChart = generateHelmChart({
+      pools: minimalPools(),
+      buildId: "abc123",
+      nextVersion: "16.2.0",
+      config: {
+        pools: { ssr: { routes: ["appPages"] } },
+        cache: {
+          enabled: true,
+          url: "rediss://valkey.internal:6379",
+          password: "pw",
+          ca: samplePem,
+        },
+        provider: { gke: {} },
+      } as K8sAdapterConfig,
+      imageRegistry: "gcr.io/my-project",
+      routingManifest: mockManifest,
+      internalSecret: "deadbeef",
+    });
+    expect(inlineChart["templates/valkey-secret.yaml"]).toContain(
+      `ca: ${JSON.stringify(samplePem)}`,
+    );
+
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-helm-ca-"));
+    try {
+      mkdirSync(path.join(tmp, "certs"), { recursive: true });
+      writeFileSync(path.join(tmp, "certs", "valkey-ca.pem"), samplePem);
+      const fileChart = generateHelmChart({
+        pools: minimalPools(),
+        buildId: "abc123",
+        nextVersion: "16.2.0",
+        config: {
+          pools: { ssr: { routes: ["appPages"] } },
+          cache: {
+            enabled: true,
+            url: "rediss://valkey.internal:6379",
+            ca: { file: "certs/valkey-ca.pem" },
+          },
+          provider: { gke: {} },
+        } as K8sAdapterConfig,
+        imageRegistry: "gcr.io/my-project",
+        routingManifest: mockManifest,
+        internalSecret: "deadbeef",
+        projectDir: tmp,
+      });
+      expect(fileChart["templates/valkey-secret.yaml"]).toContain(
+        `ca: ${JSON.stringify(samplePem)}`,
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("omits templates/valkey-secret.yaml and points VALKEY_* env at cache.existingSecret", () => {
+    const chart = generateHelmChart({
+      pools: minimalPools(),
+      buildId: "abc123",
+      nextVersion: "16.2.0",
+      config: {
+        pools: { ssr: { routes: ["appPages"] } },
+        cache: {
+          enabled: true,
+          existingSecret: "operator-valkey",
+        },
+        provider: { gke: {} },
+      } as K8sAdapterConfig,
+      imageRegistry: "gcr.io/my-project",
+      routingManifest: mockManifest,
+      internalSecret: "deadbeef",
+    });
+    expect(chart["templates/valkey-secret.yaml"]).toBeUndefined();
+    const dep = chart["templates/ssr-deployment.yaml"]!;
+    expect(dep.match(/name: "operator-valkey"/g)).toHaveLength(3);
+    expect(dep).not.toContain("name: nextjs-valkey");
+  });
 });

@@ -1,6 +1,7 @@
 // src/classify.ts
 import { escape, minimatch } from "minimatch";
 import type { AdapterOutput, AdapterOutputs, K8sAdapterConfig, PoolDefinition } from "./types.js";
+import { resolvePoolsConfig } from "./config.js";
 
 type FunctionOutput =
   | AdapterOutput["APP_PAGE"]
@@ -39,11 +40,12 @@ function normalizeRouteSelector(selector: string): string {
 export function classifyIntoPools(
   outputs: AdapterOutputs,
   config: K8sAdapterConfig,
+  staticExport = false,
 ): Map<string, PoolDefinition> {
   const pools = new Map<string, PoolDefinition>();
   const assigned = new Set<string>();
 
-  for (const [poolName, poolConfig] of Object.entries(config.pools)) {
+  for (const [poolName, poolConfig] of Object.entries(resolvePoolsConfig(config.pools))) {
     const matched: FunctionOutput[] = [];
     const specsWithCandidates = new Set<string>();
 
@@ -77,7 +79,7 @@ export function classifyIntoPools(
     // HTTPRoute rule budget — deployed empty, it serves nothing and silently
     // drains the 16-rule cap. Almost always a typo'd route pattern, so say which
     // patterns matched nothing (vs. claimed by an earlier pool, first-match-wins).
-    if (matched.length === 0) {
+    if (matched.length === 0 && !staticExport) {
       const unmatched = poolConfig.routes.filter((spec) => !specsWithCandidates.has(spec));
       console.warn(
         `[adapter-k8s] Pool "${poolName}" matched no outputs and will be deployed empty. ` +

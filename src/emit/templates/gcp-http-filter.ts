@@ -70,6 +70,9 @@ export const NEVER_KEYED_DISPATCH_HEADERS: readonly string[] = [
   "x-external-rewrite-url",
   // REQUEST-SCOPED and stamped only after cache lookup; keying it would guarantee misses.
   "x-adapter-k8s-execution-deadline",
+  // Stamped post-cache only when `trustForwardedHost: true` or on a cross-pool hop; Cloud CDN
+  // keys on `Host` (pre-cache) and must never key on post-cache extension headers.
+  "x-adapter-k8s-forwarded-host",
 ];
 
 /**

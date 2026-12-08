@@ -91,7 +91,7 @@ export function renderGenericGateway({
         mode: Terminate
         certificateRefs:
           - kind: Secret
-            name: ${tlsSecretName}
+            name: "${tlsSecretName}"
       allowedRoutes:
         namespaces:
           from: Same`;
@@ -104,7 +104,7 @@ metadata:
   labels:
     app.kubernetes.io/name: "${releaseName}"
 spec:
-  gatewayClassName: ${gatewayClassName}
+  gatewayClassName: "${gatewayClassName}"
   listeners:
 ${listeners}
 `;

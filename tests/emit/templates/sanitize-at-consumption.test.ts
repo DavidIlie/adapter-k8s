@@ -3,6 +3,11 @@ import { describe, expect, it } from "vitest";
 // consumption … even if it was validated upstream", and the convention was applied in only
 // 5 of 15 template modules. These are defence-in-depth assertions — one per module that had
 // NO guard at all — so the convention cannot silently regress module by module.
+import {
+  generatePoolDockerfile,
+  generateRoutingServiceDockerfile,
+} from "../../../src/emit/dockerfiles.js";
+import { renderEnvoyExtensionPolicy } from "../../../src/emit/templates/envoy-extension-policy.js";
 import { renderChartYaml } from "../../../src/emit/templates/chart-yaml.js";
 import { renderConfigMap } from "../../../src/emit/templates/configmap.js";
 import { renderDeployServiceAccount } from "../../../src/emit/templates/deploy-service-account.js";
@@ -12,6 +17,10 @@ import { renderRoutingServiceHPA } from "../../../src/emit/templates/routing-ser
 import { renderRoutingManifestConfigMap } from "../../../src/emit/templates/routing-manifest-configmap.js";
 
 describe("chart-yaml.ts", () => {
+  it("quotes YAML 1.1 boolean-like chart names", () => {
+    expect(renderChartYaml({ name: "on", version: "1.0.0" })).toContain('name: "on"');
+  });
+
   it("validates the release name and the chart version (both bare YAML scalars)", () => {
     expect(() => renderChartYaml({ name: "my-app", version: "0.1.0-b1" })).not.toThrow();
     expect(() => renderChartYaml({ name: 'x"\nfoo: bar', version: "0.1.0" })).toThrow(
@@ -88,6 +97,60 @@ describe("hpa.ts", () => {
     expect(yaml).toContain('app.kubernetes.io/component: "ssr"');
     expect(yaml).toContain('app.kubernetes.io/version: "b-123-build"');
     expect(yaml).toContain("app.kubernetes.io/managed-by: Helm");
+    expect(yaml).toContain("behavior:");
+    expect(yaml).toContain("stabilizationWindowSeconds: 300");
+    expect(yaml).toContain("selectPolicy: Max");
+    // Scale-up matches upstream Kubernetes default 15s period (burst rate unchanged).
+    expect(yaml).toContain("periodSeconds: 15");
+  });
+
+  it("renders optional targetMemory and validates behavior fields at consumption", () => {
+    const yaml = renderHPA({
+      poolName: "ssr",
+      buildId: "b1",
+      releaseName: "my-app",
+      targetMemory: 85,
+      behavior: {
+        scaleDown: {
+          stabilizationWindowSeconds: 180,
+          policies: [{ type: "Pods", value: 2, periodSeconds: 90 }],
+        },
+      },
+    });
+    expect(yaml).toContain("name: memory");
+    expect(yaml).toContain("averageUtilization: 85");
+    expect(yaml).toContain("stabilizationWindowSeconds: 180");
+    expect(yaml).toContain("periodSeconds: 90");
+
+    expect(() =>
+      renderHPA({ poolName: "ssr", buildId: "b1", releaseName: "my-app", targetMemory: 0 }),
+    ).toThrow(/scaling\.targetMemory/);
+    expect(() =>
+      renderHPA({
+        poolName: "ssr",
+        buildId: "b1",
+        releaseName: "my-app",
+        behavior: { scaleDown: { stabilizationWindowSeconds: 9999 } },
+      }),
+    ).toThrow(/stabilizationWindowSeconds/);
+    expect(() =>
+      renderHPA({
+        poolName: "ssr",
+        buildId: "b1",
+        releaseName: "my-app",
+        behavior: { scaleUp: { selectPolicy: "All" as never } },
+      }),
+    ).toThrow(/selectPolicy/);
+    expect(() =>
+      renderHPA({
+        poolName: "ssr",
+        buildId: "b1",
+        releaseName: "my-app",
+        behavior: {
+          scaleUp: { policies: [{ type: "Invalid" as never, value: 1, periodSeconds: 30 }] },
+        },
+      }),
+    ).toThrow(/policies\[0\]\.type/);
   });
 });
 
@@ -126,4 +189,19 @@ describe("routing-service-hpa.ts", () => {
   it("validates releaseName", () => {
     expect(() => renderRoutingServiceHPA({ releaseName: "Bad" })).toThrow(/Invalid releaseName/);
   });
+});
+
+it("validates Envoy policy references and timeouts before rendering", () => {
+  const base = { releaseName: "my-app", routeName: "my-route" };
+  expect(() => renderEnvoyExtensionPolicy({ ...base, routeName: "bad route" })).toThrow(/route/);
+  expect(() => renderEnvoyExtensionPolicy({ ...base, messageTimeoutMs: Infinity })).toThrow(
+    /finite/,
+  );
+});
+
+it("validates interpolated Dockerfile identifiers", () => {
+  expect(() => generatePoolDockerfile({ buildId: "ok", poolName: "not safe" })).toThrow(
+    /pool name/,
+  );
+  expect(() => generateRoutingServiceDockerfile({ buildId: "not safe" })).toThrow(/buildId/);
 });

@@ -1,5 +1,14 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  rmSync,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  realpathSync,
+  symlinkSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createK8sAdapter } from "../src/adapter.js";
@@ -11,6 +20,7 @@ import {
   gkeCluster,
   gkeIngressSources,
   gkeNativeRouting,
+  kubernetesCluster,
   manualExposure,
 } from "../src/target/index.js";
 
@@ -46,7 +56,7 @@ describe("createK8sAdapter config normalization", () => {
           {} as any,
           {
             phase: "phase-production-build",
-            nextVersion: "16.4.0",
+            nextVersion: "16.6.0",
           } as any,
         ),
       ).resolves.toBeDefined();
@@ -234,11 +244,13 @@ describe("Next output mode", () => {
     }
   });
 
-  it("rejects static export because it emits no deployable route entrypoints", async () => {
+  it("lets Next build and validate static exports", async () => {
     const adapter = createK8sAdapter(validConfig);
-    await expect(adapter.modifyConfig!({ output: "export" } as any, {} as any)).rejects.toThrow(
-      /output.*export.*static files.*Kubernetes runtime/i,
-    );
+    await expect(
+      adapter.modifyConfig!({ output: "export" } as any, {} as any),
+    ).resolves.toMatchObject({
+      output: "export",
+    });
   });
 });
 
@@ -324,12 +336,49 @@ describe("cache handler bundle is required when cache.enabled (N50)", () => {
       expect((modified as { cacheHandler?: string }).cacheHandler).toBe(
         path.join(projectDir, ".k8s-adapter/cache-handler.cjs"),
       );
+      expect(
+        existsSync(path.join(realpathSync.native(projectDir), ".k8s-adapter/cache-handler.cjs")),
+      ).toBe(true);
     } finally {
       cwd.mockRestore();
       if (saved === undefined) delete process.env.ADAPTER_K8S_BUNDLE_DIR;
       else process.env.ADAPTER_K8S_BUNDLE_DIR = saved;
       rmSync(callerDir, { recursive: true, force: true });
       rmSync(projectDir, { recursive: true, force: true });
+      rmSync(bundleDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("cache handler path through a symlinked project alias", () => {
+  it("hands Next the alias path and copies through the canonical one", async () => {
+    // A programmatic build on an alias of a different depth (macOS /tmp -> /private/tmp)
+    // roots Turbopack's filesystem at the alias. The canonical handler path joined relative
+    // to that root walked above it and panicked; the alias path stays inside it.
+    const realRoot = mkdtempSync(path.join(os.tmpdir(), "adapter-real-"));
+    const projectDir = path.join(realRoot, "deep", "app");
+    mkdirSync(projectDir, { recursive: true });
+    const aliasDir = mkdtempSync(path.join(os.tmpdir(), "adapter-alias-"));
+    const alias = path.join(aliasDir, "app");
+    symlinkSync(projectDir, alias);
+    const bundleDir = mkdtempSync(path.join(os.tmpdir(), "adapter-bundles-"));
+    writeFileSync(path.join(bundleDir, "cache-handler.cjs"), "module.exports = class {};");
+    const saved = process.env.ADAPTER_K8S_BUNDLE_DIR;
+    process.env.ADAPTER_K8S_BUNDLE_DIR = bundleDir;
+    try {
+      const adapter = createK8sAdapter({ ...validConfig, cache: { enabled: true } });
+      const modified = await adapter.modifyConfig!({} as any, { projectDir: alias } as any);
+      const handler = (modified as { cacheHandler?: string }).cacheHandler!;
+      expect(handler).toBe(path.join(alias, ".k8s-adapter", "cache-handler.cjs"));
+      expect(path.relative(alias, handler).startsWith("..")).toBe(false);
+      expect(realpathSync.native(handler)).toBe(
+        path.join(realpathSync.native(projectDir), ".k8s-adapter", "cache-handler.cjs"),
+      );
+    } finally {
+      if (saved === undefined) delete process.env.ADAPTER_K8S_BUNDLE_DIR;
+      else process.env.ADAPTER_K8S_BUNDLE_DIR = saved;
+      rmSync(aliasDir, { recursive: true, force: true });
+      rmSync(realRoot, { recursive: true, force: true });
       rmSync(bundleDir, { recursive: true, force: true });
     }
   });
@@ -449,7 +498,14 @@ describe("onBuildComplete build-time guards", () => {
     ({
       buildId,
       routing: mockRouting(),
-      outputs: mockOutputs({ appPages: [mockAppPage({ pathname: "/" })] }),
+      outputs: mockOutputs({
+        appPages: [
+          mockAppPage({
+            pathname: "/",
+            filePath: path.join(projectDir, ".next/server/app/page.js"),
+          }),
+        ],
+      }),
       projectDir,
       config,
       nextVersion: "16.3.8",
@@ -479,10 +535,12 @@ describe("onBuildComplete build-time guards", () => {
     await adapter.modifyConfig!({} as any, {} as any);
     const withMiddleware = ctx("b12345", { basePath: "/docs" });
     withMiddleware.outputs = mockOutputs({
-      appPages: [mockAppPage({ pathname: "/" })],
+      appPages: [
+        mockAppPage({ pathname: "/", filePath: path.join(projectDir, ".next/server/app/page.js") }),
+      ],
       middleware: {
         id: "middleware",
-        filePath: "/dist/server/middleware.js",
+        filePath: path.join(projectDir, ".next/server/middleware.js"),
         pathname: "/_middleware",
         type: 8 as any,
         config: { matchers: [] },
@@ -802,7 +860,14 @@ describe("onBuildComplete build-time guards", () => {
       adapter.onBuildComplete!({
         buildId: "b12345",
         routing: mockRouting(),
-        outputs: mockOutputs({ appPages: [mockAppPage({ pathname: "/" })] }),
+        outputs: mockOutputs({
+          appPages: [
+            mockAppPage({
+              pathname: "/",
+              filePath: path.join(symbolDir, ".next/server/app/page.js"),
+            }),
+          ],
+        }),
         projectDir: symbolDir,
         config: {},
         nextVersion: "16.3.8",
@@ -826,7 +891,14 @@ describe("onBuildComplete build-time guards", () => {
       adapter.onBuildComplete!({
         buildId: "b12345",
         routing: mockRouting(),
-        outputs: mockOutputs({ appPages: [mockAppPage({ pathname: "/" })] }),
+        outputs: mockOutputs({
+          appPages: [
+            mockAppPage({
+              pathname: "/",
+              filePath: path.join(longDir, ".next/server/app/page.js"),
+            }),
+          ],
+        }),
         projectDir: longDir,
         config: {},
         nextVersion: "16.3.8",
@@ -838,5 +910,208 @@ describe("onBuildComplete build-time guards", () => {
     );
     expect(gateway).toContain(`${"x".repeat(40)}-gateway`);
     expect(gateway).not.toContain("x".repeat(41));
+  });
+
+  it("removes stale composition-plan.json when a subsequent build has no composed target", async () => {
+    const stalePlan = path.join(projectDir, ".k8s-adapter/output/composition-plan.json");
+    mkdirSync(path.dirname(stalePlan), { recursive: true });
+    writeFileSync(stalePlan, JSON.stringify({ stale: true }));
+    const adapter = createK8sAdapter(validConfig);
+    await adapter.modifyConfig!({} as any, {} as any);
+    await adapter.onBuildComplete!(ctx("b12345"));
+    expect(existsSync(stalePlan)).toBe(false);
+  });
+
+  it("propagates static nodeCidrs and podCidrs from kubernetesCluster({ network }) into build-metadata.json", async () => {
+    writeInfra({
+      releaseName: "demo",
+      containerRegistry: "ghcr.io/example/demo",
+      namespace: "default",
+    });
+    const adapter = createK8sAdapter({
+      pools: { app: { routes: ["appPages"] } },
+      target: defineTarget({
+        cluster: kubernetesCluster({
+          network: {
+            nodeCidrs: { kind: "static", cidrs: ["10.0.0.0/16"] },
+            podCidrs: { kind: "static", cidrs: ["10.244.0.0/16"] },
+          },
+        }),
+        exposure: manualExposure({
+          hosts: [{ hostname: "app.example.com", tls: { enabled: false } }],
+        }),
+      }),
+    });
+    await adapter.modifyConfig!({} as any, {} as any);
+    await adapter.onBuildComplete!(ctx("b12345"));
+    const meta = JSON.parse(
+      readFileSync(path.join(projectDir, ".k8s-adapter/output/build-metadata.json"), "utf8"),
+    );
+    expect(meta.nodeCidrs).toEqual(["10.0.0.0/16"]);
+    expect(meta.podCidrs).toEqual(["10.244.0.0/16"]);
+  });
+});
+
+describe("adapter.config.* loading fails closed when a config file exists", () => {
+  const dirs: string[] = [];
+  const savedCwd = process.cwd();
+  const savedVariant = process.env.ADAPTER_K8S_CONFIG;
+
+  function makeProject(files: Record<string, string> = {}): string {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "adapter-cfg-load-"));
+    dirs.push(dir);
+    for (const [rel, body] of Object.entries(files)) {
+      const full = path.join(dir, rel);
+      mkdirSync(path.dirname(full), { recursive: true });
+      writeFileSync(full, body);
+    }
+    return dir;
+  }
+
+  afterEach(() => {
+    process.chdir(savedCwd);
+    if (savedVariant === undefined) delete process.env.ADAPTER_K8S_CONFIG;
+    else process.env.ADAPTER_K8S_CONFIG = savedVariant;
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("throws naming the file and syntax error instead of falling back to defaults", async () => {
+    const dir = makeProject({
+      "adapter.config.mjs": "export default { pools: {{{ };\n",
+    });
+    process.chdir(dir);
+    const adapter = createK8sAdapter();
+    await expect(adapter.modifyConfig!({} as any, {} as any)).rejects.toThrow(
+      /Failed to load adapter config from .*adapter\.config\.mjs/,
+    );
+  });
+
+  it("throws naming the file and import error on a bad/misspelled named import", async () => {
+    const dir = makeProject({
+      "exports.mjs": "export const envoyGatewayIngressSources = () => ({});\n",
+      "adapter.config.mjs":
+        'import { envoyGatewayIngresSources } from "./exports.mjs";\n' +
+        'export default { pools: { app: { routes: ["appPages"] } }, src: envoyGatewayIngresSources() };\n',
+    });
+    process.chdir(dir);
+    const adapter = createK8sAdapter();
+    await expect(adapter.modifyConfig!({} as any, {} as any)).rejects.toThrow(
+      /Failed to load adapter config from .*adapter\.config\.mjs.*envoyGatewayIngresSources/s,
+    );
+  });
+
+  it("throws naming the file and import error on a missing module import", async () => {
+    const dir = makeProject({
+      "adapter.config.mjs":
+        'import { missing } from "./no-such-module.mjs";\nexport default { missing };\n',
+    });
+    process.chdir(dir);
+    const adapter = createK8sAdapter();
+    await expect(adapter.modifyConfig!({} as any, {} as any)).rejects.toThrow(
+      /Failed to load adapter config from .*adapter\.config\.mjs.*no-such-module\.mjs/s,
+    );
+  });
+
+  it("throws when the config file has no default export", async () => {
+    const dir = makeProject({
+      "adapter.config.mjs": 'export const config = { pools: { app: { routes: ["appPages"] } } };\n',
+    });
+    process.chdir(dir);
+    const adapter = createK8sAdapter();
+    await expect(adapter.modifyConfig!({} as any, {} as any)).rejects.toThrow(
+      /adapter\.config\.mjs has no usable default export/,
+    );
+  });
+
+  it.each([
+    ["null", "export default null;\n"],
+    ["number", "export default 42;\n"],
+    ["string", 'export default "pools";\n'],
+    ["function", 'export default () => ({ pools: { app: { routes: ["appPages"] } } });\n'],
+    ["array", "export default [];\n"],
+    ["object with non-object config property", 'export default { config: "bad" };\n'],
+  ])("throws on wrong default export type (%s)", async (_label, source) => {
+    const dir = makeProject({ "adapter.config.mjs": source });
+    process.chdir(dir);
+    const adapter = createK8sAdapter();
+    await expect(adapter.modifyConfig!({} as any, {} as any)).rejects.toThrow(
+      /adapter\.config\.mjs.*(no usable default export|unusable "config" property)/,
+    );
+  });
+
+  it("throws when a requested variant file is broken instead of falling back to adapter.config.mjs", async () => {
+    const dir = makeProject({
+      "exports.mjs": "export const realExport = () => ({});\n",
+      "adapter.config.mjs": 'export default { pools: { default: { routes: ["appPages"] } } };\n',
+      "adapter.config.staging.mjs":
+        'import { misspelledExport } from "./exports.mjs";\nexport default { src: misspelledExport() };\n',
+    });
+    process.chdir(dir);
+    process.env.ADAPTER_K8S_CONFIG = "staging";
+    const adapter = createK8sAdapter();
+    await expect(adapter.modifyConfig!({} as any, {} as any)).rejects.toThrow(
+      /Failed to load adapter config from .*adapter\.config\.staging\.mjs.*misspelledExport/s,
+    );
+  });
+
+  it.each(["adapter.config.mts", "adapter.config.cjs", "adapter.config.cts"])(
+    "refuses unsupported config extension %s instead of falling back to defaults",
+    async (filename) => {
+      const dir = makeProject({
+        [filename]: 'export default { pools: { app: { routes: ["appPages"] } } };\n',
+      });
+      process.chdir(dir);
+      const adapter = createK8sAdapter();
+      await expect(adapter.modifyConfig!({} as any, {} as any)).rejects.toThrow(
+        new RegExp(
+          `Unsupported adapter config extension.*${filename.replaceAll(".", "\\.")}.*\\.mjs, \\.ts, and \\.js`,
+        ),
+      );
+    },
+  );
+
+  it("refuses a requested variant with an unsupported extension instead of falling back to adapter.config.mjs", async () => {
+    const dir = makeProject({
+      "adapter.config.mjs": 'export default { pools: { default: { routes: ["appPages"] } } };\n',
+      "adapter.config.staging.mts":
+        'export default { pools: { staging: { routes: ["appPages"] } } };\n',
+    });
+    process.chdir(dir);
+    process.env.ADAPTER_K8S_CONFIG = "staging";
+    const adapter = createK8sAdapter();
+    await expect(adapter.modifyConfig!({} as any, {} as any)).rejects.toThrow(
+      /Unsupported adapter config extension.*adapter\.config\.staging\.mts/,
+    );
+  });
+
+  it("does not mistake a valid variant file for an unsupported extension when ADAPTER_K8S_CONFIG is unset", async () => {
+    const dir = makeProject({
+      "adapter.config.staging.mjs":
+        'export default { pools: { staging: { routes: ["appPages"] } } };\n',
+    });
+    process.chdir(dir);
+    delete process.env.ADAPTER_K8S_CONFIG;
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const adapter = createK8sAdapter();
+      await expect(adapter.modifyConfig!({} as any, {} as any)).resolves.toBeDefined();
+      expect(log).toHaveBeenCalledWith("[adapter-k8s] No adapter config found, using defaults");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("keeps the built-in default when no config file exists", async () => {
+    const dir = makeProject();
+    process.chdir(dir);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const adapter = createK8sAdapter();
+      await expect(adapter.modifyConfig!({} as any, {} as any)).resolves.toBeDefined();
+      expect(log).toHaveBeenCalledWith("[adapter-k8s] No adapter config found, using defaults");
+      expect((adapter as any).config.pools.default).toBeDefined();
+    } finally {
+      log.mockRestore();
+    }
   });
 });

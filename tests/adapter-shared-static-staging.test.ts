@@ -11,7 +11,15 @@
 // copyFile is wrapped rather than stubbed: the build runs for real against a temp project, and the
 // wrapper only records destinations so duplicate I/O is observable instead of inferred.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import {
+  mkdtempSync,
+  rmSync,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  existsSync,
+  realpathSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -60,13 +68,13 @@ const ENV_KEYS = ["ADAPTER_K8S_BUNDLE_DIR", "ADAPTER_K8S_INTERNAL_SECRET_KEY", "
 beforeEach(() => {
   copiedDestinations.length = 0;
   for (const key of ENV_KEYS) savedEnv[key] = process.env[key];
-  projectDir = mkdtempSync(path.join(os.tmpdir(), "adapter-shared-static-"));
+  projectDir = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), "adapter-shared-static-")));
   bundleDir = mkdtempSync(path.join(os.tmpdir(), "adapter-bundles-"));
   writeFileSync(path.join(bundleDir, "pool-server.cjs"), "// pool server");
   writeFileSync(path.join(bundleDir, "routing-service.cjs"), "// routing service");
   writeFileSync(path.join(bundleDir, "cache-handler.cjs"), "// cache handler");
   process.env.ADAPTER_K8S_BUNDLE_DIR = bundleDir;
-  process.env.ADAPTER_K8S_INTERNAL_SECRET_KEY = "unit-test-key";
+  process.env.ADAPTER_K8S_INTERNAL_SECRET_KEY = "unit-test-key-0123456789abcdef0123456789";
   process.env.SOURCE_DATE_EPOCH = "1750000000";
 });
 
@@ -89,6 +97,7 @@ const writeFile = (rel: string, content = "x") => {
 /** One of every corpus shape the manifest carries: a build static file, a prerender with its
  * `.meta` sibling, and a public file (the only one the distDir copy cannot supply). */
 function seedProject() {
+  writeFile(".next/required-server-files.json", JSON.stringify({ config: {} }));
   writeFile("package.json", JSON.stringify({ name: "app", type: "module" }));
   writeFile(".next/BUILD_ID", "b12345");
   writeFile(".next/server/app/page.js", "module.exports={}");

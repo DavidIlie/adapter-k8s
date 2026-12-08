@@ -1,10 +1,11 @@
 // src/emit/helm.ts
 import { createHash } from "node:crypto";
 import { sanitizeK8sName } from "./templates/utils.js";
+import { multiPoolCpuBudgetWarning, resolvePoolsConfig } from "../config.js";
 import type { K8sAdapterConfig, PoolDefinition, RoutingManifest } from "../types.js";
 import { renderChartYaml } from "./templates/chart-yaml.js";
 import { renderInternalSecret } from "./templates/internal-secret.js";
-import { renderValkeySecret } from "./templates/valkey-secret.js";
+import { renderValkeySecret, resolveCacheCa } from "./templates/valkey-secret.js";
 import { renderValuesYaml } from "./templates/values-yaml.js";
 import { renderDeployment } from "./templates/deployment.js";
 import { renderRetentionCleanup } from "./templates/retention-cleanup.js";
@@ -24,7 +25,9 @@ import { gkeProvider } from "../providers/gke.js";
 import type { CompiledKubernetesTarget } from "../target/types.js";
 import { renderComposedResources } from "./templates/composed-resources.js";
 import { isNativePoolRoutingRoute } from "./native-pool-routing.js";
+import { resolveRolloutProfile, type EndpointDrain } from "./templates/rollout-profile.js";
 import { renderCompositionPlanConfigMap } from "./templates/composition-plan-configmap.js";
+import { deriveImageRepositories } from "../image-repositories.js";
 import {
   DEFAULT_TARGET_PLATFORM,
   targetArchitecture,
@@ -89,6 +92,7 @@ export function generateHelmChart({
   imageDigests,
   deploymentId,
   compiledTarget,
+  projectDir,
 }: {
   pools: Map<string, PoolDefinition>;
   buildId: string;
@@ -137,6 +141,8 @@ export function generateHelmChart({
   imageDigests?: Record<string, string>;
   /** Validated build-time target composition. Required when `config.target` is used. */
   compiledTarget?: CompiledKubernetesTarget;
+  /** Project root used to resolve relative `cache.ca.file` paths. */
+  projectDir?: string;
 }): Record<string, string> {
   const files: Record<string, string> = {};
   const provider = config.provider ? resolveProvider(config) : undefined;
@@ -150,6 +156,37 @@ export function generateHelmChart({
   // routing tier, and the registration Job via the provider seam) — a private registry
   // that only some pods can pull from is ImagePullBackOff on the rest.
   const pullSecrets = config.imagePullSecrets;
+  // Which drain timings the pods need is decided by what routes to them. Any GKE signal
+  // selects the long NEG profile, because guessing short behind a Google load balancer
+  // drops in-flight requests on every scale-down, while guessing long elsewhere only costs
+  // time. Config `rollout` overrides either way (see rollout-profile.ts).
+  const endpointDrain: EndpointDrain = compiledTarget
+    ? compiledTarget.plan.target.identity.kind === "gke-resource" ||
+      compiledTarget.backendHealth?.kind === "gke-health-check-policy" ||
+      compiledTarget.plan.operations.routing.registration?.kind === "gcp-traffic-extension-v1"
+      ? "gke-neg"
+      : "endpoint-slice"
+    : provider!.extProcStrategy === "envoy-gateway"
+      ? "endpoint-slice"
+      : "gke-neg";
+  const rollout = resolveRolloutProfile(config.rollout, endpointDrain);
+  // Operator pod-template additions. Annotations, labels and the RuntimeClass go on both
+  // workload tiers; init containers on the pools only.
+  // Zone topology spread defaults to ON on GKE (where every node carries
+  // `topology.kubernetes.io/zone`) and OFF on generic/portable targets: kube-scheduler's
+  // PodTopologySpread plugin ignores any node missing ANY declared constraint key, so emitting
+  // a zone constraint on unlabeled clusters (k3d, kind, bare metal) silently disables the
+  // existing hostname spread (N65).
+  const isGkeCluster = compiledTarget
+    ? compiledTarget.plan.target.identity.kind === "gke-resource"
+    : provider!.name === "gke";
+  const zoneSpread = config.topology?.zoneSpread ?? isGkeCluster;
+  const podTemplate = {
+    ...(config.podAnnotations ? { podAnnotations: config.podAnnotations } : {}),
+    ...(config.podLabels ? { podLabels: config.podLabels } : {}),
+    ...(config.runtimeClassName !== undefined ? { runtimeClassName: config.runtimeClassName } : {}),
+    zoneSpread,
+  };
   // Backend health belongs to the exposure's origin, not to routing registration. A GKE
   // traffic extension can be paired with a different exposure, and portable routing can
   // still sit behind a GKE Gateway. Only the explicit exposure capability selects the CRD.
@@ -163,13 +200,18 @@ export function generateHelmChart({
   // so SECRET_CHART_FILES / assertSecretChartFilesComplete above are unaffected and the
   // file still lands mode 0600.
   files["templates/internal-secret.yaml"] = renderInternalSecret({ releaseName, buildId, secret });
-  // BYO cache: emit the Valkey connection Secret from config. Managed Memorystore instead
-  // creates this Secret imperatively at deploy time (URL known only after provisioning).
-  if (config.cache?.enabled && config.cache.url) {
+  const valkeyExistingSecret =
+    config.cache?.enabled && config.cache.existingSecret ? config.cache.existingSecret : undefined;
+  // BYO cache: emit the Valkey connection Secret from config unless `cache.existingSecret`
+  // delegates Secret ownership to the operator. Managed Memorystore instead creates this
+  // Secret imperatively at deploy time (URL known only after provisioning).
+  if (config.cache?.enabled && config.cache.url && !valkeyExistingSecret) {
+    const ca = resolveCacheCa(config.cache.ca, projectDir);
     files["templates/valkey-secret.yaml"] = renderValkeySecret({
       releaseName,
       url: config.cache.url,
       ...(config.cache.password ? { password: config.cache.password } : {}),
+      ...(ca ? { ca } : {}),
     });
   }
   // N50 (review #23). Helm validates chart.metadata.version as STRICT SemVer 2.0.0 on
@@ -198,6 +240,14 @@ export function generateHelmChart({
     .slice(0, 22)
     .replace(/-+$/, "");
 
+  const imageRepos = deriveImageRepositories({
+    releaseName,
+    pools: [...pools.keys()],
+    containerStrategy: config.containerStrategy ?? "traced-assets",
+    repositoryPrefix: config.image?.repositoryPrefix,
+    routingServiceRepository: config.image?.routingServiceRepository,
+  });
+
   files["Chart.yaml"] = renderChartYaml({
     name: releaseName,
     version: `0.1.0-${[safeVersionSuffix, `b${buildIdDigest}`].filter(Boolean).join("-")}`,
@@ -209,26 +259,47 @@ export function generateHelmChart({
     targetPlatform,
     config,
     imageRegistry,
+    releaseName,
     defaultPool,
     nativePoolRoutingSupported:
       compiledTarget?.plan.operations.resources.objects.some(isNativePoolRoutingRoute) === true,
   });
 
-  // Routing and Config
-  const routingManifestJson = JSON.stringify(routingManifest, null, 2);
-  files["templates/routing-manifest-configmap.yaml"] = renderRoutingManifestConfigMap({
-    releaseName,
-    routingManifestJson,
-  });
-  // PER-BUILD manifest CM — the one the routing Deployment actually mounts (2026-07-30).
-  // The stable CM above is kept for compatibility: pre-change retained renders and the
-  // revert path still reference it, and it costs one small object per release.
-  files["templates/routing-manifest-snapshot-configmap.yaml"] =
-    renderRoutingManifestSnapshotConfigMap({
+  // Phase 2: whether this chart includes the ext_proc routing tier.
+  //
+  // WHAT GATES IT is provider-dependent. On GKE the tier is useless without a registered GXLB
+  // traffic extension, so `extensionChainJson` is both the trigger and the proof that init has
+  // run. An `envoy-gateway` provider has no chain and no GCP infrastructure at all — its
+  // registration is an in-cluster EnvoyExtensionPolicy — so gating on the chain there emitted a
+  // chart with NO routing tier: the app served, nothing looked broken, and every request
+  // silently fell back to pool-local middleware. The edge tier this adapter exists for was
+  // simply absent. Under `portableRouting()`, `compiledTarget.routingTier.enabled` is false:
+  // pools serve directly from the baked-in `/app/config/routing-manifest.json`, and emitting
+  // routing-manifest ConfigMaps or a routing-service NetworkPolicy would add unmounted dead
+  // manifests (100–600 KB per deploy on large route tables).
+  const wantsRoutingTier = compiledTarget
+    ? compiledTarget.routingTier.enabled
+    : provider!.extProcStrategy === "envoy-gateway"
+      ? true
+      : Boolean(extensionChainJson);
+
+  // Routing and Config (only consumed by the ext_proc routing tier; pools read the baked-in file).
+  if (wantsRoutingTier) {
+    const routingManifestJson = JSON.stringify(routingManifest, null, 2);
+    files["templates/routing-manifest-configmap.yaml"] = renderRoutingManifestConfigMap({
       releaseName,
-      buildId,
       routingManifestJson,
     });
+    // PER-BUILD manifest CM — the one the routing Deployment actually mounts (2026-07-30).
+    // The stable CM above is kept for compatibility: pre-change retained renders and the
+    // revert path still reference it, and it costs one small object per release.
+    files["templates/routing-manifest-snapshot-configmap.yaml"] =
+      renderRoutingManifestSnapshotConfigMap({
+        releaseName,
+        buildId,
+        routingManifestJson,
+      });
+  }
 
   // The ingress tier (Gateway + route + any CDN attachment) is the first seam to move behind
   // the provider interface — see plans/multi-provider-aks-eks-generic.md. Emitting nothing when
@@ -256,6 +327,18 @@ export function generateHelmChart({
     });
     if (originPolicies.length > 1)
       throw new Error(`Multiple GCPBackendPolicies target Service ${originName}`);
+    if (emitsOriginHealthCheckPolicy && originPolicies[0]) {
+      const policy = originPolicies[0];
+      const spec = policy.body?.spec as
+        | { default?: { connectionDraining?: { drainingTimeoutSec?: number } } }
+        | undefined;
+      const drain = spec?.default?.connectionDraining?.drainingTimeoutSec;
+      if (typeof drain !== "number" || !Number.isInteger(drain) || drain < 60) {
+        throw new Error(
+          `GCPBackendPolicy ${policy.metadata.name} must set spec.default.connectionDraining.drainingTimeoutSec to at least 60 for Service ${originName}.`,
+        );
+      }
+    }
     files["templates/origin-service.yaml"] = renderOriginService({
       releaseName,
       poolName: defaultPool,
@@ -276,12 +359,13 @@ export function generateHelmChart({
     );
   }
 
-  // NetworkPolicies for both workload tiers. Always emitted — the template is wrapped
+  // NetworkPolicies for active workload tiers. Always emitted — the template is wrapped
   // in a helm `if` on global.networkPolicy.podCidrs, so it renders nothing until the
   // deploy CLI discovers the cluster pod CIDRs and sets the value.
   files["templates/network-policy.yaml"] = renderNetworkPolicies({
     releaseName,
     poolNames: [...pools.keys()],
+    emitRoutingPolicy: wantsRoutingTier,
     // The strict posture admits only the explicitly selected data-plane sources. The routing
     // service does not reveal its secret, but it will sign a verdict for any caller that can
     // reach :8443, so this allowlist remains a required authorization boundary.
@@ -311,17 +395,28 @@ export function generateHelmChart({
       ...(pullSecrets ? { pullSecrets } : {}),
     });
   }
+  const resolvedConfigPools = resolvePoolsConfig(config.pools);
+  const poolBudgetWarning = multiPoolCpuBudgetWarning(pools);
+  if (poolBudgetWarning) console.warn(poolBudgetWarning);
   for (const poolName of pools.keys()) {
     // Per-pool env merges OVER the shared map, and per-pool envFrom is appended AFTER the
     // shared sources — both match Kubernetes' own "last one wins" semantics, so a pool
     // override behaves the way someone reading the rendered pod spec would predict.
-    const poolConfig = config.pools?.[poolName];
+    const poolConfig = resolvedConfigPools[poolName];
     const mergedEnv = { ...config.env, ...poolConfig?.env };
     const mergedEnvFrom = [...(config.envFrom ?? []), ...(poolConfig?.envFrom ?? [])];
     files[`templates/${poolName}-deployment.yaml`] = renderDeployment({
       retention: config.retention?.enabled === true,
+      cacheEnabled: config.cache?.enabled === true,
       middleCache: config.middleCache?.enabled === true,
       compression: config.compression?.enabled !== false,
+      trustForwardedHost: config.trustForwardedHost === true,
+      ...(config.compression?.resources
+        ? { compressionResources: config.compression.resources }
+        : {}),
+      rollout,
+      ...podTemplate,
+      ...(config.initContainers ? { initContainers: config.initContainers } : {}),
       poolName,
       buildId,
       releaseName,
@@ -333,6 +428,7 @@ export function generateHelmChart({
       ...(mergedEnvFrom.length > 0 ? { envFrom: mergedEnvFrom } : {}),
       ...(deploymentId !== undefined ? { deploymentId } : {}),
       ...(pullSecrets && pullSecrets.length > 0 ? { pullSecrets } : {}),
+      ...(valkeyExistingSecret ? { valkeySecretName: valkeyExistingSecret } : {}),
     });
     files[`templates/${poolName}-service.yaml`] = renderService({
       poolName,
@@ -349,31 +445,27 @@ export function generateHelmChart({
       poolName,
       buildId,
       releaseName,
+      ...(poolConfig?.scaling?.targetMemory !== undefined
+        ? { targetMemory: poolConfig.scaling.targetMemory }
+        : {}),
+      ...(poolConfig?.scaling?.behavior !== undefined
+        ? { behavior: poolConfig.scaling.behavior }
+        : {}),
     });
   }
 
-  // Phase 2: the ext_proc routing tier.
-  //
-  // WHAT GATES IT is provider-dependent. On GKE the tier is useless without a registered GXLB
-  // traffic extension, so `extensionChainJson` is both the trigger and the proof that init has
-  // run. An `envoy-gateway` provider has no chain and no GCP infrastructure at all — its
-  // registration is an in-cluster EnvoyExtensionPolicy — so gating on the chain there emitted a
-  // chart with NO routing tier: the app served, nothing looked broken, and every request
-  // silently fell back to pool-local middleware. The edge tier this adapter exists for was
-  // simply absent.
-  const wantsRoutingTier = compiledTarget
-    ? compiledTarget.routingTier.enabled
-    : provider!.extProcStrategy === "envoy-gateway"
-      ? true
-      : Boolean(extensionChainJson);
   if (wantsRoutingTier) {
     const rs = config.routingService;
     files["templates/routing-service-deployment.yaml"] = renderRoutingServiceDeployment({
       retention: config.retention?.enabled === true,
+      trustForwardedHost: config.trustForwardedHost === true,
+      rollout,
+      ...podTemplate,
       releaseName,
       buildId,
       providerName: routingProviderName,
       imageRegistry,
+      imageRepository: imageRepos.routingService,
       nodeArchitecture: targetArchitecture(targetPlatform),
       ...(rs?.resources ? { resources: rs.resources } : {}),
       transport: compiledTarget
@@ -389,6 +481,7 @@ export function generateHelmChart({
       ...((config.envFrom ?? []).length > 0 ? { envFrom: config.envFrom } : {}),
       ...(deploymentId !== undefined ? { deploymentId } : {}),
       ...(pullSecrets && pullSecrets.length > 0 ? { pullSecrets } : {}),
+      onNotice: (message) => console.warn(message),
     });
     files["templates/routing-service-service.yaml"] = renderRoutingServiceService({
       releaseName,
@@ -406,6 +499,8 @@ export function generateHelmChart({
       ...(rs?.scaling?.min !== undefined ? { minReplicas: rs.scaling.min } : {}),
       ...(rs?.scaling?.max !== undefined ? { maxReplicas: rs.scaling.max } : {}),
       ...(rs?.scaling?.targetCPU !== undefined ? { targetCPU: rs.scaling.targetCPU } : {}),
+      ...(rs?.scaling?.targetMemory !== undefined ? { targetMemory: rs.scaling.targetMemory } : {}),
+      ...(rs?.scaling?.behavior !== undefined ? { behavior: rs.scaling.behavior } : {}),
     });
     // Second seam: HOW the ext_proc callout attaches to the data plane. GKE emits a
     // privileged gcloud registration Job; envoy-gateway providers emit an

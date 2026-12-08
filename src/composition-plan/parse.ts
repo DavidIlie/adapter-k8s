@@ -1229,7 +1229,10 @@ function parseKubernetesManifest(value: unknown, path: string): KubernetesManife
       )
     : undefined;
   const body = Object.hasOwn(parsed, "body")
-    ? (parseKubernetesJson(parsed.body, `${path}.body`) as Record<string, KubernetesJsonValue>)
+    ? (parseKubernetesJson(object(parsed.body, `${path}.body`), `${path}.body`) as Record<
+        string,
+        KubernetesJsonValue
+      >)
     : undefined;
   if (body && ["apiVersion", "kind", "metadata", "status"].some((key) => key in body)) {
     fail(`${path}.body`, "cannot replace identity fields or declare status");

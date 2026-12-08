@@ -11,12 +11,23 @@
 //   #29 silent skips of the adapter bundles      #20 non-reproducible chart/metadata
 //   #34 node-runtime middleware.ts               (+ the unified pool-manifest shape)
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import {
+  mkdtempSync,
+  rmSync,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  existsSync,
+  symlinkSync,
+  realpathSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createK8sAdapter } from "../src/adapter.js";
+import { poolLayerForPath } from "../src/pool-image-layout.js";
 import {
   mockOutputs,
+  mockStaticFile,
   mockAppPage,
   mockAppRoute,
   mockPrerender,
@@ -60,7 +71,7 @@ beforeEach(() => {
   process.env.ADAPTER_K8S_BUNDLE_DIR = bundleDir;
   // A fixed key makes the derived internal secret deterministic across the test's builds
   // without touching the machine's .k8s-adapter/internal-secret.key.
-  process.env.ADAPTER_K8S_INTERNAL_SECRET_KEY = "unit-test-key";
+  process.env.ADAPTER_K8S_INTERNAL_SECRET_KEY = "unit-test-key-0123456789abcdef0123456789";
   // Deterministic builtAt (and therefore build-metadata.generatedAt).
   process.env.SOURCE_DATE_EPOCH = "1750000000";
 });
@@ -87,6 +98,7 @@ const writeFile = (rel: string, content = "x") => {
  * ctx.distDir (#33).
  */
 function seedProject(distDirName = ".next") {
+  writeFile(`${distDirName}/required-server-files.json`, JSON.stringify({ config: {} }));
   writeFile("package.json", JSON.stringify({ name: "app", type: "module" }));
   writeFile(`${distDirName}/BUILD_ID`, "b12345");
   const handler = writeFile(`${distDirName}/server/app/page.js`, "module.exports={}");
@@ -141,7 +153,7 @@ function ctxFor({
 }
 
 const poolContext = (rel: string) =>
-  path.join(projectDir, ".k8s-adapter/output/pools/ssr/context", rel);
+  path.join(projectDir, ".k8s-adapter/output/pools/ssr", poolLayerForPath(rel), rel);
 const sharedContext = (rel: string) =>
   path.join(projectDir, ".k8s-adapter/output/shared-context", rel);
 const outputFile = (rel: string) =>
@@ -151,6 +163,79 @@ async function build(overrides: Parameters<typeof ctxFor>[0] = {}, cfg = validCo
   const adapter = createK8sAdapter(structuredClone(cfg));
   await adapter.onBuildComplete!(ctxFor(overrides));
 }
+
+it("aliases a basePath root export and retains error document statuses", async () => {
+  seedProject();
+  const files = [
+    ["index", "home"],
+    ["404", "missing"],
+    ["_not-found", "app missing"],
+    ["500", "error"],
+  ];
+  const adapter = createK8sAdapter({ ...validConfig, cache: { enabled: true } });
+  await adapter.onBuildComplete!({
+    ...(ctxFor({ config: { output: "export", basePath: "/docs" } }) as object),
+    outputs: mockOutputs({
+      staticFiles: files.map(([name, html]) =>
+        mockStaticFile({
+          pathname: `/docs/${name}`,
+          filePath: writeFile(`out/${name}.html`, html),
+        }),
+      ),
+    }),
+  } as Parameters<NonNullable<typeof adapter.onBuildComplete>>[0]);
+
+  const assets = JSON.parse(outputFile("static-assets.json"));
+  expect(JSON.parse(outputFile("routing-manifest.json")).pathnames).toContain("/docs");
+  expect(assets).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ pathname: "/docs", filePath: "out/index.html" }),
+      expect.objectContaining({ pathname: "/docs/404", status: 404 }),
+      expect.objectContaining({ pathname: "/docs/_not-found", status: 404 }),
+      expect.objectContaining({ pathname: "/docs/500", status: 500 }),
+    ]),
+  );
+  expect(readFileSync(poolContext("out/index.html"), "utf8")).toBe("home");
+  expect(JSON.parse(outputFile("build-metadata.json"))).toMatchObject({
+    cacheEnabled: false,
+    cacheManaged: false,
+  });
+});
+
+it.each(["traced-assets", "shared-image"] as const)(
+  "invalidates metadata when a static export file is missing from the rebuilt %s image",
+  async (containerStrategy) => {
+    seedProject();
+    const index = writeFile("out/index.html", "home");
+    const adapter = createK8sAdapter({ ...validConfig, containerStrategy });
+    const ctx = {
+      ...(ctxFor({ config: { output: "export" } }) as object),
+      outputs: mockOutputs({
+        staticFiles: [mockStaticFile({ pathname: "/index", filePath: index })],
+      }),
+    } as Parameters<NonNullable<typeof adapter.onBuildComplete>>[0];
+
+    await adapter.onBuildComplete!(ctx);
+    expect(JSON.parse(outputFile("build-metadata.json")).buildId).toBe("b12345");
+    rmSync(index);
+    await expect(adapter.onBuildComplete!(ctx)).rejects.toThrow(
+      /static asset for .* "out\/index.html" is missing/,
+    );
+    expect(existsSync(path.join(projectDir, ".k8s-adapter/output/build-metadata.json"))).toBe(
+      false,
+    );
+  },
+);
+
+it("withholds metadata when a traced dependency copy fails", async () => {
+  seedProject();
+  const dependency = writeFile("node_modules/fixture/index.js", "fixture");
+  symlinkSync("loop", path.join(path.dirname(dependency), "loop"));
+  await expect(
+    build({ handlerAssets: { "node_modules/fixture": "node_modules/fixture" } }),
+  ).rejects.toThrow(/file\(s\) could not be staged.*node_modules\/fixture/s);
+  expect(existsSync(path.join(projectDir, ".k8s-adapter/output/build-metadata.json"))).toBe(false);
+});
 
 describe("middle cache image staging", () => {
   it.each(["traced-assets", "shared-image"] as const)(
@@ -297,6 +382,54 @@ describe("pool build context staging", () => {
       "COPY --chown=node:node dependencies/ .",
     );
     expect(JSON.parse(outputFile("build-metadata.json")).poolImageLayout).toBe("shared-base-v1");
+  });
+
+  it('partitions pools: "single" into 3 cacheable layers (dependencies/content/fetch-cache) and preserves dependencies on code-only edits', async () => {
+    seedProject();
+    const config: K8sAdapterConfig = {
+      ...structuredClone(validConfig),
+      pools: "single",
+    };
+
+    await createK8sAdapter(config).onBuildComplete!(ctxFor({ buildId: "single-v1" }));
+
+    const output = path.join(projectDir, ".k8s-adapter/output");
+    const poolDir = path.join(output, "pools/app");
+    expect(existsSync(path.join(poolDir, "context"))).toBe(false);
+    expect(existsSync(path.join(poolDir, "pool-base"))).toBe(false);
+    expect(existsSync(path.join(poolDir, "dependencies/node_modules/next/package.json"))).toBe(
+      true,
+    );
+    expect(existsSync(path.join(poolDir, "dependencies/pool-server.cjs"))).toBe(true);
+    expect(existsSync(path.join(poolDir, "dependencies/package.json"))).toBe(true);
+    expect(existsSync(path.join(poolDir, "content/.next/server/app/page.js"))).toBe(true);
+    expect(existsSync(path.join(poolDir, "content/public/logo.png"))).toBe(true);
+    expect(existsSync(path.join(poolDir, "content/config/routing-manifest.json"))).toBe(true);
+    expect(existsSync(path.join(poolDir, "fetch-cache/.k8s-adapter/fetch-cache-seed/entry"))).toBe(
+      true,
+    );
+
+    const dockerfile = readFileSync(path.join(poolDir, "Dockerfile"), "utf8");
+    const copyDeps = dockerfile.indexOf("COPY --chown=node:node dependencies/ .");
+    const copyContent = dockerfile.indexOf("COPY --chown=node:node content/ .");
+    const copyFetch = dockerfile.indexOf("COPY --chown=node:node fetch-cache/ .");
+    expect(copyDeps).toBeGreaterThan(-1);
+    expect(copyContent).toBeGreaterThan(copyDeps);
+    expect(copyFetch).toBeGreaterThan(copyContent);
+    expect(dockerfile).not.toContain("COPY --chown=node:node context/ .");
+    expect(JSON.parse(outputFile("build-metadata.json")).poolImageLayout).toBe("layered-pool-v1");
+
+    // Rebuilding after a code-only edit keeps dependencies/ byte-for-byte unchanged and removes
+    // deleted content files cleanly.
+    const depsBefore = readFileSync(path.join(poolDir, "dependencies/pool-server.cjs"));
+    writeFile(".next/server/app/page.js", "module.exports = () => 'v2';");
+    rmSync(path.join(projectDir, "public/logo.png"));
+    await createK8sAdapter(config).onBuildComplete!(ctxFor({ buildId: "single-v2" }));
+    expect(readFileSync(path.join(poolDir, "dependencies/pool-server.cjs"))).toEqual(depsBefore);
+    expect(readFileSync(path.join(poolDir, "content/.next/server/app/page.js"), "utf8")).toContain(
+      "v2",
+    );
+    expect(existsSync(path.join(poolDir, "content/public/logo.png"))).toBe(false);
   });
 
   // A3-F2. The factoring above only happens when every pool reached the SAME sharp staging
@@ -583,6 +716,52 @@ describe("pool build context staging", () => {
   // by existsSync, so a custom distDir staged no chunks and no `<dist>/node_modules`
   // externals — the pool could not load a single handler, silently.
   describe("custom distDir (#33)", () => {
+    it.each(["traced-assets", "shared-image"] as const)(
+      "fails when a declared handler file is absent from the %s image",
+      async (containerStrategy) => {
+        seedProject();
+        rmSync(path.join(projectDir, ".next/server/app/page.js"));
+        await expect(build({}, { ...validConfig, containerStrategy })).rejects.toThrow(
+          /handler for \/ in pool ssr ".next\/server\/app\/page.js" is missing/,
+        );
+      },
+    );
+
+    it("fails when the routing-service image would omit declared middleware", async () => {
+      seedProject();
+      await expect(
+        build({
+          middleware: {
+            filePath: path.join(projectDir, ".next/server/middleware.js"),
+            runtime: "nodejs",
+            config: { matchers: [] },
+          },
+        }),
+      ).rejects.toThrow(/routing-service\/context: middleware entrypoint .* is missing/);
+    });
+
+    it("stages shared-image handlers and middleware outside distDir", async () => {
+      seedProject();
+      const page = writeFile("compiled/page.js", "page");
+      const middleware = writeFile("compiled/middleware.js", "middleware");
+      const adapter = createK8sAdapter({ ...validConfig, containerStrategy: "shared-image" });
+      await adapter.onBuildComplete!({
+        ...(ctxFor({
+          middleware: { filePath: middleware, runtime: "nodejs", config: { matchers: [] } },
+        }) as object),
+        outputs: mockOutputs({
+          appPages: [mockAppPage({ pathname: "/", filePath: page })],
+          middleware: {
+            filePath: middleware,
+            runtime: "nodejs",
+            config: { matchers: [] },
+          } as never,
+        }),
+      } as Parameters<NonNullable<typeof adapter.onBuildComplete>>[0]);
+      expect(readFileSync(sharedContext("compiled/page.js"), "utf8")).toBe("page");
+      expect(readFileSync(sharedContext("compiled/middleware.js"), "utf8")).toBe("middleware");
+    });
+
     it("stages from ctx.distDir at the same project-relative path", async () => {
       seedProject("build");
       await build({ distDirName: "build" });
@@ -591,6 +770,480 @@ describe("pool build context staging", () => {
         true,
       );
       expect(existsSync(poolContext(".next/server/chunks"))).toBe(false);
+    });
+
+    it.each(["traced-assets", "shared-image"] as const)(
+      "stages a sibling distDir inside the %s context",
+      async (containerStrategy) => {
+        const workspace = projectDir;
+        const distDir = path.join(workspace, "artifacts/nested/build");
+        projectDir = path.join(workspace, "app");
+        mkdirSync(projectDir);
+        try {
+          const { handler, chunk } = seedProject("../artifacts/nested/build");
+          const staticFile = writeFile("../artifacts/nested/build/static/chunk.js", "client");
+          const middleware = writeFile(
+            "../artifacts/nested/build/server/middleware.js",
+            "module.exports={}",
+          );
+          symlinkSync("artifacts/nested/build", path.join(workspace, "dist-link"));
+          writeFile(
+            "../artifacts/nested/build/required-server-files.json",
+            JSON.stringify({
+              config: {
+                cacheHandler: "../app/handler.cjs",
+                cacheHandlers: { default: "../node_modules/hoisted-cache/index.cjs", empty: null },
+              },
+            }),
+          );
+          writeFile("handler.cjs", "classic");
+          const hoistedHandler = writeFile("../node_modules/hoisted-cache/index.cjs", "use cache");
+          writeFile(
+            "../node_modules/test-package/package.json",
+            JSON.stringify({
+              name: "test-package",
+              dependencies: { "external-child": "1.0.0" },
+            }),
+          );
+          writeFile(
+            "../node_modules/external-child/package.json",
+            JSON.stringify({ name: "external-child", main: "index.js" }),
+          );
+          writeFile("../node_modules/external-child/index.js", "external child");
+          const virtualModules = "../node_modules/.pnpm/external/node_modules";
+          const external = writeFile(`${virtualModules}/test-package/index.js`, "external");
+          writeFile(
+            `${virtualModules}/test-package/package.json`,
+            JSON.stringify({
+              name: "test-package",
+              dependencies: { "external-child": "1.0.0" },
+            }),
+          );
+          writeFile(
+            `${virtualModules}/external-child/package.json`,
+            JSON.stringify({
+              name: "external-child",
+              main: "index.js",
+            }),
+          );
+          writeFile(`${virtualModules}/external-child/index.js`, "external child");
+          const linkedData = writeFile("../packages/common/data.txt", "workspace-linked data");
+          symlinkSync(
+            linkedData,
+            path.join(projectDir, virtualModules, "external-child/linked.txt"),
+          );
+          mkdirSync(path.join(distDir, "node_modules"));
+          symlinkSync(
+            path.relative(path.join(distDir, "node_modules"), path.dirname(external)),
+            path.join(distDir, "node_modules/test-package-hashed"),
+          );
+          // A root workspace install may link back to the app and to sibling deployable packages.
+          writeFile("../sibling/index.js", "workspace dependency");
+          const privateArtifact = writeFile(
+            "../sibling/.k8s-adapter/output/fixture.txt",
+            "private fixture",
+          );
+          writeFile("../sibling/.ENV.local", "fixture with private spelling");
+          writeFile("../sibling/.K8S-ADAPTER/private.txt", "fixture private state");
+          mkdirSync(path.join(workspace, "sibling/node_modules"));
+          symlinkSync("../../app", path.join(workspace, "sibling/node_modules/loop"));
+          symlinkSync("../app", path.join(workspace, "node_modules/self"));
+          symlinkSync("../sibling", path.join(workspace, "node_modules/sibling"));
+          if (containerStrategy === "shared-image") {
+            rmSync(path.join(workspace, "node_modules/next"), { recursive: true, force: true });
+            const next = path.join(workspace, "node_modules/next");
+            mkdirSync(next);
+            writeFileSync(path.join(next, "package.json"), JSON.stringify({ name: "next" }));
+            rmSync(path.join(projectDir, "node_modules"), { recursive: true });
+          }
+          const adapter = createK8sAdapter({ ...validConfig, containerStrategy });
+          const context = containerStrategy === "shared-image" ? sharedContext : poolContext;
+          await adapter.onBuildComplete!({
+            ...(ctxFor({ distDirName: "../build" }) as object),
+            projectDir,
+            repoRoot: workspace,
+            distDir: path.join(workspace, "dist-link"),
+            outputs: mockOutputs({
+              middleware: {
+                filePath: middleware,
+                runtime: "nodejs",
+                config: { matchers: [] },
+              } as never,
+              appPages: [
+                mockAppPage({
+                  pathname: "/",
+                  filePath: handler,
+                  assets: {
+                    "artifacts/nested/build/server/chunks/chunk.js": chunk,
+                    "artifacts/nested/build/node_modules/test-package-hashed/index.js": path.join(
+                      distDir,
+                      "node_modules/test-package-hashed/index.js",
+                    ),
+                    "node_modules/sibling": path.join(workspace, "node_modules/sibling"),
+                  },
+                }),
+              ],
+              staticFiles: [
+                mockStaticFile({
+                  id: "chunk.js",
+                  pathname: "/_next/static/chunk.js",
+                  filePath: staticFile,
+                }),
+              ],
+            }),
+          } as Parameters<NonNullable<typeof adapter.onBuildComplete>>[0]);
+
+          const routing = JSON.parse(outputFile("routing-manifest.json"));
+          const pool = JSON.parse(readFileSync(context("config/pool-manifest-ssr.json"), "utf8"));
+          const [asset] = JSON.parse(outputFile("static-assets.json"));
+          expect(
+            readFileSync(
+              path.join(
+                projectDir,
+                routing.distDir,
+                "node_modules/test-package-hashed",
+                path.basename(external),
+              ),
+              "utf8",
+            ),
+          ).toBe("external");
+          expect(
+            readFileSync(
+              path.join(
+                projectDir,
+                ".k8s-adapter/output/routing-service/context",
+                routing.middleware.filePath,
+              ),
+              "utf8",
+            ),
+          ).toBe("module.exports={}");
+          const required = JSON.parse(
+            readFileSync(context(path.join(routing.distDir, "required-server-files.json")), "utf8"),
+          );
+          expect(
+            readFileSync(context(path.join(routing.distDir, required.config.cacheHandler)), "utf8"),
+          ).toBe("classic");
+          expect(
+            readFileSync(
+              context(path.join(routing.distDir, required.config.cacheHandlers.default)),
+              "utf8",
+            ),
+          ).toBe("use cache");
+          expect(required.config.cacheHandlers).not.toHaveProperty("empty");
+          const local = JSON.parse(
+            readFileSync(
+              path.join(projectDir, routing.distDir, "required-server-files.json"),
+              "utf8",
+            ),
+          );
+          expect(
+            realpathSync.native(
+              path.resolve(projectDir, routing.distDir, local.config.cacheHandlers.default),
+            ),
+          ).toBe(realpathSync.native(hoistedHandler));
+          expect(readFileSync(context("node_modules/external-child/index.js"), "utf8")).toBe(
+            "external child",
+          );
+          expect(
+            existsSync(context("artifacts/nested/build/node_modules/test-package-hashed")),
+          ).toBe(false);
+          expect(readFileSync(context("node_modules/external-child/linked.txt"), "utf8")).toBe(
+            "workspace-linked data",
+          );
+          expect(existsSync(context("dist-link/node_modules/test-package-hashed"))).toBe(false);
+          if (containerStrategy === "shared-image") {
+            expect(existsSync(context("node_modules/next/package.json"))).toBe(true);
+            expect(existsSync(context("node_modules/self"))).toBe(false);
+            expect(readFileSync(context("node_modules/sibling/index.js"), "utf8")).toBe(
+              "workspace dependency",
+            );
+            expect(
+              existsSync(context("node_modules/sibling/.k8s-adapter/output/fixture.txt")),
+            ).toBe(false);
+            expect(existsSync(privateArtifact)).toBe(true);
+            expect(existsSync(context("node_modules/sibling/.ENV.local"))).toBe(false);
+            expect(existsSync(context("node_modules/sibling/.K8S-ADAPTER/private.txt"))).toBe(
+              false,
+            );
+            expect(existsSync(context("node_modules/sibling/node_modules/loop"))).toBe(false);
+          }
+          expect(pool.outputs["/"].filePath).toBe(path.join(routing.distDir, "server/app/page.js"));
+          expect(readFileSync(context(pool.outputs["/"].filePath), "utf8")).toBe(
+            "module.exports={}",
+          );
+          expect(readFileSync(context(asset.filePath), "utf8")).toBe("client");
+          expect(
+            readFileSync(
+              context(path.join(routing.distDir, "server/chunks", path.basename(chunk))),
+              "utf8",
+            ),
+          ).toBe("chunk");
+        } finally {
+          projectDir = workspace;
+        }
+      },
+    );
+
+    it.each(["traced-assets", "shared-image"] as const)(
+      "stages explicitly linked packages from outside the workspace in %s",
+      async (containerStrategy) => {
+        seedProject();
+        const externalRoot = path.join(bundleDir, "npm-link-package");
+        mkdirSync(externalRoot);
+        writeFileSync(path.join(externalRoot, "index.js"), "linked runtime package");
+        writeFileSync(path.join(externalRoot, ".Env.test"), "excluded fixture");
+        const outsideFile = path.join(bundleDir, "outside.txt");
+        writeFileSync(outsideFile, "not part of the linked package");
+        symlinkSync(outsideFile, path.join(externalRoot, "outside.txt"));
+        const privateStore = path.join(bundleDir, ".K8S-Adapter", "node_modules");
+        mkdirSync(privateStore, { recursive: true });
+        const privateFile = path.join(privateStore, "fixture.txt");
+        writeFileSync(privateFile, "private fixture");
+        symlinkSync(privateFile, path.join(externalRoot, "private.txt"));
+        mkdirSync(path.join(projectDir, ".next/node_modules"));
+        symlinkSync(externalRoot, path.join(projectDir, ".next/node_modules/local-hash"));
+        symlinkSync(externalRoot, path.join(projectDir, "node_modules/local-package"));
+        await build(
+          {
+            handlerAssets: { "node_modules/local-package": "node_modules/local-package" },
+          },
+          { ...validConfig, containerStrategy },
+        );
+        const context = containerStrategy === "shared-image" ? sharedContext : poolContext;
+        for (const packagePath of ["node_modules/local-package", ".next/node_modules/local-hash"]) {
+          expect(readFileSync(context(`${packagePath}/index.js`), "utf8")).toBe(
+            "linked runtime package",
+          );
+          expect(existsSync(context(`${packagePath}/.Env.test`))).toBe(false);
+          expect(existsSync(context(`${packagePath}/outside.txt`))).toBe(false);
+          expect(existsSync(context(`${packagePath}/private.txt`))).toBe(false);
+        }
+      },
+    );
+
+    it.each(["traced-assets", "shared-image"] as const)(
+      "filters private targets of external dependency aliases in %s",
+      async (containerStrategy) => {
+        const root = projectDir;
+        projectDir = path.join(root, ".env.runner", "app");
+        try {
+          seedProject();
+          const allowed = writeFile("../linked/index.js", "linked package");
+          const privateFile = writeFile("../other/.K8S-Adapter/fixture.txt");
+          const privateDir = path.dirname(writeFile("../other/.K8S-Adapter/nested/fixture.txt"));
+          const gitConfig = writeFile("../other/.git/config");
+          const aliases = {
+            allowed,
+            "private-file": privateFile,
+            "private-dir": privateDir,
+            "git-config": gitConfig,
+          };
+          mkdirSync(path.join(projectDir, ".next/node_modules"));
+          for (const [name, target] of Object.entries(aliases)) {
+            symlinkSync(target, path.join(projectDir, "node_modules", name));
+            symlinkSync(target, path.join(projectDir, ".next/node_modules", name));
+          }
+
+          const handlerAssets = Object.fromEntries(
+            Object.keys(aliases).map((name) => {
+              const file = `node_modules/${name}`;
+              return [file, file];
+            }),
+          );
+          await build({ handlerAssets }, { ...validConfig, containerStrategy });
+          const context = containerStrategy === "shared-image" ? sharedContext : poolContext;
+          for (const modules of ["node_modules", ".next/node_modules"]) {
+            expect(readFileSync(context(`${modules}/allowed`), "utf8")).toBe("linked package");
+            for (const name of ["private-file", "private-dir", "git-config"]) {
+              expect(existsSync(context(`${modules}/${name}`)), `${modules}/${name}`).toBe(false);
+            }
+          }
+        } finally {
+          projectDir = root;
+        }
+      },
+    );
+
+    it("preserves the lexical depth of an in-project distDir under a project alias", async () => {
+      const root = projectDir;
+      const actualProject = path.join(root, "MyApp");
+      const alias = path.join(root, "myapp");
+      mkdirSync(actualProject);
+      if (!existsSync(alias)) symlinkSync(actualProject, alias);
+      projectDir = actualProject;
+      try {
+        seedProject("sub/real-dist");
+        symlinkSync("sub/real-dist", path.join(projectDir, "dist-link"));
+        writeFile("handler.cjs", "cache handler");
+        writeFile(
+          "sub/real-dist/required-server-files.json",
+          JSON.stringify({
+            config: { distDir: "dist-link", cacheHandler: "../handler.cjs" },
+          }),
+        );
+        const adapter = createK8sAdapter(validConfig);
+        await adapter.onBuildComplete!({
+          ...(ctxFor({ distDirName: "sub/real-dist" }) as object),
+          projectDir: alias,
+          distDir: path.join(alias, "dist-link"),
+        } as Parameters<NonNullable<typeof adapter.onBuildComplete>>[0]);
+        expect(JSON.parse(outputFile("routing-manifest.json")).distDir).toBe("dist-link");
+        const { config } = JSON.parse(
+          readFileSync(poolContext("dist-link/required-server-files.json"), "utf8"),
+        );
+        expect(readFileSync(poolContext(path.join("dist-link", config.cacheHandler)), "utf8")).toBe(
+          "cache handler",
+        );
+      } finally {
+        projectDir = root;
+      }
+    });
+
+    it("stages local package aliases from a symlinked workspace prefix", async () => {
+      const root = projectDir;
+      const workspace = path.join(root, "repo");
+      const alias = path.join(root, "mount");
+      mkdirSync(workspace);
+      symlinkSync(workspace, alias);
+      projectDir = path.join(workspace, "app");
+      mkdirSync(projectDir);
+      try {
+        seedProject();
+        const source = writeFile(
+          "../node_modules/.pnpm/fixture/node_modules/fixture/index.js",
+          "pnpm package",
+        );
+        symlinkSync(path.dirname(source), path.join(projectDir, "node_modules/fixture"));
+        const aliasProject = path.join(alias, "app");
+        const adapter = createK8sAdapter(validConfig);
+        await adapter.onBuildComplete!({
+          ...(ctxFor({
+            handlerAssets: {
+              "app/node_modules/fixture": path.join(aliasProject, "node_modules/fixture"),
+            },
+          }) as object),
+          projectDir: aliasProject,
+          repoRoot: alias,
+        } as Parameters<NonNullable<typeof adapter.onBuildComplete>>[0]);
+        expect(readFileSync(poolContext("node_modules/fixture/index.js"), "utf8")).toBe(
+          "pnpm package",
+        );
+        expect(existsSync(poolContext("app/node_modules/fixture"))).toBe(false);
+      } finally {
+        projectDir = root;
+      }
+    });
+
+    it("uses the actual project casing and ignores private-looking ancestors above the workspace", async () => {
+      const root = projectDir;
+      const workspace = path.join(root, ".env.runner", "workspace");
+      projectDir = path.join(workspace, "MyApp");
+      mkdirSync(projectDir, { recursive: true });
+      const alias = path.join(workspace, "myapp");
+      if (!existsSync(alias)) symlinkSync(projectDir, alias);
+      try {
+        seedProject();
+        const adapter = createK8sAdapter({ ...validConfig, containerStrategy: "shared-image" });
+        await adapter.onBuildComplete!({
+          ...(ctxFor() as object),
+          projectDir: alias,
+          repoRoot: workspace,
+          distDir: path.join(alias, ".next"),
+        } as Parameters<NonNullable<typeof adapter.onBuildComplete>>[0]);
+        expect(readFileSync(sharedContext(".next/server/app/page.js"), "utf8")).toBe(
+          "module.exports={}",
+        );
+      } finally {
+        projectDir = root;
+      }
+    });
+
+    it("rejects an upward distDir outside the traced workspace", async () => {
+      seedProject();
+      const adapter = createK8sAdapter(validConfig);
+      const link = path.join(projectDir, "outside");
+      symlinkSync(bundleDir, link);
+      await expect(
+        adapter.onBuildComplete!({
+          ...(ctxFor() as object),
+          distDir: link,
+        } as Parameters<NonNullable<typeof adapter.onBuildComplete>>[0]),
+      ).rejects.toThrow(/separate directory inside the workspace/);
+    });
+
+    it.each(["../out", ".next"])(
+      "relocates an export directory above the project with config.distDir %s",
+      async (distDir) => {
+        const workspace = projectDir;
+        projectDir = path.join(workspace, "app");
+        mkdirSync(projectDir);
+        try {
+          seedProject();
+          const html = writeFile("../out/index.html", "exported above app");
+          if (distDir === ".next") symlinkSync("../out", path.join(projectDir, "out"));
+          const adapter = createK8sAdapter(validConfig);
+          await adapter.onBuildComplete!({
+            ...(ctxFor({ config: { output: "export", distDir } }) as object),
+            repoRoot: workspace,
+            outputs: mockOutputs({
+              staticFiles: [mockStaticFile({ pathname: "/index", filePath: html })],
+            }),
+          } as Parameters<NonNullable<typeof adapter.onBuildComplete>>[0]);
+          const index = JSON.parse(outputFile("static-assets.json")).find(
+            (file: { pathname: string }) => file.pathname === "/",
+          );
+          expect(readFileSync(poolContext(index.filePath), "utf8")).toBe("exported above app");
+          expect(readFileSync(path.join(projectDir, index.filePath), "utf8")).toBe(
+            "exported above app",
+          );
+        } finally {
+          projectDir = workspace;
+        }
+      },
+    );
+
+    it("refuses middleware entrypoints outside both the project and relocated output", async () => {
+      seedProject();
+      const outside = path.join(bundleDir, "outside.cjs");
+      writeFileSync(outside, "middleware");
+      await expect(
+        build({
+          middleware: { filePath: outside, runtime: "nodejs", config: { matchers: [] } },
+        }),
+      ).rejects.toThrow(/outside the Docker build context/);
+    });
+
+    it("rejects symlinked adapter state before staging output", async () => {
+      seedProject();
+      symlinkSync(bundleDir, path.join(projectDir, ".k8s-adapter"));
+      await expect(build()).rejects.toThrow(/must be a directory inside the project/);
+      expect(existsSync(path.join(bundleDir, "output"))).toBe(false);
+    });
+
+    it("refuses a generated output directory redirected outside the project", async () => {
+      seedProject();
+      mkdirSync(path.join(projectDir, ".k8s-adapter"));
+      symlinkSync(bundleDir, path.join(projectDir, ".k8s-adapter/output"));
+      await expect(build()).rejects.toThrow(/output must be a directory inside the project/);
+      expect(existsSync(path.join(bundleDir, "debug"))).toBe(false);
+    });
+
+    it("reports a missing sibling distDir without exposing a raw realpath error", async () => {
+      const workspace = projectDir;
+      projectDir = path.join(workspace, "app");
+      mkdirSync(projectDir);
+      try {
+        seedProject();
+        const adapter = createK8sAdapter(validConfig);
+        await expect(
+          adapter.onBuildComplete!({
+            ...(ctxFor({ distDirName: "../missing" }) as object),
+            repoRoot: workspace,
+          } as Parameters<NonNullable<typeof adapter.onBuildComplete>>[0]),
+        ).rejects.toThrow(/Build output directory not found.*missing/s);
+      } finally {
+        projectDir = workspace;
+      }
     });
 
     it("fails loudly when the resolved dist dir is absent", async () => {
@@ -660,6 +1313,14 @@ describe("pool build context staging", () => {
 // and the `{"type":"commonjs"}` pin; and it baked `<dist>/cache` into the image.
 describe("shared-image strategy (#30)", () => {
   const sharedConfig: K8sAdapterConfig = { ...validConfig, containerStrategy: "shared-image" };
+
+  it("names the broken installed dependency and how to repair it", async () => {
+    seedProject();
+    symlinkSync("missing", path.join(projectDir, "node_modules/linked"));
+    await expect(build({}, sharedConfig)).rejects.toThrow(
+      /Dangling symlink in installed dependencies: .*node_modules\/linked.*reinstall dependencies/s,
+    );
+  });
 
   it("stages public/, @next/routing and a commonjs-pinned package.json; excludes build caches except fetch-cache", async () => {
     seedProject();
@@ -755,6 +1416,43 @@ describe("reproducible emit (#20)", () => {
 // ISR/PPR-shell revalidation while build-metadata still advertised the cache.
 describe("cache handler registration vs middleware runtime (#34)", () => {
   const cacheConfig: K8sAdapterConfig = { ...validConfig, cache: { enabled: true } };
+
+  it("resolves the generated cache handler relative to Next's original project alias", async () => {
+    const root = projectDir;
+    projectDir = path.join(root, "nested", "app");
+    const alias = path.join(realpathSync.native(root), "alias");
+    try {
+      seedProject();
+      symlinkSync(projectDir, alias);
+      const adapter = createK8sAdapter(cacheConfig);
+      const ctx = ctxFor() as Parameters<NonNullable<typeof adapter.onBuildComplete>>[0];
+      const config = await adapter.modifyConfig!(ctx.config, { projectDir: alias } as never);
+      const cacheHandler = (config as { cacheHandler: string }).cacheHandler;
+      writeFile(
+        ".next/required-server-files.json",
+        JSON.stringify({
+          config: { cacheHandler: path.relative(path.join(alias, ".next"), cacheHandler) },
+        }),
+      );
+
+      await adapter.onBuildComplete!({
+        ...ctx,
+        config,
+        projectDir: alias,
+        repoRoot: alias,
+        distDir: ".next",
+      });
+      const required = JSON.parse(
+        readFileSync(poolContext(".next/required-server-files.json"), "utf8"),
+      );
+      expect(required.config.cacheHandler).toBe("../.k8s-adapter/cache-handler.cjs");
+      expect(readFileSync(poolContext(".k8s-adapter/cache-handler.cjs"), "utf8")).toBe(
+        "// cache handler",
+      );
+    } finally {
+      projectDir = root;
+    }
+  });
 
   it("stages the handler and records it when next.config references it", async () => {
     seedProject();
