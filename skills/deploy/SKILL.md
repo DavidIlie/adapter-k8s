@@ -9,26 +9,27 @@ You are guiding a deploy of a Next.js app to Kubernetes with `@next-community/ad
 
 ## Rules
 
-- **Never run `helm rollback`.** Helm revisions are reconciliation snapshots captured before the adapter's verified Service-selector cutover — a raw Helm rollback does not restore adapter state, routing state, pool capacity, or CDN state, and can restore a pre-cutover stable Service selector. Use `npx adapter-k8s rollback` only.
+- **Never run `helm rollback`.** Helm revisions are reconciliation snapshots captured before the adapter's verified Service-selector cutover — a raw Helm rollback does not restore adapter state, routing state, pool capacity, or CDN state, and can restore a pre-cutover stable Service selector. Use `npx adapter-k8s rollback` (imperative releases) or `npx adapter-k8s emit --rollback-to <buildId>` (GitOps releases) only.
+- **Never `git revert` a GitOps bundle PR.** Reverting restores a completed cutover Job name (so Kubernetes never re-runs cutover) and points `previousBuildId` at an older build cleanup already deleted. Always emit a forward rollback bundle with `npx adapter-k8s emit --rollback-to <previousBuildId> [--previous-bundle <path>]` and commit it wholesale.
 - **A failed deploy is not a cut-over deploy.** Every readiness gate aborts BEFORE traffic switches and restores the ext_proc edge to the previous build — the fix is diagnose + re-run `deploy`, never `rollback`.
 - **Never pass `--skip-build` after changing config, target, namespace, or `ADAPTER_K8S_TARGET_PLATFORM`** — the chart bakes registry, namespace, and platform at build time, and deploy hard-rejects mismatched artifacts.
 - **Never put secrets or `NEXT_PUBLIC_*` in `adapter.config.mjs` `env`** — use `{ secret, key }` references; `NEXT_PUBLIC_*` is inlined at build time and validation rejects it.
-- Boolean flags never take a value (`--dry-run foo` is a parse warning, not a value). `--flag value` and `--flag=value` both work for value flags.
+- Boolean flags never take a value (`--dry-run foo` and `--yes=false` are parse errors and nothing runs). `--flag value` and `--flag=value` both work for value flags.
 
 ## Prerequisites
 
 Check before anything else; `npx adapter-k8s doctor` runs these as its Prerequisites section.
 
-| Requirement                                             | Check                                                                                           | Notes                                                                                                                                     |
-| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| Node.js >= 20.16.0 on Node 20, or >= 22.3.0 on Node 22+ | `node --version`                                                                                | `engines` requirement; host-side emulate/cache paths use `process.getBuiltinModule`                                                       |
-| Node.js >= 24 for `emulate`                             | `node --version`                                                                                | local pool/routing processes compile the generated scoped regexp modifiers; emitted images already pin Node 24                            |
-| kubectl in PATH                                         | `kubectl version --client`                                                                      | context must point at the target cluster                                                                                                  |
-| Helm >= 3.2                                             | `helm version --short`                                                                          | deploy probes `--create-namespace` support and aborts on older Helm; Helm 3 = client-side upgrade, Helm 4 = server-side apply             |
-| Container runtime                                       | `docker`/`podman`/`nerdctl`                                                                     | probed in that order; force one with `ADAPTER_K8S_CONTAINER_CLI`                                                                          |
-| Adapter wired                                           | `NEXT_ADAPTER_PATH=@next-community/adapter-k8s` exported, or `adapterPath` set in `next.config` | wires the adapter into `next build`; without it the build emits no `.k8s-adapter` output and deploy fails with "Build metadata not found" |
-| Adapter config                                          | `adapter.config.mjs`/`.ts`/`.js` in the project root                                            | `init` scaffolds it; missing config falls back to defaults with a console note                                                            |
-| Infra config                                            | `.k8s-adapter/infrastructure.json` exists                                                       | written by `npx adapter-k8s init`; deploy fails without `containerRegistry`                                                               |
+| Requirement                                             | Check                                                                                           | Notes                                                                                                                                                              |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Node.js >= 20.16.0 on Node 20, or >= 22.3.0 on Node 22+ | `node --version`                                                                                | `engines` requirement for build/CLI hosts; host-side cache paths use `process.getBuiltinModule`                                                                    |
+| Node.js >= 24.12.0 for `emulate` and serving runtimes   | `node --version`                                                                                | pool/routing processes require scoped `(?i:...)` regexps and the V8 interpreter fix in 24.12.0 (enforced by a boot self-test); emitted images track `node:24-slim` |
+| kubectl in PATH                                         | `kubectl version --client`                                                                      | context must point at the target cluster                                                                                                                           |
+| Helm >= 3.2                                             | `helm version --short`                                                                          | deploy probes `--create-namespace` support and aborts on older Helm; Helm 3 = client-side upgrade, Helm 4 = server-side apply                                      |
+| Container runtime                                       | `docker`/`podman`/`nerdctl`                                                                     | probed in that order; force one with `ADAPTER_K8S_CONTAINER_CLI`                                                                                                   |
+| Adapter wired                                           | `NEXT_ADAPTER_PATH=@next-community/adapter-k8s` exported, or `adapterPath` set in `next.config` | wires the adapter into `next build`; without it the build emits no `.k8s-adapter` output and deploy fails with "Build metadata not found"                          |
+| Adapter config                                          | `adapter.config.mjs`/`.ts`/`.js` in the project root                                            | `init` scaffolds it; missing config falls back to defaults with a console note, while an existing config file that fails to load aborts the build                  |
+| Infra config                                            | `.k8s-adapter/infrastructure.json` exists                                                       | written by `npx adapter-k8s init`; deploy fails without `containerRegistry`                                                                                        |
 
 ## Quick Start
 
@@ -57,9 +58,9 @@ npx adapter-k8s tail              # color-coded logs from all workloads; for an 
 
 1. `→ Running next build...` then image build/push — images are pinned to registry `@sha256:` digests (registry-first; local podman digests are untrusted).
 2. `→ Running helm upgrade...` — from here the ext_proc edge MAY run the new build; pools still serve the old one.
-3. Readiness gates, in order: pool Deployment rollouts (`kubectl rollout status`, 600s each — these Deployments are created fresh per build, so their pods come up in parallel) → routing-service rollout (the one Deployment patched IN PLACE per build, so it surges serially: budget DERIVED per deploy from that tier's own live replica count x the chart's 285s surge cost — 600s floor, 1800s cap, and the failure message quotes the budget it used) → ext_proc registration Job complete (GKE) or `EnvoyExtensionPolicy accepted ✓` (generic) → composition-plan readiness → capacity warm-up (`→ Warming <hpa>...` temporarily lifts HPA bounds to match outgoing replicas) → `→ Verifying new pods are serving...` (per-pool ready count must match the outgoing build's live count, probed via `/readyz`, 2-minute budget).
+3. Readiness gates, in order: pool Deployment rollouts (`kubectl rollout status`, 600s each — these Deployments are created fresh per build, so their pods come up in parallel) → routing-service rollout (the one Deployment patched IN PLACE per build, so it surges serially: budget DERIVED per deploy from that tier's own live replica count x one surge step read off the live objects (285s on the GKE rollout profile, 160s on the default non-GKE one) — 600s floor, 1800s cap, and the failure message quotes the budget it used) → ext_proc registration Job complete (GKE) or `ext_proc EnvoyExtensionPolicy accepted ✓` (generic) → composition-plan readiness → capacity warm-up (`→ Warming <hpa>...` temporarily lifts HPA bounds to match outgoing replicas) → `→ Verifying new pods are serving...` (per-pool ready count must match the outgoing build's live count and never be below the new build's HPA `minReplicas`, probed via `/readyz`; up to 10 minutes, passing as soon as the pods are Ready).
 4. `→ Switching traffic to new build...` — the actual cutover: stable Service selectors patched to the new version label.
-5. Cleanup: `→ Previous build scaled to 0 (kept for rollback)`, old builds deleted, CDN invalidated.
+5. Cleanup: `→ Previous build scaled to 0 (kept for rollback)` (or `1` when `retention.enabled` is true), old builds deleted, CDN invalidated.
 6. `✓ Deploy complete (build: <id>)`.
 
 Any gate failure prints `Traffic was NOT switched — the previous build's pools are still serving`, restores the edge, and exits 1.
@@ -138,9 +139,13 @@ npx adapter-k8s emit --cutover job \
   --cutover-image ghcr.io/example/adapter-k8s-cutover@sha256:<digest> \
   --secrets sops \
   --previous-bundle ../cluster-repo/kubernetes/apps/<namespace>/<release>/app/bundle
+
+# Roll back a GitOps release safely (FORWARD bundle — never `git revert` the bundle PR):
+npx adapter-k8s emit --rollback-to <previousBuildId> \
+  --previous-bundle ../cluster-repo/kubernetes/apps/<namespace>/<release>/app/bundle
 ```
 
-Under `--cutover job` the bundle's stable Services render at the PREVIOUS build (sync is not cutover) and an in-cluster Job runs the same gate battery this skill describes, then promotes. `--cutover-image` must be digest-pinned (`name@sha256:<64 hex>`); `:latest` is refused. Under the default `--cutover none` the bundle is inert: you cut over yourself per the [CI/CD guide](../../docs/ci-cd.md). Split repos (app repo emits, cluster repo holds bundles) need `--previous-bundle <path>` — emit refuses rather than guessing that a missing prior bundle means a first deploy.
+Under `--cutover job` the bundle's stable Services render at the PREVIOUS build (sync is not cutover) and an in-cluster Job runs the same gate battery this skill describes, then promotes. `--cutover-image` must be digest-pinned (`name@sha256:<64 hex>`); `:latest` is refused. Under the default `--cutover none` the bundle is inert: you cut over yourself per the [CI/CD guide](../../docs/ci-cd.md). Split repos (app repo emits, cluster repo holds bundles) need `--previous-bundle <path>` — emit refuses rather than guessing that a missing prior bundle means a first deploy, and prints the exact `--first-deploy` command to run when bootstrapping a new release. By default `emit` always runs a fresh nonce-verified `next build`; pass `--skip-build` when an immediately preceding `next build` already built the exact target (keeps output/target/`BUILD_ID` checks).
 
 Build the cutover image before emit. Inspect the API server minor and node architecture; the
 Dockerfile intentionally has no kubectl default because Kubernetes supports kubectl only within
@@ -174,7 +179,10 @@ The non-negotiable pieces are:
 - reconcile `bundle/secrets` through a SOPS-enabled Flux `Kustomization` before the HelmRelease,
   and set its `spec.targetNamespace` to the app namespace (the Flux object's own namespace does
   not default namespace-less Secret manifests);
-- make the app repo's `.sops.yaml` creation rule cover `.k8s-adapter/gitops/secrets/*.sops.yaml`;
+- pass `--sops-age-recipient <age1...>` (repeatable) to encrypt directly without an app-repo
+  `.sops.yaml`, or make the app repo's `.sops.yaml` creation rule cover
+  `.k8s-adapter/gitops/secrets/*.sops.yaml` (`emit` runs a pre-build dry-run encryption so SOPS
+  misconfiguration fails before building);
 - leave Job waiting enabled and give the HelmRelease enough timeout for the sequential cutover
   gates. Budget pool rollouts, the routing rollout, provider registration, the sum of the
   composition-plan readiness deadlines, the capacity gate, and command overhead (see
@@ -203,7 +211,7 @@ See [references/failure-playbook.md](references/failure-playbook.md) for:
 ## Gotchas
 
 - **Wrong cluster**: deploy prompts `Type "yes" to confirm this kubectl context` when the context cannot be verified as the intended cluster. In CI pass `--yes` only after pinning the context. `rollback` gates on the same confirmation — an unpinned context makes it exit with "Rollback target access is not independently verifiable"; re-run with `--yes` after confirming the context.
-- **Release name drift**: commands resolve the release from `--release-name`, then `.k8s-adapter/infrastructure.json`, then the sanitized directory name. Running from a differently-named directory without the persisted file targets the wrong release.
+- **Release name drift**: commands resolve the release from `--release-name`, then a digest-verified local composition plan, then `.k8s-adapter/infrastructure.json`, then the sanitized directory name. Running from a differently-named directory without a verified plan or the persisted file targets the wrong release.
 - **Multi-target projects**: `ADAPTER_K8S_CONFIG=<variant>` selects `adapter.config.<variant>.mjs` + `.k8s-adapter/infrastructure.<variant>.json` + its own build output. Mixing a variant's flags with another's output is rejected by the target fingerprint.
 - **`/healthz` and `/readyz` are reserved** — an app route at either path fails the build; `/readyz` is the cutover gate.
 - **ARM nodes**: the platform DEFAULTS to `linux/amd64` regardless of the host or cluster — check first (`kubectl get nodes -o jsonpath='{.items[*].status.nodeInfo.architecture}'`) and set `ADAPTER_K8S_TARGET_PLATFORM=linux/arm64` for BOTH `next build` and `deploy` on arm64 nodes (Apple Silicon k3d/kind, Graviton, GKE T2A); the platform is baked into the artifact and a mismatch is rejected. The chart also stamps a `kubernetes.io/arch` node selector, so a wrong-platform build does not `exec format error` — pods sit **Pending** with `FailedScheduling: node(s) didn't match Pod's node affinity/selector` until the rollout gate times out.

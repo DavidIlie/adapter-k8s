@@ -70,6 +70,9 @@ const RETAINED: Record<string, string[]> = {
   "configmaps|app.kubernetes.io/name=my-app,app.kubernetes.io/managed-by=adapter-k8s": [
     "my-app-adapter-state",
   ],
+  "secrets|app.kubernetes.io/name=my-app,app.kubernetes.io/component=valkey-secret": [
+    "my-app-valkey",
+  ],
   "externalsecrets|app.kubernetes.io/name=my-app,app.kubernetes.io/component=external-secret": [
     "my-app-ihs-buildn",
   ],
@@ -89,13 +92,25 @@ function writeInfra(infra: Record<string, unknown> | null): void {
 
 /** A scripted cluster: label-selected listings answer from RETAINED, annotates succeed. */
 function scriptCluster(
-  overrides: { listFailsFor?: string; annotateFailsFor?: string; empty?: boolean } = {},
+  overrides: {
+    missingExternalSecrets?: boolean;
+    listFailsFor?: string;
+    annotateFailsFor?: string;
+    empty?: boolean;
+  } = {},
 ) {
   vi.mocked(execCapture).mockImplementation((async (_cmd: string, args: string[]) => {
     if (args[0] === "config") {
       return { exitCode: 0, stdout: "kind-some-other-cluster\n", stderr: "" };
     }
     if (args[0] === "get") {
+      if (args[1] === "externalsecrets" && overrides.missingExternalSecrets) {
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: 'error: the server doesn\'t have a resource type "externalsecrets"',
+        };
+      }
       const key = `${args[1]}|${args[args.indexOf("-l") + 1]}`;
       if (overrides.listFailsFor === args[1]) {
         return { exitCode: 1, stdout: "", stderr: "deployments is forbidden" };
@@ -165,6 +180,23 @@ describe("keepAtBirthAnnotationArgs", () => {
 });
 
 describe("runMigrate — annotating the retained set", () => {
+  it("continues when the optional External Secrets CRD is absent", async () => {
+    writeInfra(PINNED_INFRA);
+    scriptCluster({ missingExternalSecrets: true });
+    await expect(
+      runMigrate({ projectDir: tmpDir, releaseName: RELEASE, yes: true }),
+    ).resolves.toBeUndefined();
+    expect(
+      vi
+        .mocked(execCapture)
+        .mock.calls.some(([, args]) =>
+          args.includes(
+            "app.kubernetes.io/name=my-app,app.kubernetes.io/component=retained-build-inventory",
+          ),
+        ),
+    ).toBe(true);
+  });
+
   it("keeps dry-run cluster-free and prints selector-level sweeps", async () => {
     composition.value = {
       plan: {
@@ -256,6 +288,7 @@ describe("runMigrate — annotating the retained set", () => {
       "secrets/my-app-internal-buildn",
       "configmaps/my-app-routing-manifest-abc123",
       "configmaps/my-app-composition-plan-buildn",
+      "secrets/my-app-valkey",
       "externalsecrets/my-app-ihs-buildn",
       // ...and the kubectl-created state ConfigMap
       "configmaps/my-app-adapter-state",
@@ -287,7 +320,9 @@ describe("runMigrate — annotating the retained set", () => {
       "secrets -l app.kubernetes.io/name=my-app,app.kubernetes.io/component=internal-secret",
       "configmaps -l app.kubernetes.io/name=my-app,app.kubernetes.io/component=routing-manifest-snapshot",
       "configmaps -l app.kubernetes.io/name=my-app,app.kubernetes.io/component=composition-plan",
+      "secrets -l app.kubernetes.io/name=my-app,app.kubernetes.io/component=valkey-secret",
       "externalsecrets -l app.kubernetes.io/name=my-app,app.kubernetes.io/component=external-secret",
+      "configmaps -l app.kubernetes.io/name=my-app,app.kubernetes.io/component=retained-build-inventory",
       "configmaps -l app.kubernetes.io/name=my-app,app.kubernetes.io/managed-by=adapter-k8s",
     ]);
     // The stable active Services (no version label) are deliberately NOT swept: they ARE
@@ -320,7 +355,7 @@ describe("runMigrate — annotating the retained set", () => {
     const out = printed();
     expect(out).toContain("✓ deployments/my-app-ssr-buildm");
     expect(out).toContain("✓ configmaps/my-app-adapter-state");
-    expect(out).toContain("12 object(s) carry the keep-at-birth annotations");
+    expect(out).toContain("13 object(s) carry the keep-at-birth annotations");
     // ...and it names the annotations it applied, so the operator can verify by hand.
     for (const kv of keepAtBirthAnnotationArgs()) expect(out).toContain(kv);
   });

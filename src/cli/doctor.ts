@@ -1,11 +1,15 @@
 // src/cli/doctor.ts
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { resolve4, resolveCname } from "node:dns/promises";
 import path from "node:path";
 import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
 import { sanitizeForTerminal } from "./terminal.js";
 import { checkContainerRuntime } from "./container-runtime.js";
-import { resolveK8sNamespace, sanitizeK8sName } from "../emit/templates/utils.js";
+import {
+  forwardingRuleIpFilter,
+  resolveK8sNamespace,
+  sanitizeK8sName,
+} from "../emit/templates/utils.js";
 import {
   assertSafeInfrastructure,
   infrastructurePath,
@@ -21,6 +25,7 @@ import {
   preflightCompositionPlan,
 } from "./composition-plan.js";
 import { evaluateEnvoyGatewayPreflight } from "./envoy-gateway-preflight.js";
+import { evaluateSharedGatewayPolicies } from "./shared-gateway-preflight.js";
 
 // Name the file in parse errors — a bare SyntaxError from JSON.parse gives no clue
 // WHICH file is corrupt.
@@ -56,8 +61,15 @@ function printCheckResults(results: CheckResult[]): void {
         : result.status === "warn"
           ? "\x1b[33mWARN\x1b[0m"
           : "\x1b[31mFAIL\x1b[0m";
-    console.log(`  ${icon}  ${result.name}: ${result.message}`);
-    if (result.fix && result.status !== "pass") console.log(`         Fix: ${result.fix}`);
+    // L14 backstop: check messages routinely quote cluster-sourced text (object names, policy
+    // fields, controller messages). Each check sanitizes what it captures; doing it again at
+    // the one place everything is printed means a new check cannot forget.
+    console.log(
+      `  ${icon}  ${sanitizeForTerminal(result.name)}: ${sanitizeForTerminal(result.message)}`,
+    );
+    if (result.fix && result.status !== "pass") {
+      console.log(`         Fix: ${sanitizeForTerminal(result.fix)}`);
+    }
     if (result.status === "fail") fails++;
     if (result.status === "warn") warns++;
   }
@@ -85,6 +97,146 @@ async function checkTool(name: string, args: string[]): Promise<CheckResult> {
   // Command exists but may have failed — still "installed"
   const version = (result.stdout || result.stderr).trim().split("\n")[0] ?? "";
   return { name: `${name} installed`, status: "pass", message: version };
+}
+
+/**
+ * Is anything this release runs, or is about to run, pinned to a CPU architecture no node has?
+ *
+ * Each build publishes ONE platform (linux/amd64 unless ADAPTER_K8S_TARGET_PLATFORM says
+ * otherwise) and every pod it creates carries a matching `kubernetes.io/arch` nodeSelector.
+ * On a cluster with no such node — the usual case being an amd64 build on arm64 nodes — the
+ * pods sit Pending as "unschedulable" indefinitely, and nothing in that event mentions the
+ * build platform. This turns it into one line with the fix.
+ *
+ * Three sources, because the moment this matters is a deploy that has NOT succeeded:
+ *   1. The release's live Deployments (their own nodeSelector). A deploy that failed at the
+ *      rollout gate leaves the new build's Deployments in place with Pending pods, and commits
+ *      no state — so the recorded serving build is either absent (a first deploy) or still
+ *      the previous one, whose architecture was fine. Deploy state alone said nothing on the
+ *      first and PASS on the second.
+ *   2. The serving build's recorded platform (deploy state).
+ *   3. The local build's platform (build-metadata.json): what the NEXT deploy will pin to.
+ *      A mismatch there with nothing live is a prediction, so it is a warning.
+ *
+ * Nothing is reported when the nodes cannot be listed (namespace-scoped credentials are
+ * common) or when no source names an architecture: no finding is better than a guess.
+ */
+export async function checkNodeArchitecture(options: {
+  releaseName: string;
+  namespace: string;
+  /** `state.targetPlatforms[state.buildId]`, when a deploy has ever committed. */
+  servingPlatform?: string | undefined;
+  /** `targetPlatform` from the local build-metadata.json, when a build exists. */
+  localBuildPlatform?: string | undefined;
+}): Promise<CheckResult[]> {
+  const { releaseName, namespace } = options;
+  const architectureOf = (platform: string | undefined): string | undefined =>
+    /^linux\/([a-z0-9]{1,16})$/.exec(platform ?? "")?.[1];
+
+  const nodes = await execCapture(
+    "kubectl",
+    ["get", "nodes", "-o", 'jsonpath={range .items[*]}{.status.nodeInfo.architecture}{"\\n"}{end}'],
+    { timeoutMs: EXEC_TIMEOUTS.kubectl },
+  ).catch(() => null);
+  if (!nodes || nodes.exitCode !== 0) return [];
+  const counts = new Map<string, number>();
+  for (const line of nodes.stdout.split("\n")) {
+    const value = line.trim();
+    if (value) counts.set(value, (counts.get(value) ?? 0) + 1);
+  }
+  if (counts.size === 0) return [];
+  const summary = [...counts]
+    .map(([name, count]) => `${count} ${sanitizeForTerminal(name)}`)
+    .join(", ");
+
+  // Live Deployments that want pods: scaled above zero (a parked previous build asks for
+  // none) and pinned to an architecture. An unreadable replica count is treated as "wants
+  // pods" — the routing tier's count is HPA-owned and always present, so this is only ever
+  // a malformed line.
+  const liveByArchitecture = new Map<string, string[]>();
+  const deployments = await execCapture(
+    "kubectl",
+    [
+      "get",
+      "deployments",
+      "-n",
+      namespace,
+      "-l",
+      `app.kubernetes.io/name=${releaseName}`,
+      "-o",
+      'jsonpath={range .items[*]}{.metadata.name}|{.spec.replicas}|{.spec.template.spec.nodeSelector.kubernetes\\.io/arch}{"\\n"}{end}',
+    ],
+    { timeoutMs: EXEC_TIMEOUTS.kubectl },
+  ).catch(() => null);
+  if (deployments && deployments.exitCode === 0) {
+    for (const line of deployments.stdout.split("\n")) {
+      const [name, replicas, architecture] = line.trim().split("|");
+      if (!name || !architecture || !/^[a-z0-9]{1,16}$/.test(architecture)) continue;
+      if (replicas === "0") continue;
+      liveByArchitecture.set(architecture, [...(liveByArchitecture.get(architecture) ?? []), name]);
+    }
+  }
+  const serving = architectureOf(options.servingPlatform);
+  const local = architectureOf(options.localBuildPlatform);
+
+  const fixFor = (architecture: string): string => {
+    const present = [...counts.keys()].find((name) => name === "amd64" || name === "arm64");
+    return present
+      ? `Rebuild and redeploy for the cluster's architecture: ` +
+          `ADAPTER_K8S_TARGET_PLATFORM=linux/${present} npx adapter-k8s deploy`
+      : `Add linux/${architecture} nodes, or rebuild with ADAPTER_K8S_TARGET_PLATFORM set to an ` +
+          `architecture the cluster has`;
+  };
+
+  const results: CheckResult[] = [];
+  const failing = new Set<string>();
+  for (const architecture of new Set([
+    ...liveByArchitecture.keys(),
+    ...(serving ? [serving] : []),
+  ])) {
+    if (counts.has(architecture)) continue;
+    failing.add(architecture);
+    const names = liveByArchitecture.get(architecture) ?? [];
+    const shown = names.slice(0, 3).map(sanitizeForTerminal).join(", ");
+    const what =
+      names.length > 0
+        ? `${names.length} live Deployment(s) (${shown}${names.length > 3 ? ", …" : ""}) are`
+        : `The serving build is`;
+    results.push({
+      name: "Node architecture",
+      status: "fail",
+      message:
+        `${what} pinned to kubernetes.io/arch=${architecture}, but no node has that ` +
+        `architecture (nodes: ${summary}). Those pods stay Pending`,
+      fix: fixFor(architecture),
+    });
+  }
+  if (local && !counts.has(local) && !failing.has(local)) {
+    results.push({
+      name: "Node architecture",
+      status: "warn",
+      message:
+        `The local build targets linux/${local}, but no node has that architecture ` +
+        `(nodes: ${summary}). Deploying it would leave every new pod Pending`,
+      fix: fixFor(local),
+    });
+  }
+  if (results.length > 0) return results;
+  const known = [
+    ...new Set([
+      ...liveByArchitecture.keys(),
+      ...(serving ? [serving] : []),
+      ...(local ? [local] : []),
+    ]),
+  ];
+  if (known.length === 0) return [];
+  return [
+    {
+      name: "Node architecture",
+      status: "pass",
+      message: `Workloads and builds target ${known.map((a) => `linux/${a}`).join(", ")}; nodes: ${summary}`,
+    },
+  ];
 }
 
 // Per-host DNS/TLS checks shared by runDoctor and runDomainChecks.
@@ -253,6 +405,21 @@ export async function runDoctor(options: {
 
   // Ensure kubectl is pointing at the right cluster
   const infraPathForCtx = infrastructurePath(projectDir);
+  const infraData =
+    !localComposition && existsSync(infraPathForCtx)
+      ? readJsonFile<{
+          projectId?: string;
+          region?: string;
+          namespace?: string;
+          gcsBucket?: string;
+          containerRegistry?: string;
+          hosts?: string[];
+          host?: string;
+        }>(infraPathForCtx)
+      : null;
+  const isGkeTarget = localComposition
+    ? localComposition.plan.target.identity.kind === "gke-resource"
+    : Boolean(infraData?.projectId);
   if (localComposition) {
     namespace = localComposition.plan.metadata.namespace;
     try {
@@ -275,14 +442,11 @@ export async function runDoctor(options: {
         fix: "Restore target cluster access or rebuild for the intended cluster",
       });
     }
-  } else if (existsSync(infraPathForCtx)) {
-    const infraCtx = readJsonFile<{ projectId?: string; region?: string; namespace?: string }>(
-      infraPathForCtx,
-    );
+  } else if (infraData) {
     // S13: validate before these reach a gcloud/kubectl argv.
-    assertSafeInfrastructure(infraCtx);
-    namespace = resolveK8sNamespace(infraCtx.namespace);
-    if (infraCtx.projectId && infraCtx.region) {
+    assertSafeInfrastructure(infraData);
+    namespace = resolveK8sNamespace(infraData.namespace);
+    if (infraData.projectId && infraData.region) {
       const clusterName = `${releaseName}-cluster`;
       const credResult = await execCapture(
         "gcloud",
@@ -292,9 +456,9 @@ export async function runDoctor(options: {
           "get-credentials",
           clusterName,
           "--region",
-          infraCtx.region,
+          infraData.region,
           "--project",
-          infraCtx.projectId,
+          infraData.projectId,
           "--quiet",
         ],
         { timeoutMs: EXEC_TIMEOUTS.kubectl },
@@ -305,7 +469,7 @@ export async function runDoctor(options: {
           `Failed to connect to cluster "${clusterName}": ${sanitizeForTerminal(credResult.stderr.trim())}`,
         );
         console.error(
-          `Verify: gcloud container clusters get-credentials ${clusterName} --region ${infraCtx.region} --project ${infraCtx.projectId}`,
+          `Verify: gcloud container clusters get-credentials ${clusterName} --region ${infraData.region} --project ${infraData.projectId}`,
         );
         process.exit(1);
       }
@@ -322,7 +486,7 @@ export async function runDoctor(options: {
   }
 
   // --- Prerequisites ---
-  if (!localComposition) results.push(await checkTool("gcloud", ["--version"]));
+  if (isGkeTarget) results.push(await checkTool("gcloud", ["--version"]));
   results.push(await checkTool("kubectl", ["version", "--client", "-o", "yaml"]));
   results.push(await checkTool("helm", ["version", "--short"]));
   // S24: any of docker/podman/nerdctl works, so check for a usable runtime rather than
@@ -345,23 +509,63 @@ export async function runDoctor(options: {
       name: "infrastructure.json",
       status: "fail",
       message: "Not found",
-      fix: "Run `npx adapter-k8s init`",
+      fix: "For GKE, run `npx adapter-k8s init`. For an existing Kubernetes cluster, create .k8s-adapter/infrastructure.json with releaseName, namespace, and containerRegistry (see docs/targets.md).",
     });
   }
 
-  const configExists =
-    existsSync(path.join(projectDir, "adapter.config.mjs")) ||
-    existsSync(path.join(projectDir, "adapter.config.ts")) ||
-    existsSync(path.join(projectDir, "adapter.config.js"));
+  const supportedConfigExts = new Set(["mjs", "ts", "js"]);
+  const configVariant = process.env.ADAPTER_K8S_CONFIG?.trim();
+  const configSuffixes =
+    configVariant && /^[a-z0-9][-a-z0-9_]*$/i.test(configVariant)
+      ? [`.${configVariant}`, ""]
+      : [""];
+  let configFound: string | null = null;
+  let unsupportedConfig: string | null = null;
+  for (const s of configSuffixes) {
+    const supported = [`adapter.config${s}.mjs`, `adapter.config${s}.ts`, `adapter.config${s}.js`];
+    const match = supported.find((name) => existsSync(path.join(projectDir, name)));
+    if (match) {
+      configFound = match;
+      break;
+    }
+    const prefix = `adapter.config${s}.`;
+    try {
+      const bad = readdirSync(projectDir)
+        .sort()
+        .find((name) => {
+          if (!name.startsWith(prefix)) return false;
+          const ext = name.slice(prefix.length);
+          if (!/^[a-z0-9]+$/i.test(ext) || supportedConfigExts.has(ext.toLowerCase())) return false;
+          try {
+            return statSync(path.join(projectDir, name)).isFile();
+          } catch {
+            return false;
+          }
+        });
+      if (bad) {
+        unsupportedConfig = bad;
+        break;
+      }
+    } catch {
+      // Ignore unreadable directory here; other checks surface permission errors.
+    }
+  }
   results.push(
-    configExists
-      ? { name: "adapter.config", status: "pass", message: "Found" }
-      : {
-          name: "adapter.config",
-          status: "warn",
-          message: "Not found (will use defaults)",
-          fix: "Run `npx adapter-k8s init` to scaffold",
-        },
+    configFound
+      ? { name: "adapter.config", status: "pass", message: `Found (${configFound})` }
+      : unsupportedConfig
+        ? {
+            name: "adapter.config",
+            status: "fail",
+            message: `Unsupported config extension: ${unsupportedConfig}`,
+            fix: "Rename to adapter.config.mjs, adapter.config.ts, or adapter.config.js",
+          }
+        : {
+            name: "adapter.config",
+            status: "warn",
+            message: "Not found (will use defaults)",
+            fix: "Create adapter.config.mjs (or run `npx adapter-k8s init` for GKE)",
+          },
   );
 
   // Read state from cluster ConfigMap (works for CI/CD + local), fall back to local file
@@ -385,8 +589,7 @@ export async function runDoctor(options: {
       message: stateError.split("\n")[0]!,
       fix: "deploy refuses to run until this is repaired (it would otherwise look like a first deploy)",
     });
-  }
-  if (state) {
+  } else if (state) {
     // L14: both build ids come from the cluster-backed deploy state, whose validation
     // requires only a nonempty string, and the central result printer emits messages
     // verbatim — so a namespace actor able to edit the ConfigMap could forge health output.
@@ -406,15 +609,10 @@ export async function runDoctor(options: {
     results.push({ name: "Deploy state", status: "warn", message: "No deploys yet" });
   }
 
-  // --- GCP resources (only if infrastructure.json exists) ---
+  // --- GCP resources (only if infrastructure.json configures a GCP project) ---
   let projectId = "";
-  if (!localComposition && existsSync(infraPath)) {
-    const infra = readJsonFile<{
-      projectId?: string;
-      region?: string;
-      gcsBucket?: string;
-      containerRegistry?: string;
-    }>(infraPath);
+  if (!localComposition && infraData?.projectId) {
+    const infra = infraData;
     projectId = infra.projectId ?? "";
 
     // gcloud auth
@@ -576,6 +774,10 @@ export async function runDoctor(options: {
           // silent when the target doesn't use Envoy Gateway or no controller is
           // detectable.
           results.push(...(await evaluateEnvoyGatewayPreflight(snapshot.plan)));
+          // What an Envoy Gateway the app attaches to (often another team's) does to its
+          // requests: the escaped-slash setting the config can only attest on a shared
+          // gateway, and gateway-wide Zstd, which stalls streamed responses. Soft as well.
+          results.push(...(await evaluateSharedGatewayPolicies(snapshot.plan)));
           results.push(...(await evaluateCompositionPlanReadiness(snapshot.plan)));
           results.push(...(await evaluateCompositionPlanDiagnostics(snapshot.plan)));
         }
@@ -588,6 +790,35 @@ export async function runDoctor(options: {
         });
       }
     }
+
+    // A build is one platform, and every adapter-built pod is pinned to it by nodeSelector.
+    // Deliberately NOT gated on deploy state: the deploy this catches is one that failed
+    // before it could commit any.
+    let localBuildPlatform: string | undefined;
+    const localMetadataPath = path.join(
+      projectDir,
+      ".k8s-adapter",
+      outputDirName(),
+      "build-metadata.json",
+    );
+    if (existsSync(localMetadataPath)) {
+      try {
+        const platform = readJsonFile<{ targetPlatform?: unknown }>(
+          localMetadataPath,
+        ).targetPlatform;
+        if (typeof platform === "string") localBuildPlatform = platform;
+      } catch {
+        // Malformed metadata is another check's finding; this one just has one source fewer.
+      }
+    }
+    results.push(
+      ...(await checkNodeArchitecture({
+        releaseName,
+        namespace,
+        servingPlatform: state?.buildId ? state.targetPlatforms?.[state.buildId] : undefined,
+        localBuildPlatform,
+      })),
+    );
 
     // CPU HPAs need the resource-metrics API. Kubernetes accepts an HPA object even when
     // metrics-server (or an equivalent metrics.k8s.io adapter) is absent; the release then looks
@@ -1285,7 +1516,13 @@ export async function runDoctor(options: {
             { timeoutMs: EXEC_TIMEOUTS.kubectl },
           )
         ).stdout.trim();
-        if (ipAddr) {
+        let ipFilter: string | undefined;
+        try {
+          ipFilter = ipAddr ? forwardingRuleIpFilter(ipAddr) : undefined;
+        } catch {
+          ipFilter = undefined; // not an address: frCount stays null → "cannot verify"
+        }
+        if (ipFilter) {
           const frList = await execCapture(
             "gcloud",
             [
@@ -1295,7 +1532,7 @@ export async function runDoctor(options: {
               "--project",
               projectId,
               "--filter",
-              `IPAddress=${ipAddr}`,
+              ipFilter,
               "--format=value(name)",
             ],
             { timeoutMs: EXEC_TIMEOUTS.kubectl },
@@ -1472,7 +1709,9 @@ export async function runDoctor(options: {
       name: "K8s cluster",
       status: "fail",
       message: "Cannot connect",
-      fix: "Run `gcloud container clusters get-credentials CLUSTER --region REGION --project PROJECT`",
+      fix: isGkeTarget
+        ? "Run `gcloud container clusters get-credentials CLUSTER --region REGION --project PROJECT`"
+        : "Configure kubeconfig / KUBECONFIG for your target cluster and verify `kubectl cluster-info`",
     });
   }
 

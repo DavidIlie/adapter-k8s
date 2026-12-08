@@ -41,7 +41,7 @@ The routing image bakes its own manifest at `BAKED_CONFIG_DIR` and refuses to se
 
 ## Middleware / ext_proc
 
-Test first: probe for an effect YOUR middleware produces (a header it sets, a rewrite, a redirect) — e.g. `curl -sI https://<host>/ | grep -i <your-middleware-header>`. The repo's e2e fixture stamps `x-mw-executed`; a user app has whatever its own middleware does. Effect present = middleware ran at the edge.
+Test first: probe for an effect YOUR middleware produces (a header it sets, a rewrite, a redirect) — e.g. `curl -sI https://<host>/ | grep -i <your-middleware-header>`. Effect present = middleware ran at the edge.
 
 **GKE (traffic extension).** Doctor branches:
 
@@ -101,7 +101,7 @@ Check in order:
 3. **VALKEY_URL reaching the pods?** The bundled handler falls back to the file-system cache silently when `VALKEY_URL` is absent. `kubectl exec` into a pool pod and check `env | grep VALKEY`. Managed Memorystore provisioning requires `projectId` in `infrastructure.json`; BYO uses `cache.url`.
 4. **Old adapter build.** Historical versions silently skipped cache-handler registration for edge-middleware apps and for missing bundles while `build-metadata.json` still claimed `cacheEnabled: true`. Rebuild on a current adapter version — the modern build throws instead of skipping.
 
-Cache AUTH warnings on deploy (`accepts UNAUTHENTICATED connections`) are a security posture issue, not a sharing failure — see `cache.memorystore.auth` in the shipped `dist/types.d.ts`.
+Cache AUTH warnings on deploy (`will accept UNAUTHENTICATED, unencrypted connections`) are a security posture issue, not a sharing failure — see `cache.memorystore.auth` in the shipped `dist/types.d.ts`.
 
 ## NetworkPolicy
 

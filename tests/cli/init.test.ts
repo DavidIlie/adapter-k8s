@@ -52,6 +52,33 @@ describe("buildInitGcloudCommands", () => {
     expect(ipCmd!.args).toContain("addresses");
   });
 
+  it("shares apex DNS authorization while giving apex and wildcard distinct map entries", () => {
+    const domain = `${"long".repeat(10)}.example.com`;
+    const commands = buildInitGcloudCommands({ ...VALID, hosts: [domain, `*.${domain}`] });
+    const auth = commands.filter(({ args }) => args[1] === "dns-authorizations");
+    expect(auth).toHaveLength(1);
+    expect(auth[0]!.args[3]!.length).toBeLessThanOrEqual(63);
+    const cert = commands.find(({ args }) => args[1] === "certificates")!;
+    expect(cert.args[cert.args.indexOf("--dns-authorizations") + 1]).toBe(auth[0]!.args[3]);
+    const entries = commands
+      .filter(({ args }) => args[2] === "entries")
+      .map(({ args }) => args[4]!);
+    expect(new Set(entries).size).toBe(2);
+    expect(entries.every((name) => name.length <= 63)).toBe(true);
+  });
+
+  it("binds a dedicated cutover cloud identity to the release namespace", () => {
+    const commands = buildInitGcloudCommands({ ...VALID, namespace: "tenant-a" });
+    const binding = commands.find(
+      ({ args }) =>
+        args.includes("roles/iam.workloadIdentityUser") &&
+        args.includes("serviceAccount:my-project.svc.id.goog[tenant-a/my-app-cutover-sa]"),
+    );
+    expect(binding?.args[3]).toMatch(
+      /^nextjs-cutover-[a-f0-9]{12}@my-project\.iam\.gserviceaccount\.com$/,
+    );
+  });
+
   it("includes IAM service account creation", () => {
     const commands = buildInitGcloudCommands({
       projectId: "my-project",
@@ -251,9 +278,9 @@ describe("S6: the deploy GSA is split from the CLI GSA", () => {
     );
   });
 
-  it("Workload-Identity-binds ONLY the deploy SA — no Pod can assume the CLI SA", () => {
+  it("Workload-Identity-binds the two Job identities and keeps the CLI identity outside Kubernetes", () => {
     const wi = commands.filter((c) => c.args.includes("roles/iam.workloadIdentityUser"));
-    expect(wi).toHaveLength(1);
+    expect(wi).toHaveLength(2);
     expect(wi[0]!.args).toContain(deployServiceAccountEmail("my-app", "my-project"));
     expect(wi[0]!.args.join(" ")).not.toContain("my-app-cli@");
   });
@@ -504,7 +531,11 @@ describe("runInit", () => {
   it("fails loudly when the custom role cannot be created (no admin-role fallback)", async () => {
     const execCapture = vi.spyOn(exec, "execCapture");
     mockScaffold();
-    execCapture.mockResolvedValue({ exitCode: 1, stdout: "", stderr: "PERMISSION_DENIED" });
+    execCapture.mockImplementation(async (_cmd, args) =>
+      args[0] === "--version"
+        ? { exitCode: 0, stdout: "Google Cloud SDK 500.0.0", stderr: "" }
+        : { exitCode: 1, stdout: "", stderr: "PERMISSION_DENIED" },
+    );
 
     await expect(runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 })).rejects.toThrow(
       /custom IAM role/,
@@ -536,7 +567,7 @@ describe("runInit", () => {
     expect(execCapture).not.toHaveBeenCalled();
   });
 
-  it("M4b: scaffolds .gitignore with .k8s-adapter/ and never duplicates it", async () => {
+  it("M4b: scaffolds .gitignore with .k8s-adapter/* (allowing gitops/) and never duplicates it", async () => {
     const execCapture = vi.spyOn(exec, "execCapture");
     mockScaffold();
     execCapture.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
@@ -544,12 +575,14 @@ describe("runInit", () => {
     await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
     const gitignorePath = path.join(tmpDir, ".gitignore");
     expect(existsSync(gitignorePath)).toBe(true);
-    expect(readFileSync(gitignorePath, "utf-8")).toContain(".k8s-adapter/");
+    expect(readFileSync(gitignorePath, "utf-8")).toBe(
+      ".k8s-adapter/*\n!.k8s-adapter/gitops/\n!.k8s-adapter/gitops.*/\n",
+    );
 
-    // Second run: line must not be duplicated.
+    // Second run: lines must not be duplicated.
     await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
     const content = readFileSync(gitignorePath, "utf-8");
-    const occurrences = content.split("\n").filter((l) => l.trim() === ".k8s-adapter/").length;
+    const occurrences = content.split("\n").filter((l) => l.trim() === ".k8s-adapter/*").length;
     expect(occurrences).toBe(1);
   });
 
@@ -561,7 +594,9 @@ describe("runInit", () => {
     writeFileSync(path.join(tmpDir, ".gitignore"), "node_modules"); // no trailing newline
     await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
     const content = readFileSync(path.join(tmpDir, ".gitignore"), "utf-8");
-    expect(content).toBe("node_modules\n.k8s-adapter/\n");
+    expect(content).toBe(
+      "node_modules\n.k8s-adapter/*\n!.k8s-adapter/gitops/\n!.k8s-adapter/gitops.*/\n",
+    );
   });
 
   it("dry-run prints the role commands without executing them", async () => {
@@ -667,5 +702,29 @@ describe("runInit", () => {
     const warned = warnSpy.mock.calls.map((c) => String(c[0])).join("\n");
     expect(warned).toContain("project number");
     expect(warned).toContain("ImagePullBackOff");
+  });
+
+  it("fails with a clear install hint when gcloud is not on PATH", async () => {
+    const execCapture = vi.spyOn(exec, "execCapture");
+    const enoent = Object.assign(new Error("spawn gcloud ENOENT"), { code: "ENOENT" });
+    execCapture.mockRejectedValue(enoent);
+
+    await expect(runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 })).rejects.toThrow(
+      /`gcloud` CLI not found on PATH.*Install it.*existing non-GKE Kubernetes cluster/s,
+    );
+    expect(execCapture).toHaveBeenCalledWith("gcloud", ["--version"], expect.any(Object));
+  });
+
+  it("fails clearly when gcloud --version exits non-zero", async () => {
+    const execCapture = vi.spyOn(exec, "execCapture");
+    execCapture.mockResolvedValue({
+      exitCode: 1,
+      stdout: "",
+      stderr: "broken python runtime",
+    });
+
+    await expect(runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 })).rejects.toThrow(
+      /`gcloud --version` failed \(exit 1\): broken python runtime/,
+    );
   });
 });

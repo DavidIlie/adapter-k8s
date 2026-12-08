@@ -147,7 +147,14 @@ export async function runTail(options: {
 
     child.stderr?.on("data", (data: Buffer) => {
       for (const line of data.toString().split("\n")) {
-        if (!line || line.includes("is waiting to start")) continue;
+        // "Defaulted container …" is kubectl's own notice for a multi-container pod with no
+        // default-container annotation (pods rendered before the chart set one). Not an error.
+        if (
+          !line ||
+          line.includes("is waiting to start") ||
+          line.startsWith("Defaulted container ")
+        )
+          continue;
         // L14: log lines are cluster-sourced — strip terminal control characters.
         const clean = sanitizeForTerminal(line);
         process.stderr.write(

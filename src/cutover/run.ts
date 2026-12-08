@@ -1,3 +1,4 @@
+import { edgeFailurePolicy } from "./edge-policy.js";
 import { prepareRetention } from "./retention.js";
 import { protectRetentionBuild } from "./retention-expiry.js";
 // src/cutover/run.ts
@@ -14,8 +15,10 @@ import { waitForCompositionPlanReadiness } from "../cli/composition-plan.js";
 import {
   assertSafeBuildId,
   assertSafeImageRegistry,
+  assertSafeTargetMemory,
   sanitizeK8sName,
 } from "../emit/templates/utils.js";
+import { resolveHpaBehavior } from "../emit/templates/hpa.js";
 import { routeExtJobName } from "../emit/templates/route-ext-update-job.js";
 import type { TargetPlatform } from "../target-platform.js";
 import { sanitizeForTerminal } from "../cli/terminal.js";
@@ -46,6 +49,7 @@ import {
 import { revertRoutingServiceToBuild } from "./edge.js";
 import {
   CutoverExitError,
+  CutoverStateCommitError,
   type CutoverDeps,
   type CutoverInputs,
   type RevertInputs,
@@ -98,6 +102,7 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
     safeBuildId,
     previousBuildId,
     poolRolloutWait: poolRolloutWaitBudget(),
+    allowExecDiagnostics: stateStore !== "cluster-only",
     deps,
   };
 
@@ -109,7 +114,7 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
     throw error;
   }
   // D1. Wait for the new build's pool Deployments to be ready (7a).
-  await waitPoolRollouts(ctx);
+  await waitPoolRollouts(ctx, pools, stateStore === "cluster-only");
 
   // D2. Verify the routing service (ext_proc edge) actually rolls out (7a-bis).
   if (inputs.hasRoutingTier) await waitRoutingRollout(ctx);
@@ -122,14 +127,17 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
   }
 
   // D4-D5. The SAME boundary, for providers that register ext_proc in-cluster.
-  if (inputs.hasEnvoyExtensionPolicy) {
+  if (inputs.hasEnvoyExtensionPolicy && !compositionSnapshot) {
     await waitPolicyAccepted(ctx);
   }
 
   if (compositionSnapshot) {
     console.log("  → Verifying composition-plan readiness...");
     try {
-      await waitForCompositionPlanReadiness(compositionSnapshot.plan);
+      await waitForCompositionPlanReadiness(
+        compositionSnapshot.plan,
+        ...(stateStore === "cluster-only" ? [{ inCluster: true }] : []),
+      );
     } catch (error) {
       const edge = await deps.restoreEdgeToPreviousBuild();
       throw new Error(
@@ -218,7 +226,12 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
     namespace,
     safeBuildId,
     expectedCurrentBuildId: previousBuildId,
+    allowCommittedSelectors: stateStore === "cluster-only",
     pools,
+    previousPools,
+    ...(inputs.authorizedPreviousPools !== undefined
+      ? { authorizedPreviousPools: inputs.authorizedPreviousPools }
+      : {}),
     hasPortableOrigin,
     defaultPool,
     deps,
@@ -344,7 +357,7 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
         : `  The new build IS serving, but the cluster ConfigMap was not updated. Restore\n` +
             `  connectivity and re-run so cluster/local state agree before the next deploy.\n`,
     );
-    throw new CutoverExitError(1);
+    throw new CutoverStateCommitError(1);
   }
 
   // E3 (7d-bis). N67: the cutover is durable and the new build is taking 100% of traffic at
@@ -365,6 +378,7 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
     try {
       await invalidateCdnBuildTag({
         projectId: inputs.projectId,
+        ...(stateStore === "cluster-only" ? { inCluster: true } : {}),
         releaseName,
         outputDir: inputs.outputDir,
         buildId: previousBuildId ?? undefined,
@@ -409,6 +423,7 @@ export async function runCutover(inputs: CutoverInputs, deps: CutoverDeps): Prom
     previousPools,
     hasPortableOrigin,
     hasHealthCheckPolicy,
+    hasExternalSecrets: inputs.hasExternalSecrets ?? stateStore !== "cluster-only",
   });
 }
 
@@ -516,6 +531,60 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
         ],
         { timeoutMs: EXEC_TIMEOUTS.kubectl },
       );
+      // `kubectl autoscale` creates a CPU-only HPA with no spec.behavior. Patch the recreated
+      // HPA immediately (rollback RBAC already grants `patch` on target HPAs) so behavior
+      // defaults/overrides and optional targetMemory survive rollback without waiting for the
+      // next `helm upgrade`.
+      const hpaSpecPatch: Record<string, unknown> = {
+        behavior: resolveHpaBehavior(
+          scaling.behavior,
+          `pool "${previousDeploy.pool}" scaling.behavior`,
+        ),
+      };
+      if (scaling.targetMemory !== undefined) {
+        assertSafeTargetMemory(
+          scaling.targetMemory,
+          `pool "${previousDeploy.pool}" scaling.targetMemory`,
+        );
+        hpaSpecPatch.metrics = [
+          {
+            type: "Resource",
+            resource: {
+              name: "cpu",
+              target: { type: "Utilization", averageUtilization: scaling.targetCPU },
+            },
+          },
+          {
+            type: "Resource",
+            resource: {
+              name: "memory",
+              target: { type: "Utilization", averageUtilization: scaling.targetMemory },
+            },
+          },
+        ];
+      }
+      const restore = await execCapture(
+        "kubectl",
+        [
+          "patch",
+          "hpa",
+          hpaName,
+          "-n",
+          namespace,
+          "--type=merge",
+          "--field-manager=helm",
+          "-p",
+          JSON.stringify({ spec: hpaSpecPatch }),
+        ],
+        { timeoutMs: EXEC_TIMEOUTS.kubectl },
+      );
+      if (restore.exitCode !== 0) {
+        console.warn(
+          `  ! Could not restore HPA behavior/metrics on ${hpaName}: ` +
+            `${sanitizeForTerminal(restore.stderr.trim()) || `exit ${restore.exitCode}`} — ` +
+            `the recreated HPA keeps CPU-only upstream defaults until the next helm upgrade.`,
+        );
+      }
     } else {
       const widen = await execCapture(
         "kubectl",
@@ -546,15 +615,29 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
 
   // 2. Wait for every previous pool's pods to be ready
   console.log(`  → Waiting for previous build pods to be ready...`);
+  const rollbackPoolWait = poolRolloutWaitBudget();
   for (const previousDeploy of previousDeploys) {
+    // The same budget deploy's D1 gate waits, for the same shape: these Deployments were just
+    // scaled up from 0 (or one standby), so their pods boot from scratch. This was a
+    // hardcoded 120s — the number D1 replaced for being "arithmetically impossible against
+    // the chart's parameters" (one pod is allowed 150s of startup alone) — so a rollback
+    // during an incident aborted on a slow image pull or a node scale-up and needed a re-run.
     await execOrThrow(
       "kubectl",
-      ["rollout", "status", `deployment/${previousDeploy.name}`, "-n", namespace, "--timeout=120s"],
-      { timeoutMs: EXEC_TIMEOUTS.rollout },
+      [
+        "rollout",
+        "status",
+        `deployment/${previousDeploy.name}`,
+        "-n",
+        namespace,
+        rollbackPoolWait.arg,
+      ],
+      { timeoutMs: rollbackPoolWait.execTimeoutMs },
     );
   }
 
-  // 3. Prove the previous build is actually SERVING before cutting traffic (gates.ts).
+  // 3. Prove every expected pod of the previous build is Ready and serving in its
+  // versioned Service EndpointSlices before cutting traffic (gates.ts, Invariant 3).
   const safePreviousBuild = sanitizeK8sName(previousBuildId);
   await waitPreviousBuildServing({
     releaseName,
@@ -562,10 +645,16 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
     previousBuildId,
     safePreviousBuild,
     previousDeploys,
+    expectedReplicasByPool: new Map(
+      [...capacityByPool.entries()].map(([pool, plan]) => [pool, plan.replicas]),
+    ),
   });
   if (targetComposition) {
     console.log("  → Verifying rollback target composition readiness...");
-    await waitForCompositionPlanReadiness(targetComposition.plan);
+    await waitForCompositionPlanReadiness(
+      targetComposition.plan,
+      ...(inputs.stateStore === "cluster-only" ? [{ inCluster: true }] : []),
+    );
   }
 
   // 3.5 (N70). Snapshot every selector that will change, before the edge is reverted.
@@ -582,7 +671,10 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
   // target is warming, so re-read at the final read-only point before changing the routing edge.
   // The later writeState generation check is too late: by then both edge and Service selectors
   // have already moved.
-  const latestState = await readState(projectDir, releaseName, { namespace });
+  const latestState = await readState(projectDir, releaseName, {
+    namespace,
+    ...(inputs.stateStore === "cluster-only" ? { clusterOnly: true } : {}),
+  });
   if (
     !latestState ||
     latestState.buildId !== currentBuildId ||
@@ -610,11 +702,19 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
   // middleware/manifest never trails the pools by more than one step.
   assertSafeBuildId(previousBuildId);
   if (registry) assertSafeImageRegistry(registry);
+  const failurePolicy = edgeFailurePolicy(
+    inputs.targetComposition?.plan,
+    releaseName,
+    inputs.projectId,
+    inputs.hasRouteExtJob === true,
+    inputs.hasEnvoyExtensionPolicy === true,
+  );
   await revertRoutingServiceToBuild({
     releaseName,
     namespace,
     targetBuildId: previousBuildId,
     registry,
+    ...(failurePolicy ? { failurePolicy } : {}),
     targetImageDigest: state.routingImageDigests?.[previousBuildId],
     targetPlatform: state.targetPlatforms?.[previousBuildId],
   });
@@ -627,6 +727,7 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
     currentBuildId,
     previousBuildId,
     safePreviousBuild,
+    ...(failurePolicy ? { failurePolicy } : {}),
     plan,
     state,
     registry,
@@ -648,67 +749,73 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
     // generation/updatedAt belong to writeState, and readinessPathSupported is the one
     // deliberate exception: it describes the build that is NOW serving, so rolling back to an
     // older build must conservatively clear it (see below).
-    const { generation, updatedAt, readinessPathSupported, ...durableState } = state;
+    const { generation, updatedAt, readinessPathSupported, failedPromotions, ...durableState } =
+      state;
     void updatedAt;
     void readinessPathSupported;
-    await writeState(
-      projectDir,
-      {
-        ...durableState,
-        buildId: previousBuildId,
-        previousBuildId: currentBuildId,
-        poolTopologies: {
-          [previousBuildId]: [...poolNames],
-          [currentBuildId]: [...currentPoolNames],
-        },
-        ...(state.defaultPools
-          ? {
-              defaultPools: Object.fromEntries(
-                Object.entries(state.defaultPools).filter(([build]) =>
-                  [currentBuildId, previousBuildId].includes(build),
-                ),
-              ),
-            }
-          : {}),
-        // The pointer swap keeps these same two build artifacts in play. Prune any stale
-        // provenance while preserving the exact platform recorded for both directions.
-        ...(state.targetPlatforms
-          ? {
-              targetPlatforms: Object.fromEntries(
-                Object.entries(state.targetPlatforms).filter(([build]) =>
-                  [currentBuildId, previousBuildId].includes(build),
-                ),
-              ),
-            }
-          : {}),
-        // `readinessPathSupported` is deliberately NOT carried forward. It means "the build
-        // now serving answers /readyz", and after a rollback the serving build is an OLDER
-        // one that may predate it — so dropping it is the conservative answer, and the next
-        // deploy keeps the load balancer on /healthz for one cycle before flipping. OBSERVED
-        // on the live cluster: deploy set it, a rollback cleared it, and the following deploy
-        // therefore probed /healthz again — correct, and self-healing one cycle later. Do not
-        // "fix" this by preserving it: that would point the load balancer at /readyz on a
-        // build that may not serve it, which is the outage this migration exists to avoid.
-        // N69: the generation this write is based on — writeState treats it as a floor, so
-        // the local file stays provably newer than the cluster ConfigMap even when the
-        // pre-write cluster read fails. Rollback used to omit it (deploy did not): in a
-        // fresh CI checkout there is no local state.json to carry the generation forward,
-        // so a post-cutover cluster outage stamped local generation 1 while the stale
-        // cluster record sat at N — and readState prefers the higher generation, so the
-        // next operation re-drained the build this rollback had just switched TO.
-        basedOnGeneration: generation ?? null,
+    const remainingFailedPromotions = failedPromotions?.filter((b) => b !== previousBuildId);
+    const statePayload = {
+      ...durableState,
+      ...(remainingFailedPromotions && remainingFailedPromotions.length > 0
+        ? { failedPromotions: remainingFailedPromotions }
+        : {}),
+      buildId: previousBuildId,
+      previousBuildId: currentBuildId,
+      poolTopologies: {
+        [previousBuildId]: [...poolNames],
+        [currentBuildId]: [...currentPoolNames],
       },
-      releaseName,
-      namespace,
-    );
+      ...(state.defaultPools
+        ? {
+            defaultPools: Object.fromEntries(
+              Object.entries(state.defaultPools).filter(([build]) =>
+                [currentBuildId, previousBuildId].includes(build),
+              ),
+            ),
+          }
+        : {}),
+      // The pointer swap keeps these same two build artifacts in play. Prune any stale
+      // provenance while preserving the exact platform recorded for both directions.
+      ...(state.targetPlatforms
+        ? {
+            targetPlatforms: Object.fromEntries(
+              Object.entries(state.targetPlatforms).filter(([build]) =>
+                [currentBuildId, previousBuildId].includes(build),
+              ),
+            ),
+          }
+        : {}),
+      // `readinessPathSupported` is deliberately NOT carried forward. It means "the build
+      // now serving answers /readyz", and after a rollback the serving build is an OLDER
+      // one that may predate it — so dropping it is the conservative answer, and the next
+      // deploy keeps the load balancer on /healthz for one cycle before flipping. OBSERVED
+      // on the live cluster: deploy set it, a rollback cleared it, and the following deploy
+      // therefore probed /healthz again — correct, and self-healing one cycle later. Do not
+      // "fix" this by preserving it: that would point the load balancer at /readyz on a
+      // build that may not serve it, which is the outage this migration exists to avoid.
+      // N69: the generation this write is based on — writeState treats it as a floor, so
+      // the local file stays provably newer than the cluster ConfigMap even when the
+      // pre-write cluster read fails. Rollback used to omit it (deploy did not): in a
+      // fresh CI checkout there is no local state.json to carry the generation forward,
+      // so a post-cutover cluster outage stamped local generation 1 while the stale
+      // cluster record sat at N — and readState prefers the higher generation, so the
+      // next operation re-drained the build this rollback had just switched TO.
+      basedOnGeneration: generation ?? null,
+    };
+    if (inputs.stateStore === "cluster-only") {
+      await writeState(projectDir, statePayload, releaseName, namespace, { clusterOnly: true });
+    } else {
+      await writeState(projectDir, statePayload, releaseName, namespace);
+    }
   } catch (err) {
     console.error(`\n  Rollback traffic switch succeeded, but persisting state failed:`);
     console.error(`  ${err instanceof Error ? err.message : String(err)}`);
     console.error(
-      `  The local state file was updated but the cluster ConfigMap was not. Restore cluster`,
-    );
-    console.error(
-      `  connectivity and re-run so cluster/local state agree before the next deploy or rollback.\n`,
+      inputs.stateStore === "cluster-only"
+        ? `  The rolled-back build IS serving, but the cluster ConfigMap was not updated. Re-run the\n` +
+            `  cutover Job (it re-reads the cluster) so state agrees before the next promotion.\n`
+        : `  The local state file was updated but the cluster ConfigMap was not. Restore cluster\n` +
+            `  connectivity and re-run so cluster/local state agree before the next deploy or rollback.\n`,
     );
     throw new CutoverExitError(1);
   }
@@ -723,6 +830,7 @@ export async function runRevert(inputs: RevertInputs): Promise<void> {
       if (inputs.projectId) {
         await invalidateCdnBuildTag({
           projectId: inputs.projectId,
+          ...(inputs.stateStore === "cluster-only" ? { inCluster: true } : {}),
           releaseName,
           outputDir: inputs.outputDir,
           buildId: currentBuildId,

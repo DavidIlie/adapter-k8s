@@ -1,6 +1,6 @@
 // tests/cli/parse-args.test.ts
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { parseArgs, resolveCliReleaseName } from "../../src/cli/index.js";
+import { initRequirementsMessage, parseArgs, resolveCliReleaseName } from "../../src/cli/index.js";
 
 const argv = (...args: string[]) => ["node", "adapter-k8s", ...args];
 
@@ -20,9 +20,15 @@ describe("parseArgs", () => {
     // Regression: `--dry-run foo` used to store "foo" as the flag's value, and since
     // consumers check `flags["dry-run"] === true`, the stray positional silently
     // DISABLED dry-run — the dangerous direction for destroy/deploy.
-    const { flags } = parseArgs(argv("destroy", "--dry-run", "foo"));
+    // The stray positional is now an error in its own right, so the command never runs at
+    // all: neither as a dry run by luck nor for real.
+    expect(() => parseArgs(argv("destroy", "--dry-run", "foo"))).toThrow(
+      /Unexpected argument "foo"/,
+    );
+    // And a boolean flag followed by another flag still parses both.
+    const { flags } = parseArgs(argv("destroy", "--dry-run", "--yes"));
     expect(flags["dry-run"]).toBe(true);
-    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('"foo"'));
+    expect(flags["yes"]).toBe(true);
   });
 
   it("supports the --flag=value form", () => {
@@ -71,7 +77,7 @@ describe("parseArgs", () => {
     expect(flags["standard"]).toBe(true);
   });
 
-  it("recognizes the emit flags (GitOps PR1)", () => {
+  it("recognizes the emit flags", () => {
     const { command, flags } = parseArgs(
       argv("emit", "--first-deploy", "--secrets", "external", "--skip-push"),
     );
@@ -119,25 +125,72 @@ describe("parseArgs", () => {
     expect(() => parseArgs(argv("emit", "--cutover-image"))).toThrow(/requires a value/);
   });
 
-  it("boolean flags reject an inline value with a warning but stay enabled", () => {
-    // `--dry-run=false` must NOT disable dry-run — failing safe beats guessing intent.
-    const { flags } = parseArgs(argv("destroy", "--dry-run=false"));
-    expect(flags["dry-run"]).toBe(true);
-    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining("boolean flag"));
+  it("parses repeatable --sops-age-recipient in both space and equals forms", () => {
+    const r1 = "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+    const r2 = "age1pppppppppppppppppppppppppppppppppppppppppppppppppppppppppp";
+    const { flags } = parseArgs(
+      argv("emit", "--secrets", "sops", "--sops-age-recipient", r1, `--sops-age-recipient=${r2}`),
+    );
+    expect(flags["sops-age-recipient"]).toEqual([r1, r2]);
+    expect(() => parseArgs(argv("emit", "--sops-age-recipient"))).toThrow(/requires a value/);
+    expect(() => parseArgs(argv("emit", "--sops-age-recipient="))).toThrow(/non-empty value/);
   });
 
-  it("warns on unknown flags and does not record or consume anything for them", () => {
-    const { flags } = parseArgs(argv("deploy", "--frobnicate", "extra"));
-    expect(flags["frobnicate"]).toBeUndefined();
-    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining("unknown flag --frobnicate"));
-    // The following arg is NOT consumed as the unknown flag's value.
-    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('"extra"'));
+  it("boolean flags refuse an inline value instead of guessing what it meant", () => {
+    // `--yes=false` used to warn and then SET the flag: the opposite of what was typed, on
+    // the flag that confirms an unpinned kubectl context. `--dry-run=false` stayed a dry run
+    // by the same accident. Neither is a decision the parser should make.
+    expect(() => parseArgs(argv("deploy", "--yes=false"))).toThrow(
+      /Flag --yes is a boolean and takes no value \(got "=false"\)\..*Nothing was run/,
+    );
+    expect(() => parseArgs(argv("destroy", "--dry-run=false"))).toThrow(
+      /Flag --dry-run is a boolean and takes no value/,
+    );
+    expect(() => parseArgs(argv("destroy", "--dry-run=true"))).toThrow(/takes no value/);
+    expect(() => parseArgs(argv("destroy", "--dry-run="))).toThrow(/takes no value/);
+    expect(parseArgs(argv("destroy", "--dry-run")).flags["dry-run"]).toBe(true);
   });
 
-  it("warns on unknown short flags", () => {
-    const { flags } = parseArgs(argv("destroy", "-z"));
-    expect(flags["z"]).toBeUndefined();
-    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining("unknown flag -z"));
+  it("refuses an unknown flag instead of warning and running the command", () => {
+    // `deploy --dryrun` used to print one warning line and then run a REAL deploy; with
+    // destroy it was a real teardown. A mistyped safety flag must stop everything.
+    expect(() => parseArgs(argv("deploy", "--dryrun"))).toThrow(
+      /Unknown flag --dryrun\. Did you mean --dry-run\? Nothing was run/,
+    );
+    expect(() => parseArgs(argv("destroy", "--dry_run"))).toThrow(/Did you mean --dry-run\?/);
+    expect(() => parseArgs(argv("deploy", "--skip-cleaup"))).toThrow(
+      /Did you mean --skip-cleanup\?/,
+    );
+    expect(() => parseArgs(argv("emit", "--previous-biuld=abc"))).toThrow(
+      /Unknown flag --previous-biuld\. Did you mean --previous-build\?/,
+    );
+    // Nothing close: no guess is better than a wrong one.
+    const far = (() => {
+      try {
+        parseArgs(argv("deploy", "--frobnicate"));
+        return "";
+      } catch (error) {
+        return (error as Error).message;
+      }
+    })();
+    expect(far).toMatch(/Unknown flag --frobnicate\. Nothing was run/);
+    expect(far).not.toContain("Did you mean");
+  });
+
+  it("refuses unknown short flags and stray positional arguments", () => {
+    expect(() => parseArgs(argv("destroy", "-z"))).toThrow(/Unknown flag -z\. Nothing was run/);
+    // `--dry-run false` reads as "dry run off" to the person typing it. The flag is boolean,
+    // so the value was dropped with a warning and the command ran for real... as a dry run,
+    // by luck. The stray value is now an error either way.
+    expect(() => parseArgs(argv("destroy", "--dry-run", "false"))).toThrow(
+      /Unexpected argument "false": commands take flags only/,
+    );
+    expect(() => parseArgs(argv("deploy", "production"))).toThrow(/Unexpected argument/);
+  });
+
+  it("still lets `help <command>` through", () => {
+    expect(parseArgs(argv("help", "deploy")).command).toBe("help");
+    expect(parseArgs(argv("deploy", "--help")).command).toBe("help");
   });
 
   it("value flags accept values that follow the = sign even when they start with -", () => {
@@ -185,5 +238,59 @@ describe("resolveCliReleaseName", () => {
         directoryDefault: "checkout-name",
       }),
     ).toBe("selected-release");
+  });
+});
+
+describe("initRequirementsMessage", () => {
+  it("tells someone with an existing cluster that they do not need init, and what to do", () => {
+    // `init` is the GKE provisioning command, but the quick start is an existing cluster. The
+    // old message ("--project-id and --host are required") read as a forgotten flag to exactly
+    // the people who should not be running init at all.
+    const message = initRequirementsMessage().join("\n");
+    expect(message).toContain("provisions Google Cloud infrastructure");
+    expect(message).toContain("--project-id my-project --host app.example.com");
+    expect(message).toContain("You do not need `init`");
+    expect(message).toContain("kubernetesCluster()");
+    expect(message).toContain(".k8s-adapter/infrastructure.json");
+    expect(message).toContain('"containerRegistry"');
+    expect(message).toContain("deploy --dry-run");
+    // The example it prints must be the documented minimum, as valid JSON.
+    const example = initRequirementsMessage().find((line) => line.trim().startsWith("{"))!;
+    expect(Object.keys(JSON.parse(example))).toEqual([
+      "containerRegistry",
+      "releaseName",
+      "namespace",
+    ]);
+  });
+});
+
+describe("parseArgs --rollback-to", () => {
+  it("parses --rollback-to as a value flag and rejects missing values", () => {
+    const parsed = parseArgs([
+      "node",
+      "cli",
+      "emit",
+      "--rollback-to",
+      "build1abc",
+      "--previous-bundle",
+      "../cluster/bundle",
+    ]);
+    expect(parsed.command).toBe("emit");
+    expect(parsed.flags["rollback-to"]).toBe("build1abc");
+    expect(parsed.flags["previous-bundle"]).toBe("../cluster/bundle");
+
+    expect(() => parseArgs(["node", "cli", "emit", "--rollback-to"])).toThrow(
+      /Flag --rollback-to requires a value/,
+    );
+
+    const withOverride = parseArgs([
+      "node",
+      "cli",
+      "emit",
+      "--rollback-to",
+      "build1abc",
+      "--allow-unverified-cutover-image",
+    ]);
+    expect(withOverride.flags["allow-unverified-cutover-image"]).toBe(true);
   });
 });

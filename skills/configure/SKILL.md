@@ -93,11 +93,15 @@ When the user asks to prepare the application as the first half of a two-PR GitO
 
 1. The adapter dependency must be reproducible on another checkout. Never commit `npm link`, an
    absolute `file:/Users/...` dependency, or a tarball path that exists only on this machine. Use a
-   published/canary package or a stable package artifact URL. If none exists, validate locally but
-   report package distribution as the blocker to opening a mergeable PR.
+   published release, a committed repo-relative tarball (`"file:vendor/..."`, plus
+   `COPY vendor ./vendor` before install in any legacy Dockerfile), or a scoped GitHub Packages
+   publish consumed via an npm alias (`"@next-community/adapter-k8s": "npm:@<owner>/adapter-k8s@<version>"`).
+   If none is available, validate locally and report package distribution as the blocker to opening
+   a mergeable PR.
 2. Commit only application-owned files: package manifest + lockfile, adapter wiring,
    `adapter.config.*`, and an optional `.sops.yaml` rule containing public recipients. Keep
-   `.k8s-adapter/` ignored; it holds credentials, generated output, and local infrastructure state.
+   `.k8s-adapter/*` ignored (only `.k8s-adapter/gitops/` is unignored for GitOps bundles);
+   everything else in `.k8s-adapter/` holds credentials, generated output, and local state.
 3. Create the ignored `.k8s-adapter/infrastructure*.json` only for local validation. Put its
    non-secret handoff facts in the PR description: release name, namespace, registry, hostname,
    target platform, and config variant. Never print or commit the internal-secret key.
@@ -113,6 +117,6 @@ When the user asks to prepare the application as the first half of a two-PR GitO
 - **`.env` files never reach the containers** — supply runtime env via `env` / `envFrom` in the config (secret/configMap references preferred).
 - **`nodeCidrs`**: leave unset on fixed-size clusters; set it on any cluster that autoscales or replaces nodes, or new nodes' kubelets cannot probe pods. Shape for `kubernetesCluster()`: `network: { nodeCidrs: { kind: 'static', cidrs: ['10.0.0.0/16'] } }` (the bare-array form belongs to the legacy `provider.generic` block only).
 - **Cache off = per-replica ISR/PPR revalidation.** For shared revalidation set `cache: { enabled: true, provider: 'valkey' }`. `gkeCluster()` contributes managed Memorystore provisioning for both explicit and legacy GKE targets. Other targets require `cache.url` (`redis://`/`rediss://`) or their own managed-cache resource component.
-- **Multi-cluster projects**: use variants (`adapter.config.<name>.mjs` + `.k8s-adapter/infrastructure.<name>.json`, selected by `ADAPTER_K8S_CONFIG=<name>`) instead of editing one file back and forth. A variant must provide both files — there is no fallback.
+- **Multi-cluster projects**: use variants (`adapter.config.<name>.mjs` + `.k8s-adapter/infrastructure.<name>.json`, selected by `ADAPTER_K8S_CONFIG=<name>`) instead of editing one file back and forth. A variant must provide its own `infrastructure.<name>.json` (no fallback); provide `adapter.config.<name>.mjs` too whenever the targets differ.
 - **arm64 nodes need an explicit platform.** The image platform defaults to `linux/amd64` on every host (including Apple Silicon) and the chart stamps a matching `kubernetes.io/arch` node selector. If discovery showed `arm64` nodes, export `ADAPTER_K8S_TARGET_PLATFORM=linux/arm64` before `next build` AND `deploy` — otherwise pods sit Pending with `FailedScheduling` (not `exec format error`).
 - **`/healthz` and `/readyz` are reserved** — an app route or public file at either path fails the build.

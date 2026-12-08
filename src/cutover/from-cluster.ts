@@ -17,6 +17,7 @@
 // main (job-main.ts) maps thrown errors to exit codes.
 import { readFileSync } from "node:fs";
 import { EXEC_TIMEOUTS, execCapture } from "../cli/exec.js";
+import { sanitizeForTerminal } from "../cli/terminal.js";
 import { type AdapterState } from "../cli/state.js";
 import {
   assertSafeBuildId,
@@ -24,6 +25,7 @@ import {
   assertSafeNamespace,
   assertSafePoolName,
   assertSafeProjectId,
+  assertSafeGcpResourceName,
   assertSafeReleaseName,
   sanitizeK8sName,
 } from "../emit/templates/utils.js";
@@ -33,10 +35,22 @@ import type { EmitMetadata } from "../cli/emit.js";
 import type { CutoverInputs } from "./inputs.js";
 import type { LoadedCompositionPlan } from "../cli/composition-plan.js";
 
+export const MAX_SUPPORTED_JOB_EMIT_VERSION = 2;
+export const MAX_SUPPORTED_CUTOVER_CONTRACT_VERSION = 2;
+
+export interface JobEmitRollback {
+  fromBuildId: string;
+  toBuildId: string;
+  sequence: number;
+}
+
 /** The subset of EmitMetadata the Job consumes, after validation. */
 export interface JobEmitMetadata {
   buildId: string;
   previousBuildId: string | null;
+  previousDefaultPool?: string;
+  /** Outgoing pool topology recorded in the emitted bundle (matches the Job Role's extra Service names). */
+  previousPoolTopology?: string[];
   releaseName: string;
   namespace: string;
   registry: string;
@@ -46,11 +60,15 @@ export interface JobEmitMetadata {
   builtTargetPlatform: TargetPlatform;
   hasRouteExtJob: boolean;
   hasEnvoyExtensionPolicy: boolean;
+  trafficExtension?: { projectId: string; extensionName: string };
   cdnEnabled: boolean;
   hasPortableOrigin: boolean;
   hasRoutingTier: boolean;
   hasHealthCheckPolicy: boolean;
+  hasExternalSecrets: boolean;
   projectId: string | undefined;
+  /** Present when this bundle was emitted by `adapter-k8s emit --rollback-to <buildId>`. */
+  rollback?: JobEmitRollback;
 }
 
 /**
@@ -82,11 +100,41 @@ export function readJobEmitMetadata(metadataPath: string): JobEmitMetadata {
     );
   }
   const meta = parsed as Partial<EmitMetadata>;
+  if (
+    typeof meta.emitVersion !== "number" ||
+    !Number.isInteger(meta.emitVersion) ||
+    meta.emitVersion < 1 ||
+    meta.emitVersion > MAX_SUPPORTED_JOB_EMIT_VERSION
+  ) {
+    throw new Error(
+      `emit-metadata.json records unsupported emitVersion ${JSON.stringify(meta.emitVersion)} ` +
+        `(supported: 1..${MAX_SUPPORTED_JOB_EMIT_VERSION}) — upgrade the cutover Job image before promoting.`,
+    );
+  }
+  if (meta.cutoverContractVersion !== undefined) {
+    if (
+      typeof meta.cutoverContractVersion !== "number" ||
+      !Number.isInteger(meta.cutoverContractVersion) ||
+      meta.cutoverContractVersion < 1 ||
+      meta.cutoverContractVersion > MAX_SUPPORTED_CUTOVER_CONTRACT_VERSION
+    ) {
+      throw new Error(
+        `emit-metadata.json records unsupported cutoverContractVersion ` +
+          `${JSON.stringify(meta.cutoverContractVersion)} ` +
+          `(supported: 1..${MAX_SUPPORTED_CUTOVER_CONTRACT_VERSION}) — upgrade the cutover Job image.`,
+      );
+    }
+  }
   if (typeof meta.buildId !== "string" || !meta.buildId) {
     throw new Error(`emit-metadata.json has no buildId — refusing to promote.`);
   }
   assertSafeBuildId(meta.buildId);
   if (meta.previousBuildId != null) assertSafeBuildId(meta.previousBuildId);
+  const previousDefaultPool =
+    typeof meta.previousDefaultPool === "string" && meta.previousDefaultPool.length > 0
+      ? meta.previousDefaultPool
+      : undefined;
+  if (previousDefaultPool !== undefined) assertSafePoolName(previousDefaultPool);
   if (typeof meta.releaseName !== "string" || !meta.releaseName) {
     throw new Error(`emit-metadata.json has no releaseName — refusing to promote.`);
   }
@@ -142,9 +190,83 @@ export function readJobEmitMetadata(metadataPath: string): JobEmitMetadata {
         `cannot choose its namespaced cleanup permissions from a cluster-wide CRD probe.`,
     );
   }
+  if (meta.trafficExtension !== undefined) {
+    assertSafeProjectId(meta.trafficExtension?.projectId);
+    assertSafeGcpResourceName(meta.trafficExtension?.extensionName, "traffic extension name");
+  }
+  let rollback: JobEmitRollback | undefined;
+  if (meta.rollback !== undefined) {
+    if (!meta.rollback || typeof meta.rollback !== "object" || Array.isArray(meta.rollback)) {
+      throw new Error(`emit-metadata.json has invalid rollback block — refusing to promote.`);
+    }
+    const rb = meta.rollback as Partial<JobEmitRollback>;
+    if (typeof rb.fromBuildId !== "string" || !rb.fromBuildId) {
+      throw new Error(`emit-metadata.json rollback.fromBuildId is missing — refusing to promote.`);
+    }
+    if (typeof rb.toBuildId !== "string" || !rb.toBuildId) {
+      throw new Error(`emit-metadata.json rollback.toBuildId is missing — refusing to promote.`);
+    }
+    assertSafeBuildId(rb.fromBuildId);
+    assertSafeBuildId(rb.toBuildId);
+    if (!Number.isInteger(rb.sequence) || (rb.sequence as number) < 1) {
+      throw new Error(
+        `emit-metadata.json rollback.sequence must be a positive integer — refusing to promote.`,
+      );
+    }
+    if (meta.cutoverContractVersion === undefined || meta.cutoverContractVersion < 2) {
+      throw new Error(
+        `emit-metadata.json carries a rollback block without cutoverContractVersion >= 2 — ` +
+          `refusing to promote untrusted or unversioned rollback metadata.`,
+      );
+    }
+    if (rb.toBuildId !== meta.buildId) {
+      throw new Error(
+        `emit-metadata.json rollback.toBuildId (${JSON.stringify(rb.toBuildId)}) does not match ` +
+          `buildId (${JSON.stringify(meta.buildId)}) — refusing to promote.`,
+      );
+    }
+    if (rb.fromBuildId !== meta.previousBuildId) {
+      throw new Error(
+        `emit-metadata.json rollback.fromBuildId (${JSON.stringify(rb.fromBuildId)}) does not match ` +
+          `previousBuildId (${JSON.stringify(meta.previousBuildId ?? null)}) — refusing to promote.`,
+      );
+    }
+    if (rb.fromBuildId === meta.buildId) {
+      throw new Error(
+        `emit-metadata.json rollback.fromBuildId and toBuildId both name ` +
+          `${JSON.stringify(meta.buildId)} — refusing to promote.`,
+      );
+    }
+    rollback = {
+      fromBuildId: rb.fromBuildId,
+      toBuildId: rb.toBuildId,
+      sequence: rb.sequence as number,
+    };
+  }
+  let previousPoolTopology: string[] | undefined;
+  if (meta.previousPoolTopology !== undefined) {
+    if (
+      !Array.isArray(meta.previousPoolTopology) ||
+      meta.previousPoolTopology.some((p) => typeof p !== "string")
+    ) {
+      throw new Error(`emit-metadata.json has invalid previousPoolTopology — refusing to promote.`);
+    }
+    for (const p of meta.previousPoolTopology) assertSafePoolName(p);
+    previousPoolTopology = [...meta.previousPoolTopology];
+  }
   return {
+    ...(meta.trafficExtension
+      ? {
+          trafficExtension: {
+            projectId: meta.trafficExtension.projectId,
+            extensionName: meta.trafficExtension.extensionName,
+          },
+        }
+      : {}),
     buildId: meta.buildId,
     previousBuildId: meta.previousBuildId ?? null,
+    ...(previousDefaultPool !== undefined ? { previousDefaultPool } : {}),
+    ...(previousPoolTopology !== undefined ? { previousPoolTopology } : {}),
     releaseName: meta.releaseName,
     namespace: meta.namespace,
     registry: meta.registry,
@@ -158,8 +280,87 @@ export function readJobEmitMetadata(metadataPath: string): JobEmitMetadata {
     hasPortableOrigin: meta.hasPortableOrigin === true,
     hasRoutingTier: meta.hasRoutingTier,
     hasHealthCheckPolicy: meta.hasHealthCheckPolicy,
+    hasExternalSecrets: meta.secretsMode === "external",
     projectId: typeof meta.projectId === "string" && meta.projectId ? meta.projectId : undefined,
+    ...(rollback ? { rollback } : {}),
   };
+}
+
+export type LiveServiceSelectorResult =
+  | { status: "ok"; selector: Record<string, string> }
+  | { status: "missing" }
+  | { status: "error"; detail: string };
+
+/**
+ * Read a live Service's full `.spec.selector` map via `kubectl get service ... -o json`.
+ * Using `-o json` guarantees standard JSON across every kubectl version and exposes all
+ * three required selector labels (`app.kubernetes.io/name`, `app.kubernetes.io/component`,
+ * `app.kubernetes.io/version`) in one read.
+ */
+export async function readLiveServiceSelector(
+  svcName: string,
+  namespace: string,
+): Promise<LiveServiceSelectorResult> {
+  const read = await execCapture(
+    "kubectl",
+    ["get", "service", svcName, "-n", namespace, "--ignore-not-found", "-o", "json"],
+    { timeoutMs: EXEC_TIMEOUTS.kubectl },
+  );
+  if (read.exitCode !== 0) {
+    return {
+      status: "error",
+      detail: `kubectl exit ${read.exitCode}: ${sanitizeForTerminal(read.stderr.trim())}`,
+    };
+  }
+  const raw = read.stdout.trim();
+  if (!raw) return { status: "missing" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { status: "error", detail: "unparseable Service JSON" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { status: "error", detail: "non-object Service response" };
+  }
+  const rawSelector = (parsed as { spec?: { selector?: unknown } }).spec?.selector;
+  if (!rawSelector || typeof rawSelector !== "object" || Array.isArray(rawSelector)) {
+    return { status: "ok", selector: {} };
+  }
+  const selector: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawSelector as Record<string, unknown>)) {
+    if (typeof v === "string") selector[k] = v;
+  }
+  return { status: "ok", selector };
+}
+
+/**
+ * Verify full selector agreement across all three adapter-owned Service selector labels:
+ * `app.kubernetes.io/name`, `app.kubernetes.io/component` (must be non-empty and exact),
+ * and `app.kubernetes.io/version`. Returns `null` when all three match, else a mismatch summary.
+ */
+export function describeSelectorMismatch(
+  selector: Record<string, string>,
+  expected: { name: string; component: string; version: string },
+): string | null {
+  const actualName = selector["app.kubernetes.io/name"] ?? "";
+  const actualComponent = selector["app.kubernetes.io/component"] ?? "";
+  const actualVersion = selector["app.kubernetes.io/version"] ?? "";
+  const diffs: string[] = [];
+  if (actualName !== expected.name) {
+    diffs.push(`name=${JSON.stringify(actualName)} (expected ${JSON.stringify(expected.name)})`);
+  }
+  if (actualComponent !== expected.component) {
+    diffs.push(
+      `component=${JSON.stringify(actualComponent)} (expected ${JSON.stringify(expected.component)})`,
+    );
+  }
+  if (actualVersion !== expected.version) {
+    diffs.push(
+      `version=${JSON.stringify(actualVersion)} (expected ${JSON.stringify(expected.version)})`,
+    );
+  }
+  return diffs.length > 0 ? diffs.join(", ") : null;
 }
 
 /**
@@ -173,7 +374,9 @@ export function readJobEmitMetadata(metadataPath: string): JobEmitMetadata {
  * BOTH sources must agree: state alone can be stale-ahead (E2 committed, selector patch
  * of a crashed half-run — impossible in program order, but this check is cheap), and
  * selectors alone without the state commit mean the promotion is NOT durable and must
- * re-run. Selector read failures return false — the gate battery is the authority.
+ * re-run. Every stable Service (all pool Services plus `<release>-origin` when applicable)
+ * must match on ALL THREE selector labels (`name`, non-empty `component`, and `version`).
+ * Selector read failures return false — the gate battery is the authority.
  */
 export async function isAlreadyPromoted(opts: {
   releaseName: string;
@@ -181,28 +384,44 @@ export async function isAlreadyPromoted(opts: {
   buildId: string;
   pools: string[];
   state: AdapterState | null;
+  originDefaultPool?: string | undefined;
 }): Promise<boolean> {
-  const { releaseName, namespace, buildId, pools, state } = opts;
-  if (!state || state.buildId !== buildId) return false;
+  if (opts.state?.buildId !== opts.buildId) return false;
+  return liveSelectorsMatchBuild(opts);
+}
+
+/**
+ * Whether every stable Service already selects this build: each pool Service its own pool, and
+ * `<release>-origin` (when `originDefaultPool` is set) the default pool. All three selector
+ * labels must match — `name`, a non-empty exact `component`, and `version` — so a Service left
+ * pointing at another release or pool never reads as promoted. A read failure is `false`.
+ */
+export async function liveSelectorsMatchBuild(opts: {
+  releaseName: string;
+  namespace: string;
+  buildId: string;
+  pools: string[];
+  originDefaultPool?: string | undefined;
+}): Promise<boolean> {
+  const { releaseName, namespace, buildId, pools, originDefaultPool } = opts;
   const safeBuildId = sanitizeK8sName(buildId);
-  for (const pool of pools) {
-    const svcName = sanitizeK8sName(`${releaseName}-${pool}`);
-    const read = await execCapture(
-      "kubectl",
-      [
-        "get",
-        "service",
-        svcName,
-        "-n",
-        namespace,
-        "--ignore-not-found",
-        "-o",
-        "jsonpath={.spec.selector.app\\.kubernetes\\.io/version}",
-      ],
-      { timeoutMs: EXEC_TIMEOUTS.kubectl },
-    );
-    if (read.exitCode !== 0) return false;
-    if (read.stdout.trim() !== safeBuildId) return false;
+  const destinations = [
+    ...pools.map((pool) => ({ service: pool, component: pool })),
+    ...(originDefaultPool ? [{ service: "origin", component: originDefaultPool }] : []),
+  ];
+  for (const { service, component } of destinations) {
+    const svcName = sanitizeK8sName(`${releaseName}-${service}`);
+    const read = await readLiveServiceSelector(svcName, namespace);
+    if (read.status !== "ok") return false;
+    if (
+      describeSelectorMismatch(read.selector, {
+        name: releaseName,
+        component,
+        version: safeBuildId,
+      }) !== null
+    ) {
+      return false;
+    }
   }
   return true;
 }
@@ -296,10 +515,15 @@ export function buildCutoverInputsFromCluster(opts: {
     previousBuildId: previousBuildId === metadata.buildId ? null : previousBuildId,
     pools: metadata.poolTopology,
     previousPools,
+    // Council R2: scope E1's removed-pool Service redirects to the bundle's Role-authorized
+    // previousPoolTopology so a live promotion between emit and sync (or `--previous-build`
+    // without a prior bundle) never triggers a forbidden Service patch that reverts cutover.
+    authorizedPreviousPools: metadata.previousPoolTopology ?? [],
     defaultPool: metadata.defaultPool,
     hasPortableOrigin: metadata.hasPortableOrigin,
     hasRoutingTier: metadata.hasRoutingTier,
     hasHealthCheckPolicy: metadata.hasHealthCheckPolicy,
+    hasExternalSecrets: metadata.hasExternalSecrets,
     previousReplicasByPool,
     state,
     compositionSnapshot,

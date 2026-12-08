@@ -22,7 +22,9 @@ import {
 // secretKeyRef with the image (see revertRoutingServiceToBuild).
 import { INTERNAL_SECRET_KEY } from "../emit/templates/internal-secret.js";
 import type { TargetPlatform } from "../target-platform.js";
+import { restoreEdgeFailOpen, type EdgeFailurePolicy } from "./edge-policy.js";
 import { readTrustedRoutingRevision } from "./routing-history.js";
+import { deriveRoutingRolloutWaitBudget } from "./gates.js";
 
 // Annotation stamping the FULL build id onto retained snapshot ConfigMaps. Snapshot
 // NAMES go through sanitizeK8sName (lowercase + 63-char truncation), so two different
@@ -55,6 +57,8 @@ interface RoutingServingConfig {
   internalSecretRef: string | null;
   /** Exact value of the routing pod's Kubernetes architecture selector, if present. */
   nodeArchitecture: string | null;
+  failOpen: boolean | null;
+  deploymentId: string | null;
 }
 
 /**
@@ -195,6 +199,10 @@ export async function readRoutingServingConfig(
       image: typeof image === "string" ? image : "",
       manifestConfigMap: cmName,
       internalSecretRef,
+      failOpen: envEntries.some((entry) => entry?.name === "ROUTING_FAIL_OPEN")
+        ? envEntries.find((entry) => entry?.name === "ROUTING_FAIL_OPEN")?.value !== "false"
+        : null,
+      deploymentId: envEntries.find((entry) => entry?.name === "NEXT_DEPLOYMENT_ID")?.value ?? null,
       nodeArchitecture: typeof nodeArchitecture === "string" ? nodeArchitecture : null,
     },
   };
@@ -421,6 +429,7 @@ export async function revertRoutingServiceToBuild(opts: {
   targetImageDigest?: string | undefined;
   /** Legacy caller metadata; recovery uses the architecture in trusted workload history. */
   targetPlatform?: TargetPlatform | undefined;
+  failurePolicy?: EdgeFailurePolicy | undefined;
 }): Promise<void> {
   const { releaseName, targetBuildId, registry } = opts;
   const namespace = resolveK8sNamespace(opts.namespace);
@@ -467,6 +476,8 @@ export async function revertRoutingServiceToBuild(opts: {
     manifestConfigMap: exists.config.manifestConfigMap || null,
     internalSecretRef: exists.config.internalSecretRef,
     nodeArchitecture: exists.config.nodeArchitecture,
+    failOpen: exists.config.failOpen ?? true,
+    deploymentId: exists.config.deploymentId,
   };
 
   // Retain the manifest we are about to roll AWAY from, so the symmetric roll-forward
@@ -510,10 +521,15 @@ export async function revertRoutingServiceToBuild(opts: {
     );
     if (secret.exitCode !== 0 || !secret.stdout.trim()) {
       throw new Error(
-        `Cannot recover routing build ${targetBuildId}: its recorded dispatch Secret is unavailable. Traffic was NOT switched.`,
+        `Cannot recover routing build ${targetBuildId}: its recorded dispatch Secret is unavailable` +
+          (secret.stderr.trim() ? ` (kubectl: ${sanitizeForTerminal(secret.stderr.trim())})` : "") +
+          `. Traffic was NOT switched.`,
       );
     }
   }
+  const failOpen = target.failOpen ?? false;
+  const deploymentId = target.deploymentId ?? null;
+  if (!failOpen) await restoreEdgeFailOpen(releaseName, namespace, false, opts.failurePolicy);
   const restoreNodeArchitecture = target.nodeArchitecture !== priorSpec.nodeArchitecture;
   const changeSecret = target.internalSecretRef !== priorSpec.internalSecretRef;
   const patch = {
@@ -544,6 +560,16 @@ export async function revertRoutingServiceToBuild(opts: {
               // patch matches env entries by `name`, so this replaces just this one variable.
               env: [
                 { name: "NEXT_BUILD_ID", value: targetBuildId },
+                ...(failOpen !== priorSpec.failOpen
+                  ? [{ name: "ROUTING_FAIL_OPEN", value: String(failOpen), valueFrom: null }]
+                  : []),
+                ...(deploymentId !== priorSpec.deploymentId
+                  ? [
+                      deploymentId === null
+                        ? { name: "NEXT_DEPLOYMENT_ID", $patch: "delete" }
+                        : { name: "NEXT_DEPLOYMENT_ID", value: deploymentId, valueFrom: null },
+                    ]
+                  : []),
                 // N87: same merge-by-name semantics; the live entry carries only `valueFrom`,
                 // so this replaces the Secret it resolves from and nothing else.
                 ...(changeSecret
@@ -617,17 +643,16 @@ export async function revertRoutingServiceToBuild(opts: {
   // `failureMode: closed` a routing outage in that window is 500s on every request. So a
   // failed rollout now RESTORES the edge to exactly the spec it had before this function
   // touched it, and says which of the two states the operator is in.
+  //
+  // The wait is derived from the tier's own replica count and rendered timings — the budget
+  // deploy's D2 gate uses for the same in-place roll. It was a flat 300s, which D2 would
+  // never have accepted (its floor is 600s), and the cost of expiring early is higher here
+  // than anywhere: the branch below UNDOES the revert.
+  const rolloutWait = await deriveRoutingRolloutWaitBudget(releaseName, namespace);
   const rollout = await execCapture(
     "kubectl",
-    [
-      "rollout",
-      "status",
-      `deployment/${deployName}`,
-      "-n",
-      namespace,
-      `--timeout=${ROUTING_ROLLOUT_TIMEOUT_SECONDS}s`,
-    ],
-    { timeoutMs: EXEC_TIMEOUTS.rollout },
+    ["rollout", "status", `deployment/${deployName}`, "-n", namespace, rolloutWait.arg],
+    { timeoutMs: rolloutWait.execTimeoutMs },
   );
   if (rollout.exitCode !== 0) {
     const detail = rollout.stderr.trim() || rollout.stdout.trim() || `exit ${rollout.exitCode}`;
@@ -639,7 +664,7 @@ export async function revertRoutingServiceToBuild(opts: {
     );
     throw new Error(
       `The routing service did not roll out to build ${targetBuildId} within ` +
-        `${ROUTING_ROLLOUT_TIMEOUT_SECONDS}s: ${detail}\n` +
+        `${rolloutWait.seconds}s: ${detail}\n` +
         (restored
           ? `  The edge was restored to what it was serving before (${priorSpec.buildId ?? "unknown build"}), ` +
             `so the pools and the edge still agree. Traffic was NOT switched.`
@@ -650,15 +675,14 @@ export async function revertRoutingServiceToBuild(opts: {
         `\n  Traffic was NOT switched.`,
     );
   }
+  if (failOpen) await restoreEdgeFailOpen(releaseName, namespace, true, opts.failurePolicy);
 }
 
-/**
- * How long to wait for the routing Deployment to roll. 120s was too short for a real Autopilot
- * cluster: every successful revert observed live logged several `1 of 2 new replicas have been
- * updated` cycles before converging, which means a slow-but-healthy rollout was
- * indistinguishable from a genuinely stuck one. Raised so the timeout means "stuck", not "busy".
- */
-const ROUTING_ROLLOUT_TIMEOUT_SECONDS = 300;
+// How long to wait for the routing Deployment to roll is derived per call
+// (deriveRoutingRolloutWaitBudget in gates.ts). History: 120s was too short for a real
+// Autopilot cluster — every successful revert observed live logged several `1 of 2 new replicas
+// have been updated` cycles before converging — and the flat 300s that replaced it still
+// ignored the replica count, so a larger tier could be mid-roll, and healthy, when it expired.
 
 /** The routing Deployment fields this module patches, captured before patching them. */
 interface RoutingSpecSnapshot {
@@ -667,6 +691,8 @@ interface RoutingSpecSnapshot {
   manifestConfigMap: string | null;
   /** N87: the per-build internal dispatch Secret the container resolved from. */
   internalSecretRef: string | null;
+  failOpen: boolean;
+  deploymentId: string | null;
   /** Exact prior selector value; null means the key was absent and must be removed. */
   nodeArchitecture: string | null;
 }
@@ -708,6 +734,14 @@ async function restoreRoutingSpec(
                 ? {
                     env: [
                       ...(prior.buildId ? [{ name: "NEXT_BUILD_ID", value: prior.buildId }] : []),
+                      { name: "ROUTING_FAIL_OPEN", value: String(prior.failOpen), valueFrom: null },
+                      prior.deploymentId === null
+                        ? { name: "NEXT_DEPLOYMENT_ID", $patch: "delete" }
+                        : {
+                            name: "NEXT_DEPLOYMENT_ID",
+                            value: prior.deploymentId,
+                            valueFrom: null,
+                          },
                       {
                         name: "INTERNAL_HEADER_SECRET",
                         ...(prior.internalSecretRef
@@ -790,6 +824,7 @@ export function createEdgeRecovery(opts: {
   targetImageDigest: string | undefined;
   targetPlatform: TargetPlatform | undefined;
   revertRoutingService: typeof revertRoutingServiceToBuild;
+  failurePolicy?: EdgeFailurePolicy | undefined;
 }): EdgeRecoveryHandle {
   const { releaseName, namespace, buildId, previousBuildId, registry } = opts;
   let helmMutationAttempted = false;
@@ -809,6 +844,7 @@ export function createEdgeRecovery(opts: {
         registry,
         targetImageDigest: opts.targetImageDigest,
         targetPlatform: opts.targetPlatform,
+        ...(opts.failurePolicy ? { failurePolicy: opts.failurePolicy } : {}),
         // The outgoing manifest was snapshotted before Helm. Do not retain the uncertain
         // image/manifest pair left by a failed or aborted deploy under either build's name.
         retainCurrentManifest: false,

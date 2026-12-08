@@ -5,7 +5,10 @@ import path from "node:path";
 import os from "node:os";
 
 vi.mock("../../src/cli/exec.js");
-vi.mock("../../src/cli/state.js");
+vi.mock("../../src/cli/state.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/cli/state.js")>();
+  return { ...actual, readState: vi.fn() };
+});
 const composition = vi.hoisted(() => ({ value: null as any }));
 vi.mock("../../src/cli/composition-plan.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../src/cli/composition-plan.js")>();
@@ -16,9 +19,9 @@ vi.mock("node:dns/promises", () => ({
   resolveCname: vi.fn(),
 }));
 
-import { runDoctor } from "../../src/cli/doctor.js";
+import { checkNodeArchitecture, runDoctor } from "../../src/cli/doctor.js";
 import { execCapture } from "../../src/cli/exec.js";
-import { readState } from "../../src/cli/state.js";
+import { readState, StateUnavailableError } from "../../src/cli/state.js";
 import { resolve4, resolveCname } from "node:dns/promises";
 
 const RELEASE = "rel";
@@ -107,6 +110,108 @@ function printed(): string {
       .join("\n"),
   );
 }
+
+describe("checkNodeArchitecture", () => {
+  /** `nodes` is one architecture per line; `deployments` is `name|replicas|arch` per line. */
+  const cluster = (nodes: string | null, deployments: string | null = "") =>
+    vi.mocked(execCapture).mockImplementation((async (_cmd: string, args: string[]) => {
+      const body = args[1] === "nodes" ? nodes : args[1] === "deployments" ? deployments : "";
+      return body === null
+        ? { exitCode: 1, stdout: "", stderr: "forbidden" }
+        : { exitCode: 0, stdout: body, stderr: "" };
+    }) as never);
+  const check = (options: { servingPlatform?: string; localBuildPlatform?: string } = {}) =>
+    checkNodeArchitecture({ releaseName: "rel", namespace: "apps", ...options });
+
+  it("fails on a FIRST deploy that never committed state: the live Deployments are the evidence", async () => {
+    // The #1 non-GKE pitfall: the default linux/amd64 build on an all-arm64 cluster. The deploy
+    // fails at the rollout gate, before any state is written, so there is no "serving build"
+    // to read a platform from. The Deployments it created are still there, with Pending pods.
+    cluster("arm64\narm64\narm64\n", "rel-web-b1|2|amd64\nrel-routing-service|2|amd64\n");
+    const results = await check();
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ name: "Node architecture", status: "fail" });
+    expect(results[0]!.message).toContain("2 live Deployment(s) (rel-web-b1, rel-routing-service)");
+    expect(results[0]!.message).toContain("kubernetes.io/arch=amd64");
+    expect(results[0]!.message).toContain("nodes: 3 arm64");
+    expect(results[0]!.fix).toContain("ADAPTER_K8S_TARGET_PLATFORM=linux/arm64");
+    // The selector is the release's, in the release namespace.
+    const listing = vi
+      .mocked(execCapture)
+      .mock.calls.find(([, args]) => args[1] === "deployments")!;
+    expect(listing[1]).toEqual(
+      expect.arrayContaining(["-n", "apps", "app.kubernetes.io/name=rel"]),
+    );
+  });
+
+  it("fails on a later deploy that CHANGED architecture, even though the serving build still fits", async () => {
+    // State still names the previous, healthy arm64 build. Reading only that said PASS while
+    // the new build's pods sat Pending.
+    cluster("arm64\narm64\n", "rel-web-old|2|arm64\nrel-web-new|2|amd64\n");
+    const results = await check({ servingPlatform: "linux/arm64" });
+    expect(results).toHaveLength(1);
+    expect(results[0]!.status).toBe("fail");
+    expect(results[0]!.message).toContain("1 live Deployment(s) (rel-web-new)");
+  });
+
+  it("ignores a parked build scaled to zero: it asks for no pods", async () => {
+    cluster("arm64\n", "rel-web-old|0|amd64\nrel-web-new|2|arm64\n");
+    expect(await check({ servingPlatform: "linux/arm64" })).toEqual([
+      expect.objectContaining({ status: "pass" }),
+    ]);
+  });
+
+  it("falls back to the serving build's recorded platform when Deployments cannot be listed", async () => {
+    cluster("arm64\n", null);
+    const results = await check({ servingPlatform: "linux/amd64" });
+    expect(results[0]).toMatchObject({ status: "fail" });
+    expect(results[0]!.message).toContain(
+      "The serving build is pinned to kubernetes.io/arch=amd64",
+    );
+  });
+
+  it("warns, before anything is deployed, when the LOCAL build would not schedule", async () => {
+    cluster("arm64\narm64\n", "");
+    const results = await check({ localBuildPlatform: "linux/amd64" });
+    expect(results).toEqual([expect.objectContaining({ status: "warn" })]);
+    expect(results[0]!.message).toContain("The local build targets linux/amd64");
+    expect(results[0]!.message).toContain("would leave every new pod Pending");
+    expect(results[0]!.fix).toContain("ADAPTER_K8S_TARGET_PLATFORM=linux/arm64");
+    // Already reported as a live failure: not repeated as a prediction.
+    cluster("arm64\n", "rel-web-b1|2|amd64\n");
+    expect(await check({ localBuildPlatform: "linux/amd64" })).toHaveLength(1);
+  });
+
+  it("passes when every source fits, including on a mixed cluster", async () => {
+    cluster("arm64\namd64\narm64\n", "rel-web-b1|3|amd64\n");
+    expect(
+      await check({ servingPlatform: "linux/amd64", localBuildPlatform: "linux/amd64" }),
+    ).toEqual([
+      {
+        name: "Node architecture",
+        status: "pass",
+        message: "Workloads and builds target linux/amd64; nodes: 2 arm64, 1 amd64",
+      },
+    ]);
+  });
+
+  it("reports nothing rather than guess", async () => {
+    // Nodes not listable (namespace-scoped credentials are common), or none returned.
+    cluster(null, "rel-web-b1|2|amd64\n");
+    expect(await check({ servingPlatform: "linux/amd64" })).toEqual([]);
+    cluster("", "rel-web-b1|2|amd64\n");
+    expect(await check({ servingPlatform: "linux/amd64" })).toEqual([]);
+    // No source names an architecture (a pre-tracking deploy, nothing live, no local build).
+    cluster("arm64\n", "");
+    expect(await check()).toEqual([]);
+    expect(await check({ servingPlatform: "windows/amd64" })).toEqual([]);
+    // A Deployment whose arch field is not an architecture is skipped, not printed.
+    cluster("arm64\n", "rel-web-b1|2|\u001b[31mamd64\nrel-web-b2|2|\n");
+    expect(await check()).toEqual([]);
+    vi.mocked(execCapture).mockRejectedValue(new Error("spawn kubectl ENOENT"));
+    expect(await check({ servingPlatform: "linux/arm64" })).toEqual([]);
+  });
+});
 
 describe("runDoctor", () => {
   let tmpDir: string;
@@ -237,6 +342,59 @@ describe("runDoctor", () => {
     expect(svcCall[1].join(" ")).not.toContain("adapter-k8s-active");
     expect(svcCall[1].join(" ")).toContain(`-n default`);
     expect(svcCall[1].join(" ")).toContain(`app.kubernetes.io/name=${RELEASE}`);
+  });
+
+  it("reports an architecture mismatch after a deploy that failed before committing state", async () => {
+    // readState is null here: the first deploy died at the rollout gate. The check must not
+    // depend on deploy state, or it is silent in exactly the case it exists for.
+    stubCluster({});
+    const base = vi.mocked(execCapture).getMockImplementation()!;
+    vi.mocked(execCapture).mockImplementation((async (
+      cmd: string,
+      args: string[],
+      options: unknown,
+    ) => {
+      if (args[1] === "nodes") return { exitCode: 0, stdout: "arm64\narm64\n", stderr: "" };
+      if (args[1] === "deployments" && args.join(" ").includes("nodeSelector")) {
+        return { exitCode: 0, stdout: "rel-ssr-b1|2|amd64\n", stderr: "" };
+      }
+      return (base as (...a: unknown[]) => unknown)(cmd, args, options);
+    }) as never);
+
+    await expect(runDoctor({ projectDir: tmpDir, releaseName: RELEASE })).rejects.toThrow(
+      "process.exit:1",
+    );
+
+    const out = printed();
+    expect(out).toContain("Deploy state: No deploys yet");
+    expect(out).toContain(
+      "FAIL  Node architecture: 1 live Deployment(s) (rel-ssr-b1) are pinned to kubernetes.io/arch=amd64",
+    );
+    expect(out).toContain("Fix: Rebuild and redeploy for the cluster's architecture");
+  });
+
+  it("warns from the local build's platform before anything is deployed", async () => {
+    mkdirSync(path.join(infraDir(), "output"), { recursive: true });
+    writeFileSync(
+      path.join(infraDir(), "output", "build-metadata.json"),
+      JSON.stringify({ pools: ["ssr"], targetPlatform: "linux/amd64" }),
+    );
+    stubCluster({ services: "", endpoints: "true" });
+    const base = vi.mocked(execCapture).getMockImplementation()!;
+    vi.mocked(execCapture).mockImplementation((async (
+      cmd: string,
+      args: string[],
+      options: unknown,
+    ) => {
+      if (args[1] === "nodes") return { exitCode: 0, stdout: "arm64\n", stderr: "" };
+      return (base as (...a: unknown[]) => unknown)(cmd, args, options);
+    }) as never);
+
+    await runDoctor({ projectDir: tmpDir, releaseName: RELEASE });
+
+    expect(printed()).toContain(
+      "WARN  Node architecture: The local build targets linux/amd64, but no node has that architecture",
+    );
   });
 
   it("endpoint check falls back to local metadata with a printed caveat", async () => {
@@ -509,5 +667,76 @@ describe("runDoctor", () => {
     expect(out).toContain("kubectl describe deployment/rel-ssr-buildn -n apps");
     expect(out).toContain("kubectl get svc rel-ssr -n apps");
     expect(out).toContain("kubectl logs rel-ssr-buildn-a -n apps --tail=50");
+  });
+
+  it("gives non-GKE advice before the first build when infrastructure.json is absent or has no projectId", async () => {
+    // Case 1: no infrastructure.json at all (before first build on README quick-start)
+    rmSync(path.join(infraDir(), "infrastructure.json"));
+    vi.mocked(execCapture).mockImplementation((async (cmd: string, args: string[]) => {
+      if (args.includes("cluster-info")) return { exitCode: 1, stdout: "", stderr: "unreachable" };
+      return { exitCode: 0, stdout: cmd === "kubectl" ? "" : "v1.0.0", stderr: "" };
+    }) as never);
+
+    await expect(runDoctor({ projectDir: tmpDir, releaseName: RELEASE })).rejects.toThrow(
+      /process\.exit:1/,
+    );
+    const outNoInfra = printed();
+    expect(outNoInfra).not.toContain("gcloud installed");
+    expect(outNoInfra).not.toContain("gcloud container clusters get-credentials");
+    expect(outNoInfra).toContain("For an existing Kubernetes cluster");
+    expect(outNoInfra).toContain("Configure kubeconfig / KUBECONFIG");
+    const gcloudCallsNoInfra = vi
+      .mocked(execCapture)
+      .mock.calls.filter(([cmd]) => cmd === "gcloud");
+    expect(gcloudCallsNoInfra).toHaveLength(0);
+
+    // Case 2: existing-cluster infrastructure.json (no projectId)
+    vi.mocked(console.log).mockClear();
+    vi.mocked(execCapture).mockClear();
+    writeFileSync(
+      path.join(infraDir(), "infrastructure.json"),
+      JSON.stringify({
+        releaseName: RELEASE,
+        namespace: "apps",
+        containerRegistry: "ghcr.io/example/rel",
+      }),
+    );
+    await expect(runDoctor({ projectDir: tmpDir, releaseName: RELEASE })).rejects.toThrow(
+      /process\.exit:1/,
+    );
+    const outGeneric = printed();
+    expect(outGeneric).not.toContain("gcloud");
+    expect(outGeneric).toContain("Configure kubeconfig / KUBECONFIG");
+    const gcloudCallsGeneric = vi
+      .mocked(execCapture)
+      .mock.calls.filter(([cmd]) => cmd === "gcloud");
+    expect(gcloudCallsGeneric).toHaveLength(0);
+  });
+
+  it("reports Deploy state only once when state cannot be read (never also 'No deploys yet')", async () => {
+    vi.mocked(readState).mockRejectedValue(
+      new StateUnavailableError("could not read deploy state — NOT 'no deploys yet'"),
+    );
+    stubCluster({});
+
+    await expect(runDoctor({ projectDir: tmpDir, releaseName: RELEASE })).rejects.toThrow(
+      /process\.exit:1/,
+    );
+    const out = printed();
+    expect(out.match(/Deploy state:/g)).toHaveLength(1);
+    expect(out).toContain("could not read deploy state");
+    expect(out).not.toContain("No deploys yet");
+  });
+
+  it("fails the adapter.config check when an unsupported extension like adapter.config.mts exists", async () => {
+    writeFileSync(path.join(tmpDir, "adapter.config.mts"), "export default {};\n");
+    stubCluster({});
+
+    await expect(runDoctor({ projectDir: tmpDir, releaseName: RELEASE })).rejects.toThrow(
+      /process\.exit:1/,
+    );
+    const out = printed();
+    expect(out).toContain("Unsupported config extension: adapter.config.mts");
+    expect(out).toContain("Rename to adapter.config.mjs, adapter.config.ts, or adapter.config.js");
   });
 });

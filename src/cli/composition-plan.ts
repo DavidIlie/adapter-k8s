@@ -1,3 +1,4 @@
+import { GkeBackends } from "../cutover/gke-backends.js";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import {
@@ -12,6 +13,7 @@ import {
   type TelemetrySource,
 } from "../composition-plan/index.js";
 import { compositionPlanConfigMapName } from "../emit/templates/composition-plan-configmap.js";
+import { forwardingRuleIpFilter } from "../emit/templates/utils.js";
 import { outputDirName } from "./infrastructure-validation.js";
 import { sanitizeForTerminal } from "./terminal.js";
 import { EXEC_TIMEOUTS, execCapture, execOrThrow } from "./exec.js";
@@ -726,6 +728,16 @@ async function evaluateGcpTrafficExtension(
   );
   const ip = address.exitCode === 0 ? address.stdout.trim() : "";
   if (!ip) return { ready: false, final: false, message: "release address is not ready" };
+  let filter: string;
+  try {
+    filter = forwardingRuleIpFilter(ip);
+  } catch (error) {
+    return {
+      ready: false,
+      final: true,
+      message: sanitizeForTerminal(String((error as Error).message)),
+    };
+  }
   const rules = await execCapture(
     "gcloud",
     [
@@ -735,7 +747,7 @@ async function evaluateGcpTrafficExtension(
       "--project",
       readiness.projectId,
       "--filter",
-      `IPAddress=${ip}`,
+      filter,
       "--format=value(name)",
     ],
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
@@ -762,6 +774,25 @@ async function evaluateGcpTrafficExtension(
       missing.length === 0
         ? `traffic extension covers all ${expected.length} forwarding rules`
         : `traffic extension is missing forwarding rules: ${missing.join(", ")}`,
+  };
+}
+
+async function evaluateGcpTrafficExtensionInCluster(
+  readiness: Extract<RoutingReadiness, { kind: "gcp-traffic-extension" }>,
+): Promise<ReadinessEvaluation> {
+  const cloud = new GkeBackends(readiness.projectId);
+  const covered = new Set(await cloud.trafficExtensionRules(readiness.extensionName));
+  const expected = await cloud.forwardingRules(readiness.addressName);
+  const missing = expected.filter((rule) => !covered.has(rule.name));
+  return {
+    ready: expected.length > 0 && missing.length === 0,
+    final: false,
+    message:
+      expected.length === 0
+        ? "release has no forwarding rules yet"
+        : missing.length > 0
+          ? `traffic extension is missing forwarding rules: ${missing.map((rule) => rule.name).join(", ")}`
+          : `traffic extension covers all ${expected.length} forwarding rules`,
   };
 }
 
@@ -1050,7 +1081,7 @@ function timeoutSeconds(readiness: RoutingReadiness): number {
 
 export async function waitForCompositionPlanReadiness(
   plan: CompositionPlan,
-  options: { pollIntervalMs?: number } = {},
+  options: { pollIntervalMs?: number; inCluster?: boolean } = {},
 ): Promise<void> {
   const pollIntervalMs = options.pollIntervalMs ?? 2_000;
   for (const readiness of compositionPlanReadiness(plan)) {
@@ -1062,7 +1093,9 @@ export async function waitForCompositionPlanReadiness(
       try {
         result =
           readiness.kind === "gcp-traffic-extension"
-            ? await evaluateGcpTrafficExtension(readiness)
+            ? options.inCluster
+              ? await evaluateGcpTrafficExtensionInCluster(readiness)
+              : await evaluateGcpTrafficExtension(readiness)
             : await evaluateKubernetesReadiness(readiness);
         last = result.message;
       } catch (error) {

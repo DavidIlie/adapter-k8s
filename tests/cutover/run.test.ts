@@ -43,9 +43,16 @@ import { readState, writeState } from "../../src/cli/state.js";
 import { invalidateCdnBuildTag } from "../../src/cli/cdn-invalidate.js";
 import { loadDeployedCompositionPlan } from "../../src/cli/composition-plan.js";
 import {
+  DEFAULT_ROLLOUT_STEP_TIMINGS,
   deriveRolloutWaitBudget,
   poolRolloutWaitBudget,
+  POOL_POD_AVAILABLE_BUDGET_CEILING_SECONDS,
   POOL_POD_AVAILABLE_BUDGET_SECONDS,
+  deriveRoutingRolloutWaitBudget,
+  READY_POLL_ATTEMPTS,
+  READY_POLL_INTERVAL_SECONDS,
+  resolveRolloutStepTimings,
+  rolloutSurgeStepSeconds,
   ROLLOUT_SURGE_STEP_SECONDS,
   ROLLOUT_TIMEOUT_CEILING_SECONDS,
   ROLLOUT_TIMEOUT_FLOOR_SECONDS,
@@ -59,6 +66,7 @@ import {
   STARTUP_PROBE_FAILURE_THRESHOLD,
   TERMINATION_GRACE_SECONDS,
 } from "../../src/emit/templates/deployment.js";
+import { MAX_MIN_READY_SECONDS } from "../../src/emit/templates/rollout-profile.js";
 import { routeExtJobName } from "../../src/emit/templates/route-ext-update-job.js";
 import { emitMetadataConfigMapName } from "../../src/emit/templates/cutover-job.js";
 
@@ -117,6 +125,14 @@ interface ClusterOverrides {
    * as absent (an unreadable count must degrade to the floor, not to zero).
    */
   routingReplicas?: number | null;
+  /**
+   * The routing Deployment's rendered rollout profile, as the D2 probe reads it back:
+   * `.spec.minReadySeconds` and the template's `terminationGracePeriodSeconds`. Omitted renders
+   * the legacy two-field probe output (an older cluster mock / an unreadable field).
+   */
+  routingProfile?: { minReadySeconds: number | string; graceSeconds: number | string };
+  /** `terminationGracePeriodSeconds` of each live routing pod; `"fail"` fails the listing. */
+  routingPodGraces?: Array<number | string> | "fail";
   /** D2 probe reports the routing Deployment as absent (the gate then skips entirely). */
   routingDeploymentMissing?: boolean;
   /** D2 probe cannot read the routing Deployment. */
@@ -196,7 +212,19 @@ function cluster(overrides: ClusterOverrides = {}) {
       }
       if (overrides.routingDeploymentMissing) return ok("");
       const replicas = overrides.routingReplicas === undefined ? 2 : overrides.routingReplicas;
-      return ok(`${RELEASE}-routing-service|${replicas === null ? "" : replicas}`);
+      const profile = overrides.routingProfile
+        ? `|${overrides.routingProfile.minReadySeconds}|${overrides.routingProfile.graceSeconds}`
+        : "";
+      return ok(`${RELEASE}-routing-service|${replicas === null ? "" : replicas}${profile}`);
+    }
+    // D2's outgoing-pod grace listing (the routing tier's own pods).
+    if (args[1] === "pods" && j.includes("component=routing-service")) {
+      events.push("list-routing-pod-graces");
+      if (overrides.routingPodGraces === "fail") {
+        return { exitCode: 1, stdout: "", stderr: "forbidden" };
+      }
+      if (overrides.routingPodGraces === undefined) return ok("not-a-number\n");
+      return ok(overrides.routingPodGraces.map((grace) => `${grace}\n`).join(""));
     }
     // D6 pre-scale probe on the NEW build's Deployment.
     if (j.includes("{.metadata.name}|{.spec.replicas}")) {
@@ -519,11 +547,14 @@ describe("runCutover — D1: the EXACT-version rollout wait (the 12-char-prefix 
     expect(events).toContain(
       `list-versioned:app.kubernetes.io/name=rel,app.kubernetes.io/version=${newBuild}`,
     );
-    // ...and so does the readiness gate's pod selector.
+    // ...and so does the readiness gate's pod selector. D2's grace listing is the one pod
+    // query that is deliberately UNVERSIONED: it exists to see the outgoing routing pods, and
+    // it only ever lengthens a wait, never decides readiness.
     const podSelectors = vi
       .mocked(execCapture)
       .mock.calls.filter(([, a]) => a[1] === "pods")
-      .map(([, a]) => a[a.indexOf("-l") + 1]!);
+      .map(([, a]) => a[a.indexOf("-l") + 1]!)
+      .filter((selector) => !selector.includes("app.kubernetes.io/component=routing-service"));
     expect(podSelectors.length).toBeGreaterThan(0);
     for (const s of podSelectors) {
       expect(s).toContain(`app.kubernetes.io/version=${newBuild}`);
@@ -668,6 +699,147 @@ describe("runCutover — A2: the two rollout gates budget the shapes they actual
     );
   });
 
+  it("D2 derives its per-step cost from the profile the chart actually rendered", async () => {
+    // The Envoy Gateway profile: minReadySeconds 10, grace 105. One surge step is then
+    // 15 + 30 + 10 + 105 = 160s, not the GKE profile's 285s — and with every pod already on
+    // that grace, 6 replicas budget 960s where the hardcoded arithmetic said 1710s.
+    vi.mocked(execCapture).mockImplementation(
+      cluster({
+        routingReplicas: 6,
+        routingProfile: { minReadySeconds: 10, graceSeconds: 105 },
+        routingPodGraces: [105, 105, 105, 105, 105, 105],
+      }) as never,
+    );
+
+    await runCutover(inputs(), deps);
+
+    expect(
+      rolloutSurgeStepSeconds({ minReadySeconds: 10, terminationGracePeriodSeconds: 105 }),
+    ).toBe(160);
+    expect(rolloutTimeoutsByDeployment()[`${RELEASE}-routing-service`]).toBe("--timeout=960s");
+    expect(events).toContain("list-routing-pod-graces");
+  });
+
+  it("D2 budgets the OUTGOING pods' grace on the deploy that first shortens the profile", async () => {
+    // Helm has already patched the Deployment to the short profile, but the pods that have to
+    // vacate were created from the previous render and still hold 210s. Budgeting the new
+    // template's 105s would under-wait exactly once, on the deploy that adopts the new profile.
+    vi.mocked(execCapture).mockImplementation(
+      cluster({
+        routingReplicas: 6,
+        routingProfile: { minReadySeconds: 10, graceSeconds: 105 },
+        routingPodGraces: [210, 210, 210, 210, 210, 210, 105],
+      }) as never,
+    );
+
+    await runCutover(inputs(), deps);
+
+    // 6 x (15 + 30 + 10 + 210) = 1590s.
+    expect(rolloutTimeoutsByDeployment()[`${RELEASE}-routing-service`]).toBe("--timeout=1590s");
+  });
+
+  it("an unreadable profile or pod listing never shortens D2's wait", async () => {
+    for (const overrides of [
+      // The pod listing failed: nothing proves the long-grace pods are gone.
+      {
+        routingProfile: { minReadySeconds: 10, graceSeconds: 105 },
+        routingPodGraces: "fail" as const,
+      },
+      // One pod's field is garbage.
+      {
+        routingProfile: { minReadySeconds: 10, graceSeconds: 105 },
+        routingPodGraces: [105, "<nil>"],
+      },
+      // The template's own grace is unreadable.
+      { routingProfile: { minReadySeconds: 10, graceSeconds: "" }, routingPodGraces: [105] },
+    ]) {
+      vi.clearAllMocks();
+      vi.mocked(writeState).mockResolvedValue(undefined);
+      vi.mocked(execCapture).mockImplementation(
+        cluster({ routingReplicas: 6, ...overrides }) as never,
+      );
+
+      await runCutover(inputs(), deps);
+
+      // 6 x (15 + 30 + 10 + 210): the readable minReadySeconds is used, the grace falls back
+      // to the GKE default, the largest any chart renders.
+      expect(rolloutTimeoutsByDeployment()[`${RELEASE}-routing-service`]).toBe("--timeout=1590s");
+    }
+    // And a garbage minReadySeconds falls back to the GKE default too (30s): 6 x 285 = 1710.
+    vi.clearAllMocks();
+    vi.mocked(writeState).mockResolvedValue(undefined);
+    vi.mocked(execCapture).mockImplementation(
+      cluster({
+        routingReplicas: 6,
+        routingProfile: { minReadySeconds: "-5", graceSeconds: 210 },
+        routingPodGraces: [210],
+      }) as never,
+    );
+    await runCutover(inputs(), deps);
+    expect(rolloutTimeoutsByDeployment()[`${RELEASE}-routing-service`]).toBe("--timeout=1710s");
+  });
+
+  it("resolveRolloutStepTimings takes the longest grace and rejects out-of-range values", () => {
+    expect(
+      resolveRolloutStepTimings({
+        minReadySeconds: "0",
+        templateGraceSeconds: "45",
+        podGraceSeconds: ["45", "60"],
+      }),
+    ).toEqual({ minReadySeconds: 0, terminationGracePeriodSeconds: 60 });
+    // No pods at all is a readable answer (a first install rolls nothing).
+    expect(
+      resolveRolloutStepTimings({
+        minReadySeconds: "10",
+        templateGraceSeconds: "105",
+        podGraceSeconds: [],
+      }),
+    ).toEqual({ minReadySeconds: 10, terminationGracePeriodSeconds: 105 });
+    // A hand-edited 1h grace is outside what config can render, but it is still how long those
+    // pods take: honoured, with the ceiling on the derivation bounding the wait.
+    const edited = resolveRolloutStepTimings({
+      minReadySeconds: "10",
+      templateGraceSeconds: "3600",
+      podGraceSeconds: ["3600"],
+    });
+    expect(edited).toEqual({ minReadySeconds: 10, terminationGracePeriodSeconds: 3600 });
+    expect(deriveRolloutWaitBudget(2, edited).seconds).toBe(ROLLOUT_TIMEOUT_CEILING_SECONDS);
+    expect(resolveRolloutStepTimings({})).toEqual(DEFAULT_ROLLOUT_STEP_TIMINGS);
+  });
+
+  it("deriveRoutingRolloutWaitBudget never returns less than the floor, whatever it cannot read", async () => {
+    // The revert path (edge.ts) uses this with no existence probe of its own, so every failure
+    // mode has to land on a wait that is long enough rather than on zero or a throw.
+    for (const mock of [
+      async () => {
+        throw new Error("spawn kubectl ENOENT");
+      },
+      async () => ({ exitCode: 1, stdout: "", stderr: "forbidden" }),
+      async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+      async () => ({ exitCode: 0, stdout: "garbage", stderr: "" }),
+    ]) {
+      vi.mocked(execCapture).mockImplementation(mock as never);
+      const budget = await deriveRoutingRolloutWaitBudget(RELEASE, NS);
+      expect(budget.seconds).toBe(ROLLOUT_TIMEOUT_FLOOR_SECONDS);
+      expect(budget.execTimeoutMs).toBeGreaterThan(budget.seconds * 1000);
+    }
+    // And with everything readable it is the same derivation D2 uses.
+    vi.mocked(execCapture).mockImplementation((async (_cmd: string, args: string[]) =>
+      args[1] === "pods"
+        ? { exitCode: 0, stdout: "105\n105\n", stderr: "" }
+        : { exitCode: 0, stdout: "8|10|105", stderr: "" }) as never);
+    expect((await deriveRoutingRolloutWaitBudget(RELEASE, NS)).seconds).toBe(8 * 160);
+  });
+
+  it("D7's capacity poll outlasts one pod's startup budget", () => {
+    // It was 24 attempts (120s) after a scale-up that has no rollout wait of its own, against
+    // a chart that gives one pod 150s to start.
+    expect(READY_POLL_ATTEMPTS * READY_POLL_INTERVAL_SECONDS).toBe(ROLLOUT_TIMEOUT_FLOOR_SECONDS);
+    expect(READY_POLL_ATTEMPTS * READY_POLL_INTERVAL_SECONDS).toBeGreaterThan(
+      POOL_POD_AVAILABLE_BUDGET_CEILING_SECONDS,
+    );
+  });
+
   it("fails when the build declares a routing tier but its Deployment is absent", async () => {
     vi.mocked(execCapture).mockImplementation(cluster({ routingDeploymentMissing: true }) as never);
 
@@ -747,7 +919,7 @@ describe("runCutover — A2: the two rollout gates budget the shapes they actual
     );
     // The occupancy term must be the KUBELET's ceiling, not preStop + the pool server's
     // application drain: that sum is both smaller and not a bound at all, since
-    // ADAPTER_K8S_SHUTDOWN_GRACE_MS is a documented operator knob.
+    // the server's drain budget is a derived setting, not a ceiling the kubelet enforces.
     expect(TERMINATION_GRACE_SECONDS).toBeGreaterThan(PRESTOP_DRAIN_SECONDS);
     const { renderDeployment } = await import("../../src/emit/templates/deployment.js");
     const manifest = renderDeployment({
@@ -767,6 +939,89 @@ describe("runCutover — A2: the two rollout gates budget the shapes they actual
         MIN_READY_SECONDS,
     );
     expect(ROLLOUT_TIMEOUT_FLOOR_SECONDS).toBeGreaterThan(POOL_POD_AVAILABLE_BUDGET_SECONDS * 2);
+    // `rollout.minReadySeconds` is configurable, and D1 still waits the constant: the largest
+    // value config accepts must leave one pod inside it.
+    expect(POOL_POD_AVAILABLE_BUDGET_CEILING_SECONDS).toBe(
+      STARTUP_PROBE_BUDGET_SECONDS +
+        READINESS_PROBE_PERIOD_SECONDS * READINESS_PROBE_FAILURE_THRESHOLD +
+        MAX_MIN_READY_SECONDS,
+    );
+    expect(ROLLOUT_TIMEOUT_FLOOR_SECONDS).toBeGreaterThan(
+      POOL_POD_AVAILABLE_BUDGET_CEILING_SECONDS,
+    );
+  });
+});
+
+describe("runCutover — diagnostics name the app container", () => {
+  it("D7's failure diagnostics exec and read logs with -c pool-server", async () => {
+    // A pool pod also runs the compression proxy (and optionally the middle cache). Neither
+    // has `node`, and their logs are not what explains a pod that is not Ready.
+    vi.mocked(execCapture).mockImplementation(
+      cluster({ podsReady: false, readyPerPool: { ssr: 1 } }) as never,
+    );
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    vi.useFakeTimers();
+    const run = runCutover(inputs(), deps);
+    const assertion = expect(run).rejects.toBeInstanceOf(CutoverExitError);
+    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
+    await assertion;
+
+    const calls = vi.mocked(execCapture).mock.calls.map(([, args]) => args);
+    const execs = calls.filter((args) => args[0] === "exec");
+    const logs = calls.filter((args) => args[0] === "logs");
+    expect(execs.length).toBeGreaterThan(0);
+    expect(logs.length).toBeGreaterThan(0);
+    for (const args of [...execs, ...logs]) {
+      expect(args[args.indexOf("-c") + 1]).toBe("pool-server");
+      // `-c` must precede `--`, or kubectl passes it to the container's command.
+      if (args.includes("--")) expect(args.indexOf("-c")).toBeLessThan(args.indexOf("--"));
+    }
+  });
+});
+
+describe("runCutover — the capacity gate never accepts less than the new build's HPA floor", () => {
+  // GitOps bundles do not render `replicas` on pool Deployments (a reconciler would keep
+  // resetting it against the HPA), so a fresh Deployment starts at the API default of 1 and
+  // the HPA lifts it to minReplicas a moment later. D1's rollout wait can return in that gap.
+  it("a first deploy waits for minReplicas, not for one ready pod", async () => {
+    vi.mocked(execCapture).mockImplementation(
+      cluster({ newBuildHpa: { min: 3, max: 6 }, readyPerPool: { ssr: 1 } }) as never,
+    );
+
+    vi.useFakeTimers();
+    const run = runCutover(inputs({ previousBuildId: null }), deps);
+    const assertion = expect(run).rejects.toBeInstanceOf(CutoverExitError);
+    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
+    await assertion;
+
+    expect(events.some((e) => e.startsWith("patch:"))).toBe(false);
+    expect(vi.mocked(writeState)).not.toHaveBeenCalled();
+  });
+
+  it("cuts over once the floor is ready, and an outgoing count above the floor still wins", async () => {
+    vi.mocked(execCapture).mockImplementation(
+      cluster({ newBuildHpa: { min: 3, max: 6 }, readyPerPool: { ssr: 3 } }) as never,
+    );
+    await runCutover(inputs({ previousBuildId: null }), deps);
+    expect(events.some((e) => e.startsWith("patch:"))).toBe(true);
+
+    vi.clearAllMocks();
+    events.length = 0;
+    vi.mocked(writeState).mockResolvedValue(undefined);
+    vi.mocked(execCapture).mockImplementation(
+      cluster({
+        newBuildHpa: { min: 3, max: 6 },
+        newBuildReplicas: 3,
+        readyPerPool: { ssr: 3 },
+      }) as never,
+    );
+    vi.useFakeTimers();
+    const run = runCutover(inputs({ previousReplicasByPool: new Map([["ssr", 5]]) }), deps);
+    const assertion = expect(run).rejects.toBeInstanceOf(CutoverExitError);
+    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
+    await assertion;
+    expect(events.some((e) => e.startsWith("patch:"))).toBe(false);
   });
 });
 
@@ -807,7 +1062,7 @@ describe("runCutover — N64: the capacity gate requires the outgoing build's li
     vi.useFakeTimers();
     const run = runCutover(inputs({ previousReplicasByPool: new Map([["ssr", 6]]) }), deps);
     const assertion = expect(run).rejects.toBeInstanceOf(CutoverExitError);
-    for (let i = 0; i < 30; i++) await vi.advanceTimersByTimeAsync(5000);
+    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
     await assertion;
 
     expect(events.some((e) => e.startsWith("patch:"))).toBe(false);
@@ -838,7 +1093,7 @@ describe("runCutover — N64: the capacity gate requires the outgoing build's li
       deps,
     );
     const assertion = expect(run).rejects.toBeInstanceOf(CutoverExitError);
-    for (let i = 0; i < 30; i++) await vi.advanceTimersByTimeAsync(5000);
+    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
     await assertion;
 
     expect(printedErrors()).toContain("api: 1/3 ready");
@@ -860,7 +1115,7 @@ describe("runCutover — N64: the capacity gate requires the outgoing build's li
       deps,
     );
     const assertion = expect(run).rejects.toBeInstanceOf(CutoverExitError);
-    for (let i = 0; i < 30; i++) await vi.advanceTimersByTimeAsync(5000);
+    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
     await assertion;
 
     expect(printedErrors()).toContain("api: 0/1 ready");
@@ -873,7 +1128,7 @@ describe("runCutover — N64: the capacity gate requires the outgoing build's li
     vi.useFakeTimers();
     const run = runCutover(inputs(), deps);
     const assertion = expect(run).rejects.toBeInstanceOf(CutoverExitError);
-    for (let i = 0; i < 30; i++) await vi.advanceTimersByTimeAsync(5000);
+    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
     await assertion;
 
     const probes = vi.mocked(execCapture).mock.calls.filter(([, a]) => a[0] === "exec");
@@ -1170,6 +1425,73 @@ describe("jobMain — the poison pill", () => {
   });
   afterEach(() => rmSync(metadataDir, { recursive: true, force: true }));
 
+  it("removes superseded ExternalSecret owners and keeps current, rollback and Valkey owners", async () => {
+    const obsolete = internalSecretName(RELEASE, "superseded");
+    const names = [
+      obsolete,
+      internalSecretName(RELEASE, BUILD),
+      internalSecretName(RELEASE, PREV),
+      `${RELEASE}-valkey`,
+    ];
+    const live = cluster({ gcDeployments: [] });
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      if (args[0] === "get" && args[1] === "externalsecrets.external-secrets.io") {
+        return {
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            items: names.map((name) => ({
+              metadata: { name },
+              spec: { target: { name, creationPolicy: "Owner" } },
+            })),
+          }),
+        };
+      }
+      return live(cmd, args);
+    });
+    await runCutover(inputs({ hasExternalSecrets: true }), deps);
+    expect(
+      vi
+        .mocked(execCapture)
+        .mock.calls.filter(
+          ([, args]) => args[0] === "delete" && args[1] === "externalsecrets.external-secrets.io",
+        )
+        .map(([, args]) => args[2]),
+    ).toEqual([obsolete]);
+  });
+
+  it("retries a partial sync until the expected pool Deployment exists", async () => {
+    vi.useFakeTimers();
+    const live = cluster();
+    let lists = 0;
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      if (args[1] === "deployments" && args.some((arg) => arg.includes("version="))) {
+        if (++lists === 1) return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      return live(cmd, args);
+    });
+    try {
+      const promotion = jobMain(env());
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(promotion).resolves.toBe(0);
+      expect(lists).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves a serving build eligible to commit state after an E2 write failure", async () => {
+    vi.mocked(execCapture).mockImplementation(cluster() as never);
+    vi.mocked(writeState).mockRejectedValueOnce(new Error("write failed"));
+    expect(await jobMain(env())).toBe(1);
+    expect(vi.mocked(writeState)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(writeState).mock.calls[0]![1].buildId).toBe(BUILD);
+
+    vi.mocked(execCapture).mockImplementation(cluster({ serviceVersion: BUILD }) as never);
+    expect(await jobMain(env())).toBe(0);
+    expect(vi.mocked(writeState).mock.calls[1]![1].buildId).toBe(BUILD);
+  });
+
   it("records the FAILED promotion in the state ConfigMap and exits nonzero", async () => {
     vi.mocked(execCapture).mockImplementation(
       cluster({ rolloutFailsFor: `${RELEASE}-ssr-${BUILD}` }) as never,
@@ -1222,7 +1544,20 @@ describe("jobMain — the poison pill", () => {
     // and exit 0: re-running the gate battery on a Tuesday config tweak is noise, and
     // re-running the warm-up is a capacity wobble.
     vi.mocked(readState).mockResolvedValue({ ...STATE, buildId: BUILD });
-    vi.mocked(execCapture).mockResolvedValue({ exitCode: 0, stdout: BUILD, stderr: "" } as never);
+    vi.mocked(execCapture).mockResolvedValue({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        kind: "Service",
+        spec: {
+          selector: {
+            "app.kubernetes.io/name": RELEASE,
+            "app.kubernetes.io/component": "ssr",
+            "app.kubernetes.io/version": BUILD,
+          },
+        },
+      }),
+      stderr: "",
+    } as never);
 
     expect(await jobMain(env())).toBe(0);
     expect(vi.mocked(writeState)).not.toHaveBeenCalled();

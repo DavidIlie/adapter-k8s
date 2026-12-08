@@ -2,7 +2,17 @@
 import { existsSync, readFileSync } from "node:fs";
 import readline from "node:readline";
 import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
-import { cliServiceAccountEmail, deployExtRoleId, deployServiceAccountEmail } from "./init.js";
+import { EXTERNAL_SECRET_COMPONENT } from "../emit/templates/external-secret.js";
+import {
+  EMIT_METADATA_COMPONENT,
+  cutoverCloudAccountEmail,
+} from "../emit/templates/cutover-job.js";
+import {
+  cliServiceAccountEmail,
+  cutoverCloudRoleId,
+  deployExtRoleId,
+  deployServiceAccountEmail,
+} from "./init.js";
 import { sanitizeForTerminal } from "./terminal.js";
 import { INTERNAL_SECRET_COMPONENT } from "../emit/templates/internal-secret.js";
 import { ROUTING_MANIFEST_SNAPSHOT_COMPONENT } from "../emit/templates/routing-manifest-configmap.js";
@@ -30,7 +40,7 @@ import type {
   KubernetesOwnedObject,
   RetainedExternalResource,
 } from "../composition-plan/index.js";
-import { buildDeleteMemorystoreCommand } from "./provision-cache.js";
+import { buildDeleteMemorystoreCommand, cacheInstanceName } from "./provision-cache.js";
 import { cleanupManagedCache } from "./managed-cache-cleanup.js";
 import { hasDeletionFailureMarker, isAlreadyGoneError } from "./deletion-outcome.js";
 
@@ -181,6 +191,7 @@ function parseOwnedHpaNames(stdout: string, deployments: PoolDeploymentIdentity[
 }
 
 type StablePoolResourceKind =
+  | "networkpolicy"
   | "service"
   | "poddisruptionbudget"
   | "healthcheckpolicy"
@@ -202,6 +213,7 @@ function parseStablePoolResourceNames(
     };
     spec?: {
       selector?: Record<string, unknown>;
+      podSelector?: Record<string, unknown>;
       targetRef?: { group?: unknown; kind?: unknown; name?: unknown };
     };
   }[]) {
@@ -209,12 +221,18 @@ function parseStablePoolResourceNames(
     const labels = item?.metadata?.labels;
     const annotations = item?.metadata?.annotations;
     const component = labels?.["app.kubernetes.io/component"];
+    const helmRelease = annotations?.["meta.helm.sh/release-name"];
+    const helmNamespace = annotations?.["meta.helm.sh/release-namespace"];
+    const reconcilerOwnedPolicy =
+      kind === "networkpolicy" &&
+      helmRelease === undefined &&
+      helmNamespace === undefined &&
+      annotations?.["helm.sh/resource-policy"] === "keep";
     if (
       typeof name !== "string" ||
       labels?.["app.kubernetes.io/name"] !== releaseName ||
       labels?.[ADAPTER_RELEASE_LABEL] !== releaseName ||
-      annotations?.["meta.helm.sh/release-name"] !== releaseName ||
-      annotations?.["meta.helm.sh/release-namespace"] !== namespace ||
+      (!reconcilerOwnedPolicy && (helmRelease !== releaseName || helmNamespace !== namespace)) ||
       typeof component !== "string"
     ) {
       throw new Error(
@@ -225,7 +243,7 @@ function parseStablePoolResourceNames(
     assertSafePoolName(component);
     const resourceNames = stablePoolResourceNames(releaseName, component);
     const expected =
-      kind === "service"
+      kind === "service" || kind === "networkpolicy"
         ? resourceNames.service
         : kind === "poddisruptionbudget"
           ? resourceNames.pdb
@@ -246,15 +264,14 @@ function parseStablePoolResourceNames(
     ) {
       throw new Error(`Retained service "${name}" does not select its exact pool identity`);
     }
-    if (kind === "poddisruptionbudget") {
-      const matchLabels = selector?.matchLabels as Record<string, unknown> | undefined;
+    if (kind === "poddisruptionbudget" || kind === "networkpolicy") {
+      const policySelector = kind === "networkpolicy" ? item.spec?.podSelector : selector;
+      const matchLabels = policySelector?.matchLabels as Record<string, unknown> | undefined;
       if (
         matchLabels?.["app.kubernetes.io/name"] !== releaseName ||
         matchLabels?.["app.kubernetes.io/component"] !== component
       ) {
-        throw new Error(
-          `Retained poddisruptionbudget "${name}" does not select its exact pool identity`,
-        );
+        throw new Error(`Retained ${kind} "${name}" does not select its exact pool identity`);
       }
     }
     if (
@@ -659,6 +676,7 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
     args: string[];
     description: string;
     warning?: string;
+    missingApi?: string;
   }): Promise<boolean> => {
     if (dryRun) {
       console.log(`  [dry-run] kubectl ${options.args.join(" ")}`);
@@ -667,7 +685,19 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
     const result = await execCapture("kubectl", options.args, {
       timeoutMs: EXEC_TIMEOUTS.kubectl,
     });
-    if (result.exitCode === 0 || isAlreadyGoneError(result.stderr)) return true;
+    if (
+      result.exitCode === 0 ||
+      isAlreadyGoneError(result.stderr) ||
+      (options.missingApi &&
+        (result.stderr.includes(
+          `the server doesn't have a resource type "${options.missingApi}"`,
+        ) ||
+          result.stderr.includes(
+            `the server doesn't have a resource type "${options.missingApi}.external-secrets.io"`,
+          )) &&
+        !hasDeletionFailureMarker(result.stderr))
+    )
+      return true;
     const detail = sanitizeForTerminal(result.stderr.trim()) || `exit ${result.exitCode}`;
     console.warn(
       `    WARNING: ${options.warning ?? `could not delete ${options.description}`}: ${detail}.`,
@@ -941,6 +971,65 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
     }
   }
 
+  // The routing-service NetworkPolicy carries `helm.sh/resource-policy: keep` (kept at birth in
+  // cutover-job mode and stamped before an ext_proc → portableRouting switch so terminating
+  // routing pods stay behind their allowlist), so `helm uninstall` leaves it behind. Delete it
+  // by exact name, and only after verifying it is this release's routing policy (review r2 P2).
+  {
+    const routingPolicyName = `${releaseName}-routing-service`;
+    const getArgs = ["get", "networkpolicy", routingPolicyName, "-n", namespace, "-o", "json"];
+    if (dryRun) {
+      console.log(`  [dry-run] kubectl ${getArgs.join(" ")}`);
+      console.log(
+        `  [dry-run] kubectl delete networkpolicy ${routingPolicyName} -n ${namespace} --ignore-not-found`,
+      );
+    } else {
+      const got = await execCapture("kubectl", getArgs, { timeoutMs: EXEC_TIMEOUTS.kubectl });
+      if (got.exitCode === 0 && got.stdout.trim()) {
+        let policy:
+          | { kind?: string; metadata?: { name?: string; labels?: Record<string, string> } }
+          | undefined;
+        try {
+          policy = JSON.parse(got.stdout) as typeof policy;
+        } catch {
+          policy = undefined;
+        }
+        const labels = policy?.metadata?.labels;
+        const isThatPolicy =
+          policy?.kind === "NetworkPolicy" && policy.metadata?.name === routingPolicyName;
+        if (!isThatPolicy) {
+          // Not a NetworkPolicy object by that name: nothing of ours to clean up.
+        } else if (
+          labels?.["app.kubernetes.io/name"] === releaseName &&
+          labels?.["app.kubernetes.io/component"] === "routing-service"
+        ) {
+          await deleteOwnedKubernetes({
+            args: [
+              "delete",
+              "networkpolicy",
+              routingPolicyName,
+              "-n",
+              namespace,
+              "--ignore-not-found",
+            ],
+            description: `retained routing NetworkPolicy "${routingPolicyName}"`,
+          });
+        } else {
+          console.warn(
+            `    WARNING: NetworkPolicy "${routingPolicyName}" exists but does not carry this ` +
+              `release's routing-service labels; leaving it in place.`,
+          );
+        }
+      } else if (got.exitCode !== 0 && !isAlreadyGoneError(got.stderr)) {
+        console.warn(
+          `    WARNING: could not read NetworkPolicy "${routingPolicyName}": ` +
+            `${sanitizeForTerminal(got.stderr.trim()) || `exit ${got.exitCode}`}`,
+        );
+        failures.push(`routing NetworkPolicy "${routingPolicyName}"`);
+      }
+    }
+  }
+
   // Deploy transfers the outgoing pool Deployments and HPAs out of Helm's release manifest
   // with `helm.sh/resource-policy: keep`. That is required for an abort-safe blue/green rollout,
   // but it also means `helm uninstall` intentionally leaves those objects behind. A failed deploy
@@ -959,6 +1048,7 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
   }
   for (const { kind, description } of [
     { kind: "deployment", description: "retained pool Deployments" },
+    { kind: "service", description: "retained versioned pool Services" },
     { kind: "hpa", description: "retained pool HPAs" },
   ]) {
     const deleteArgs = [
@@ -979,9 +1069,14 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
   // exact dedicated release identity, then validate every component and helper-equivalent derived
   // name before deleting it by exact name. The routing tier uses component=routing-service and is
   // intentionally excluded even if a future migration gives it the same ownership label.
-  const retainedStableSelector = `${ADAPTER_RELEASE_LABEL}=${releaseName},app.kubernetes.io/name=${releaseName}`;
+  const retainedStableSelector = `${ADAPTER_RELEASE_LABEL}=${releaseName},app.kubernetes.io/name=${releaseName},!app.kubernetes.io/version`;
   for (const { kind, description, apiOptional } of [
     { kind: "service", description: "retained stable pool Services", apiOptional: false },
+    {
+      kind: "networkpolicy",
+      description: "retained stable pool NetworkPolicies",
+      apiOptional: false,
+    },
     {
       kind: "poddisruptionbudget",
       description: "retained stable pool PodDisruptionBudgets",
@@ -1043,6 +1138,46 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
       });
     }
   }
+
+  // Delete ExternalSecret owners before dispatch Secrets so ESO cannot recreate them.
+  await deleteOwnedKubernetes({
+    args: [
+      "delete",
+      "externalsecrets.external-secrets.io",
+      "-n",
+      namespace,
+      "-l",
+      `app.kubernetes.io/name=${releaseName},app.kubernetes.io/component=${EXTERNAL_SECRET_COMPONENT}`,
+      "--ignore-not-found",
+    ],
+    missingApi: "externalsecrets",
+    description: "adapter ExternalSecrets",
+  });
+  await deleteOwnedKubernetes({
+    args: [
+      "delete",
+      "configmap",
+      "-n",
+      namespace,
+      "-l",
+      `app.kubernetes.io/name=${releaseName},app.kubernetes.io/component=${EMIT_METADATA_COMPONENT}`,
+      "--ignore-not-found",
+    ],
+    description: "retained GitOps emit metadata",
+  });
+
+  await deleteOwnedKubernetes({
+    args: [
+      "delete",
+      "secret",
+      "-n",
+      namespace,
+      "-l",
+      `app.kubernetes.io/name=${releaseName},app.kubernetes.io/component=valkey-secret`,
+      "--ignore-not-found",
+    ],
+    description: "retained Valkey credentials",
+  });
 
   const plannedObjects = new Map<string, KubernetesOwnedObject>();
   for (const snapshot of plannedSnapshots) {
@@ -1189,7 +1324,11 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
     }
     for (const [operationKey, operation] of operations) {
       const cleanup = buildExternalCleanupCommand(operation);
-      if (!locallyAuthorizedExternalOperations.has(operationKey)) {
+      if (
+        !locallyAuthorizedExternalOperations.has(operationKey) ||
+        (operation.kind === "gcp-memorystore" &&
+          operation.name !== cacheInstanceName(releaseName, namespace))
+      ) {
         skippedExternalCleanup.push(cleanup);
         continue;
       }
@@ -1254,16 +1393,17 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
       }
     }
 
-    // Delete the service accounts. S6: init creates TWO — the Workload-Identity-bound
+    // Delete the service accounts. S6: init separates the Workload-Identity-bound
     // `<release>-deploy` (the route-extension Job) and `<release>-cli`, which holds the bucket
     // objectAdmin and Artifact Registry writer grants and is bound to nothing in the cluster.
-    // BOTH are release-scoped, so both go here: leaving `<release>-cli` behind would leave a
+    // The accounts are release-scoped: leaving `<release>-cli` behind would leave a
     // live identity with write access to a bucket and a registry for a release that no longer
     // exists, which is the "destroy silently leaves infra" gap in its most sensitive form.
     if (projectId) {
       for (const { label, saEmail } of [
         { label: "deploy", saEmail: deployServiceAccountEmail(releaseName, projectId) },
         { label: "CLI", saEmail: cliServiceAccountEmail(releaseName, projectId) },
+        { label: "cutover", saEmail: cutoverCloudAccountEmail(releaseName, namespace, projectId) },
       ]) {
         const saArgs = [
           "iam",
@@ -1299,9 +1439,30 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
     // Memorystore has independent project/region coordinates. Delete it even when the cluster
     // project is absent; coupling this to `projectId` leaked paid state from partial legacy files.
     const cacheProjectId: string | undefined = infra.cacheProjectId ?? projectId;
-    const cacheRegion: string | undefined = infra.cacheRegion ?? region;
-    if (cacheProjectId && cacheRegion) {
-      const cache = buildDeleteMemorystoreCommand(releaseName, cacheRegion, cacheProjectId);
+    const cacheRegion = infra.cacheRegion ?? (namespace === "default" ? region : undefined);
+    if (
+      namespace !== "default" &&
+      !infra.cacheInstanceName &&
+      infra.cacheRegion &&
+      cacheProjectId
+    ) {
+      const legacy = buildDeleteMemorystoreCommand(releaseName, infra.cacheRegion, cacheProjectId);
+      skippedExternalCleanup.push({ ...legacy, command: "gcloud" });
+    }
+    if (cacheProjectId && cacheRegion && (namespace === "default" || infra.cacheInstanceName)) {
+      const cacheNamespace = infra.cacheInstanceName ? namespace : undefined;
+      if (
+        infra.cacheInstanceName &&
+        infra.cacheInstanceName !== cacheInstanceName(releaseName, namespace)
+      ) {
+        throw new Error("Recorded Memorystore identity does not match the release namespace");
+      }
+      const cache = buildDeleteMemorystoreCommand(
+        releaseName,
+        cacheRegion,
+        cacheProjectId,
+        cacheNamespace,
+      );
       if (dryRun) {
         console.log(`  [dry-run] ${cache.command} ${cache.args.join(" ")}`);
       } else {
@@ -1372,6 +1533,19 @@ export async function runDestroy(options: DestroyOptions): Promise<void> {
     for (const resource of retainedResources.values()) {
       const guidance = retainedResourceGuidance(resource);
       console.log(`    • ${guidance.description}: ${guidance.command}`);
+    }
+  }
+
+  if (!usesCompositionPlan && projectId) {
+    const role = cutoverCloudRoleId(releaseName, namespace);
+    const args = ["iam", "roles", "delete", role, `--project=${projectId}`, "--quiet"];
+    if (dryRun) {
+      console.log(`  [dry-run] gcloud ${args.join(" ")}`);
+    } else {
+      const result = await execCapture("gcloud", args, { timeoutMs: EXEC_TIMEOUTS.cloudOperation });
+      if (result.exitCode !== 0 && !isAlreadyGoneError(result.stderr)) {
+        failures.push(`custom IAM role "${role}"`);
+      }
     }
   }
 

@@ -34,15 +34,15 @@ jobs:
       # 1. Build—the adapter generates .k8s-adapter/output/
       - run: NEXT_ADAPTER_PATH=@next-community/adapter-k8s npx next build
 
-      # 2. Build + push images (any of docker/podman/nerdctl)
+      # 2. Build + push images (any of docker/podman/nerdctl; default repos are release-scoped)
       - run: |
-          docker build --platform=linux/amd64 -t $REGISTRY/nextjs-app-default:$BUILD_ID \
+          docker build --platform=linux/amd64 -t $REGISTRY/my-app-default:$BUILD_ID \
             .k8s-adapter/output/pools/default
-          docker push $REGISTRY/nextjs-app-default:$BUILD_ID
+          docker push $REGISTRY/my-app-default:$BUILD_ID
           docker build --platform=linux/amd64 -f .k8s-adapter/output/routing-service/Dockerfile \
-            -t $REGISTRY/routing-service:$BUILD_ID \
+            -t $REGISTRY/my-app-routing-service:$BUILD_ID \
             .k8s-adapter/output/routing-service
-          docker push $REGISTRY/routing-service:$BUILD_ID
+          docker push $REGISTRY/my-app-routing-service:$BUILD_ID
 
       # 3. Deploy
       - run: |
@@ -55,7 +55,7 @@ jobs:
 
 The Helm chart is self-contained: it includes the traffic-extension registration Job that attaches the routing-service NEG and registers the ext_proc extension, so `helm upgrade` wires the load balancer for you.
 
-> Rendering the chart in CI instead of hand-assembling this pipeline? `adapter-k8s emit` produces a committable bundle with the digests, CIDRs, and traffic pointer already pinned — see [GitOps](./gitops.md). The cutover and retention steps below still apply to it verbatim (`cutover.mode: none`).
+> Rendering the chart in CI instead of hand-assembling this pipeline? `adapter-k8s emit` produces a committable bundle with the digests, CIDRs, and traffic pointer already pinned — see [GitOps](./gitops.md). By default `emit` always runs a fresh `next build`; if a preceding CI step already ran `next build` with the adapter enabled, pass `--skip-build`. The cutover and retention steps below still apply to it verbatim (`cutover.mode: none`).
 
 ## The NetworkPolicy CIDR guard
 
@@ -82,9 +82,9 @@ Resolve the digest from the registry, never from the local daemon:
 
 ```bash
 DIGEST=$(gcloud artifacts docker images describe \
-  $REGISTRY/nextjs-app-default:$BUILD_ID \
+  $REGISTRY/my-app-default:$BUILD_ID \
   --format='value(image_summary.digest)')
-# deploy $REGISTRY/nextjs-app-default@$DIGEST
+# deploy $REGISTRY/my-app-default@$DIGEST
 ```
 
 This is a correctness requirement: podman converts the manifest on push, so its local `RepoDigest` does not match what the registry stores (measured with podman 6.0.1 against Artifact Registry). Deploying the local value yields `ImagePullBackOff`, because kubelet pulls from the registry and the registry is the authority.
@@ -101,6 +101,8 @@ kubectl patch service <release>-<pool> --type=json \
 Before patching, verify each new pod answers `/readyz` directly on the pod (e.g. `kubectl exec`/port-forward), not via load-balancer backend health—`/readyz` is the pod's own verdict and answers 503 until instrumentation registration has succeeded and at least one route module has imported.
 
 The selector flip is atomic, but the load balancer reprograms the standalone NEG asynchronously; expect a few seconds where the LB catches up to the new endpoints.
+
+When adding or renaming pools on the legacy ingress path (`provider.gke` / `provider.generic`), `values.yaml`'s `establishedPools` withholds newly added pools' direct HTTPRoute rules until the next build (or a post-cutover HTTPRoute re-apply with all pools established) so requests route through an established pool rendered by the chart rather than a zero-endpoint Service. If a manual pipeline renames **every** pool at once (no overlapping pool names between builds) without retaining and redirecting the removed pool's stable Service, the catch-all stays on the incoming pool Service and returns 503 from `helm upgrade` until the selector patch completes; keep at least one pool name across the transition for zero-downtime manual pool renames.
 
 ### Retention: `helm upgrade` deletes your rollback target unless you keep it
 

@@ -1,9 +1,11 @@
+import { GkeBackends } from "../cutover/gke-backends.js";
 // src/cli/cdn-invalidate.ts
 import path from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { sanitizeForTerminal } from "./terminal.js";
 import { EXEC_TIMEOUTS } from "./exec.js";
 import { RECORDED_CDN_TAG_PATTERN } from "../cdn-tags.js";
+import { forwardingRuleIpFilter } from "../emit/templates/utils.js";
 
 export type Runner = (
   cmd: string,
@@ -40,6 +42,19 @@ export async function resolveCdnUrlMaps(
   releaseName: string,
   run: Runner,
 ): Promise<string[]> {
+  return (await discoverCdnUrlMaps(projectId, releaseName, run)).urlMaps;
+}
+
+/**
+ * resolveCdnUrlMaps, plus the target proxies that could not be described. Their url-maps are
+ * not invalidated, so invalidateCdnBuildTag reports the purge as partial instead of complete
+ * (integration review F3).
+ */
+export async function discoverCdnUrlMaps(
+  projectId: string,
+  releaseName: string,
+  run: Runner,
+): Promise<{ urlMaps: string[]; unreadable: string[] }> {
   const ip = okOut(
     await run(
       "gcloud",
@@ -55,7 +70,13 @@ export async function resolveCdnUrlMaps(
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     ),
   );
-  if (!ip) return [];
+  if (!ip) return { urlMaps: [], unreadable: [] };
+  let filter: string;
+  try {
+    filter = forwardingRuleIpFilter(ip);
+  } catch {
+    return { urlMaps: [], unreadable: [] }; // not an address — the caller warns and skips
+  }
 
   const frRes = await run(
     "gcloud",
@@ -64,18 +85,19 @@ export async function resolveCdnUrlMaps(
       "forwarding-rules",
       "list",
       `--project=${projectId}`,
-      `--filter=IPAddress=${ip}`,
+      `--filter=${filter}`,
       "--format=value(target)",
     ],
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
   );
-  if (frRes.exitCode !== 0) return [];
+  if (frRes.exitCode !== 0) return { urlMaps: [], unreadable: [] };
 
   const targets = frRes.stdout
     .split("\n")
     .map((s) => s.trim())
     .filter(Boolean);
   const urlMaps: string[] = [];
+  const unreadable: string[] = [];
   for (const target of targets) {
     const kind = target.includes("targetHttpsProxies")
       ? "target-https-proxies"
@@ -83,26 +105,35 @@ export async function resolveCdnUrlMaps(
         ? "target-http-proxies"
         : null;
     if (!kind) continue; // unknown target type — do not guess
-    const urlMap = okOut(
-      await run(
-        "gcloud",
-        [
-          "compute",
-          kind,
-          "describe",
-          basename(target),
-          "--global",
-          `--project=${projectId}`,
-          "--format=value(urlMap)",
-        ],
-        { timeoutMs: EXEC_TIMEOUTS.kubectl },
-      ),
+    const described = await run(
+      "gcloud",
+      [
+        "compute",
+        kind,
+        "describe",
+        basename(target),
+        "--global",
+        `--project=${projectId}`,
+        "--format=value(urlMap)",
+      ],
+      { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
-    if (!urlMap) continue; // this proxy is unreadable — keep going, the others still matter
+    const urlMap = okOut(described);
+    if (!urlMap) {
+      // This proxy is unreadable — keep going, the others still matter, but report it: its
+      // url-map is not purged.
+      unreadable.push(
+        `${kind}/${basename(target)}` +
+          (described.exitCode !== 0
+            ? ` (${sanitizeForTerminal(described.stderr.trim()).slice(0, 120)})`
+            : " (no url-map)"),
+      );
+      continue;
+    }
     const name = basename(urlMap);
     if (name && !urlMaps.includes(name)) urlMaps.push(name);
   }
-  return urlMaps;
+  return { urlMaps, unreadable };
 }
 
 /**
@@ -128,6 +159,7 @@ export async function invalidateCdnBuildTag(opts: {
   projectId: string;
   releaseName: string;
   outputDir: string;
+  inCluster?: boolean;
   buildId: string | undefined;
   /** Cache-Tag recorded in deploy state at the outgoing build's deploy (M13). */
   recordedTag?: string | undefined;
@@ -145,7 +177,22 @@ export async function invalidateCdnBuildTag(opts: {
     }
   }
 
-  const urlMaps = await resolveCdnUrlMaps(opts.projectId, opts.releaseName, opts.run);
+  const cloud = opts.inCluster ? new GkeBackends(opts.projectId) : undefined;
+  const { urlMaps, unreadable } = cloud
+    ? await cloud.cdnUrlMaps(`${opts.releaseName}-ip`)
+    : await discoverCdnUrlMaps(opts.projectId, opts.releaseName, opts.run);
+  // F3: a proxy that could not be read is a url-map that will NOT be purged. Say which, every
+  // time — it is the N27 failure (the redirect map purged, the serving map left stale) with the
+  // throw that used to expose it removed.
+  if (unreadable.length > 0) {
+    opts.log(
+      `  ! CDN invalidation INCOMPLETE: could not read ${unreadable.length} target ` +
+        `prox${unreadable.length === 1 ? "y" : "ies"} behind the release IP: ` +
+        `${unreadable.join("; ")}. Their url-maps are NOT invalidated (non-fatal) — the ` +
+        `outgoing build's cached entries behind them keep serving until their TTL. Purge by ` +
+        `hand: gcloud compute url-maps invalidate-cdn-cache <url-map> --path=/* --global`,
+    );
+  }
   if (urlMaps.length === 0) {
     opts.log(
       "  ! CDN invalidation skipped: could not resolve ANY url-map behind the release IP " +
@@ -173,21 +220,26 @@ export async function invalidateCdnBuildTag(opts: {
         : `  → Invalidating CDN cache for outgoing build (no recorded tag — full purge ` +
             `--path=/*) on ${urlMap}...`,
     );
-    const r = await opts.run(
-      "gcloud",
-      [
-        "compute",
-        "url-maps",
-        "invalidate-cdn-cache",
-        urlMap,
-        // M13: recorded tag when we have one (precise, cheap); otherwise the outgoing
-        // build's entries carry unknown/no tags and only a path wildcard reaches them.
-        recordedTag ? `--tags=${recordedTag}` : "--path=/*",
-        "--global",
-        `--project=${opts.projectId}`,
-      ], // no --async: wait for the operation to complete
-      { timeoutMs: CDN_INVALIDATE_TIMEOUT_MS },
-    );
+    const r = cloud
+      ? await cloud.invalidateCache(urlMap, recordedTag, CDN_INVALIDATE_TIMEOUT_MS).then(
+          () => ({ exitCode: 0, stderr: "" }),
+          (error) => ({ exitCode: 1, stderr: String(error) }),
+        )
+      : await opts.run(
+          "gcloud",
+          [
+            "compute",
+            "url-maps",
+            "invalidate-cdn-cache",
+            urlMap,
+            // M13: recorded tag when we have one (precise, cheap); otherwise the outgoing
+            // build's entries carry unknown/no tags and only a path wildcard reaches them.
+            recordedTag ? `--tags=${recordedTag}` : "--path=/*",
+            "--global",
+            `--project=${opts.projectId}`,
+          ], // no --async: wait for the operation to complete
+          { timeoutMs: CDN_INVALIDATE_TIMEOUT_MS },
+        );
     if (r.exitCode !== 0) {
       failures++;
       opts.log(
@@ -198,9 +250,13 @@ export async function invalidateCdnBuildTag(opts: {
       );
     }
   }
-  if (failures === 0) {
+  const maps = `${urlMaps.length} url-map${urlMaps.length === 1 ? "" : "s"}`;
+  if (failures === 0 && unreadable.length === 0) {
+    opts.log(`  → CDN cache invalidation complete ✓ (${maps})`);
+  } else if (failures === 0) {
     opts.log(
-      `  → CDN cache invalidation complete ✓ (${urlMaps.length} url-map${urlMaps.length === 1 ? "" : "s"})`,
+      `  → CDN cache invalidation PARTIAL: ${maps} invalidated, ${unreadable.length} ` +
+        `target prox${unreadable.length === 1 ? "y" : "ies"} unreadable (see above)`,
     );
   }
 }

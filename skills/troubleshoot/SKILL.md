@@ -10,7 +10,7 @@ You are a diagnosis orchestrator for @next-community/adapter-k8s releases. Do no
 ## Rules
 
 - **Doctor first, always.** It checks tools, `infrastructure.json`, `adapter.config.*`, deploy state, Gateway/HTTPRoute acceptance, per-pool Deployment health, active Service endpoints, pod logs, LB backend health, ext_proc wiring, and per-host DNS/TLS — in one pass. Exit code 1 means at least one FAIL.
-- **Trust names, not labels.** Release name resolution is: `--release-name` flag → `releaseName` in `.k8s-adapter/infrastructure.json` → sanitized directory name. Running doctor from the wrong directory targets the wrong cluster (`e2e-cluster` vs `test-app-cluster`).
+- **Trust names, not labels.** Release name resolution is: `--release-name` flag → digest-verified local composition plan → `releaseName` in `.k8s-adapter/infrastructure.json` → sanitized directory name. Running doctor from the wrong directory without a verified plan or persisted file targets the wrong cluster.
 - **A "Deploy state" FAIL blocks deploy** — deploy refuses to run until cluster state is readable, because an unreadable state would look like a first deploy.
 - **Never edit the `<release>-routing-manifest` ConfigMap or Service selectors by hand.** The routing pod refuses to start on a manifest that does not match its baked copy (fail-closed by design), and deploy/rollback patch Services by name because Helm rewrites the `managed-by` label.
 - If a fix requires redeploying, re-run without `--skip-build` — the chart bakes registry, namespace, platform, and manifest at build time.
@@ -34,12 +34,14 @@ npx adapter-k8s describe
 Branch on the dominant symptom after reading doctor output:
 
 - **Pods CrashLoopBackOff** ("Pod logs: Fatal error … Cannot find module") → [references/symptoms.md](references/symptoms.md) § CrashLoopBackOff
+- **Pods Pending, "didn't match Pod's node affinity/selector"** (doctor "Node architecture: FAIL") → the build targets a CPU architecture no node has. Rebuild with the `ADAPTER_K8S_TARGET_PLATFORM=linux/<arch>` value from the doctor `Fix:` line and redeploy.
 - **ImagePullBackOff / exec format error** → [references/symptoms.md](references/symptoms.md) § Image pull and platform
 - **404s / wrong routing / rollback weirdness** ("Routing manifest mismatch" in routing pod logs) → [references/symptoms.md](references/symptoms.md) § Routing manifest vs build
 - **Middleware not running** (middleware-set headers/rewrites absent; doctor "ext_proc traffic extension: FAIL" or deploy "EnvoyExtensionPolicy … is not Accepted") → [references/symptoms.md](references/symptoms.md) § Middleware / ext_proc
 - **503 at the LB, pods green** ("Active Service endpoints: 0 ready") → [references/symptoms.md](references/symptoms.md) § Service selector drain
 - **Cache not shared across replicas** (ISR/PPR revalidation only on one pod, MISS forever) → [references/symptoms.md](references/symptoms.md) § Shared cache
 - **NetworkPolicy not enforced** (pool pod can reach `routing-service:8443`) → [references/symptoms.md](references/symptoms.md) § NetworkPolicy
+- **`%2F` paths redirect, or streamed pages hang, behind a shared Envoy Gateway** (doctor "Escaped slashes (…)" or "Gateway compression (…)" WARN) → both are settings on the shared Gateway, not on the app. The `Fix:` line names the policy: the gateway owner adds `path: { escapedSlashesAction: KeepUnchanged }` to its ClientTrafficPolicy, and removes `Zstd` from the Gateway-level BackendTrafficPolicy (or you attach a BackendTrafficPolicy with only Brotli/Gzip to the app's HTTPRoute, which overrides it). A hanging streamed response that completes all at once for clients sending `Accept-Encoding: zstd` is the Zstd case.
 - **DNS / TLS / cert stuck** (doctor per-host section) → the doctor `Fix:` lines are complete: A record to the printed Gateway IP, the printed CNAME for cert auth, and PROVISIONING can take up to 60 min.
 
 ## Reading Doctor Output
@@ -65,8 +67,7 @@ After any remediation:
 
 ```bash
 npx adapter-k8s doctor          # must exit 0
-# Prove middleware ran at the edge: probe a response header YOUR middleware sets
-# (the repo's e2e fixture stamps x-mw-executed; substitute your app's marker):
+# Prove middleware ran at the edge: probe a response header YOUR middleware sets:
 curl -sI https://<host>/ | grep -i <your-middleware-header>
 ```
 

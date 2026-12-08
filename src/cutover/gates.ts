@@ -11,11 +11,13 @@ import { routingServiceDeploymentName } from "../emit/templates/routing-manifest
 import {
   MIN_READY_SECONDS,
   POOL_READINESS_PATH,
+  POOL_SERVER_CONTAINER_NAME,
   READINESS_PROBE_FAILURE_THRESHOLD,
   READINESS_PROBE_PERIOD_SECONDS,
   STARTUP_PROBE_BUDGET_SECONDS,
   TERMINATION_GRACE_SECONDS,
 } from "../emit/templates/deployment.js";
+import { MAX_MIN_READY_SECONDS } from "../emit/templates/rollout-profile.js";
 import { CutoverExitError, type CutoverDeps } from "./inputs.js";
 
 /**
@@ -69,23 +71,51 @@ export const ROLLOUT_TIMEOUT_CEILING_SECONDS = 1800;
  * PATHOLOGICAL boot, and multiplying it by the replica count would triple every deploy's wait to
  * cover a case the floor already absorbs and `progressDeadlineSeconds` catches for large tiers.
  *
- * The occupancy term is `TERMINATION_GRACE_SECONDS`, not `preStop` + the server's own drain.
- * Both tiers set `terminationGracePeriodSeconds: 210` and a `preStop: sleep 120` inside it
- * (N63), and that 210s is the KUBELET-ENFORCED ceiling on the whole termination — after it the
+ * The occupancy term is the pod's `terminationGracePeriodSeconds`, not `preStop` + the server's
+ * own drain. Under the GKE profile both tiers set `terminationGracePeriodSeconds: 210` and a
+ * `preStop: sleep 120` inside it (N63), and that 210s is the KUBELET-ENFORCED ceiling on the whole termination — after it the
  * pod is SIGKILLed and the slot frees no matter what the process is still doing. Summing the
  * preStop and the pool server's 60s application drain instead gave 180s, which is (a) an
- * under-estimate of the real bound and (b) not even a bound: `ADAPTER_K8S_SHUTDOWN_GRACE_MS` is
- * a documented operator knob, so an override to 150s would make each step cost more than the
+ * under-estimate of the real bound and (b) not even a bound: `ADAPTER_K8S_SHUTDOWN_GRACE_MS` was
+ * an operator knob then, so an override to 150s would make each step cost more than the
  * derivation budgeted and abort a progressing rollout — the exact failure this derivation
- * exists to prevent. The kubelet's number cannot be overridden from the app's env, and it is
+ * exists to prevent. (The chart sets that variable itself now, from the same profile, and a
+ * retained older build may still carry a hand-set one.) The kubelet's number cannot be
+ * overridden from the app's env, and it is
  * tier-agnostic: the routing tier (which is the tier that consumes this derivation) has no
  * `ADAPTER_K8S_SHUTDOWN_GRACE_MS` at all.
+ *
+ * Both chart terms are parameters, not constants: `rollout` in the adapter config (and the
+ * target's default profile, see emit/templates/rollout-profile.ts) decides what a chart
+ * actually renders, so the gate reads them off the live objects — `waitRoutingRollout`.
  */
-export const ROLLOUT_SURGE_STEP_SECONDS =
-  READINESS_PROBE_PERIOD_SECONDS * READINESS_PROBE_FAILURE_THRESHOLD +
-  30 +
-  MIN_READY_SECONDS +
-  TERMINATION_GRACE_SECONDS;
+export interface RolloutStepTimings {
+  /** `.spec.minReadySeconds` of the Deployment being rolled. */
+  minReadySeconds: number;
+  /** The longest `terminationGracePeriodSeconds` among the pods that have to vacate. */
+  terminationGracePeriodSeconds: number;
+}
+
+export function rolloutSurgeStepSeconds(timings: RolloutStepTimings): number {
+  return (
+    READINESS_PROBE_PERIOD_SECONDS * READINESS_PROBE_FAILURE_THRESHOLD +
+    30 +
+    timings.minReadySeconds +
+    timings.terminationGracePeriodSeconds
+  );
+}
+
+/**
+ * The GKE profile's timings: the largest default any chart renders, and therefore what an
+ * unreadable live value degrades to. A missing read must never SHORTEN the wait.
+ */
+export const DEFAULT_ROLLOUT_STEP_TIMINGS: Readonly<RolloutStepTimings> = Object.freeze({
+  minReadySeconds: MIN_READY_SECONDS,
+  terminationGracePeriodSeconds: TERMINATION_GRACE_SECONDS,
+});
+
+/** One surge step at the GKE profile (285s). Kept for the tests that pin the arithmetic. */
+export const ROLLOUT_SURGE_STEP_SECONDS = rolloutSurgeStepSeconds(DEFAULT_ROLLOUT_STEP_TIMINGS);
 
 /**
  * What ONE pod of a freshly-created Deployment can cost before it is Available — the arithmetic
@@ -96,6 +126,16 @@ export const POOL_POD_AVAILABLE_BUDGET_SECONDS =
   STARTUP_PROBE_BUDGET_SECONDS +
   READINESS_PROBE_PERIOD_SECONDS * READINESS_PROBE_FAILURE_THRESHOLD +
   MIN_READY_SECONDS;
+
+/**
+ * The same budget at the LARGEST `minReadySeconds` config `rollout` accepts. D1's wait is a
+ * constant, so it is the configurable bound — not just the GKE default above — that has to
+ * stay under it. Pinned by the same test.
+ */
+export const POOL_POD_AVAILABLE_BUDGET_CEILING_SECONDS =
+  STARTUP_PROBE_BUDGET_SECONDS +
+  READINESS_PROBE_PERIOD_SECONDS * READINESS_PROBE_FAILURE_THRESHOLD +
+  MAX_MIN_READY_SECONDS;
 
 /** The derived `kubectl rollout status` budget, plus the subprocess ceiling that must outlive it. */
 export interface RolloutWaitBudget {
@@ -125,15 +165,66 @@ export interface RolloutWaitBudget {
  *
  * A garbage or missing live read degrades to the floor rather than to zero: an unreadable
  * replica count must not shorten the wait.
+ *
+ * `timings` is the per-step cost as rendered on the cluster (see `waitRoutingRollout`). It
+ * defaults to the GKE profile, the largest default, so a caller with nothing to read still
+ * waits long enough.
  */
-export function deriveRolloutWaitBudget(replicas: number): RolloutWaitBudget {
+export function deriveRolloutWaitBudget(
+  replicas: number,
+  timings: RolloutStepTimings = DEFAULT_ROLLOUT_STEP_TIMINGS,
+): RolloutWaitBudget {
   const safeReplicas = Number.isFinite(replicas) ? Math.max(1, Math.floor(replicas)) : 1;
   return rolloutWaitBudget(
     Math.min(
       ROLLOUT_TIMEOUT_CEILING_SECONDS,
-      Math.max(ROLLOUT_TIMEOUT_FLOOR_SECONDS, safeReplicas * ROLLOUT_SURGE_STEP_SECONDS),
+      Math.max(ROLLOUT_TIMEOUT_FLOOR_SECONDS, safeReplicas * rolloutSurgeStepSeconds(timings)),
     ),
   );
+}
+
+/**
+ * A live non-negative integer field, or undefined when it is absent or garbage. Deliberately
+ * NOT capped at what config `rollout` accepts: a hand-edited Deployment with a longer grace
+ * really does take that long, and ROLLOUT_TIMEOUT_CEILING_SECONDS bounds the result anyway.
+ */
+function parseLiveSeconds(field: string | undefined): number | undefined {
+  if (field === undefined || !/^[0-9]+$/.test(field.trim())) return undefined;
+  const value = Number(field.trim());
+  return Number.isSafeInteger(value) ? value : undefined;
+}
+
+/**
+ * Per-step timings for an in-place rollout, from what is actually on the cluster.
+ *
+ * `minReadySeconds` is the rolled Deployment's own (the new render). The occupancy term is
+ * about the pods that have to LEAVE, and those were created from the PREVIOUS render: on the
+ * deploy that first shortens the profile they still carry the old, longer grace. So take
+ * the longest grace across the new template and every live pod of the tier.
+ *
+ * Every unreadable piece falls back to the GKE default — the conservative direction. A
+ * failed pod listing in particular cannot prove that no long-grace pod is still around.
+ */
+export function resolveRolloutStepTimings(live: {
+  minReadySeconds?: string | undefined;
+  templateGraceSeconds?: string | undefined;
+  /** One `terminationGracePeriodSeconds` per live pod; undefined when the listing failed. */
+  podGraceSeconds?: readonly string[] | undefined;
+}): RolloutStepTimings {
+  const minReadySeconds =
+    parseLiveSeconds(live.minReadySeconds) ?? DEFAULT_ROLLOUT_STEP_TIMINGS.minReadySeconds;
+  const templateGrace = parseLiveSeconds(live.templateGraceSeconds);
+  const podGraces = live.podGraceSeconds?.map((field) => parseLiveSeconds(field));
+  const unreadable =
+    templateGrace === undefined ||
+    podGraces === undefined ||
+    podGraces.some((grace) => grace === undefined);
+  const terminationGracePeriodSeconds = Math.max(
+    templateGrace ?? 0,
+    ...(podGraces ?? []).map((grace) => grace ?? 0),
+    unreadable ? DEFAULT_ROLLOUT_STEP_TIMINGS.terminationGracePeriodSeconds : 0,
+  );
+  return { minReadySeconds, terminationGracePeriodSeconds };
 }
 
 /**
@@ -177,7 +268,107 @@ export interface GateContext {
    */
   poolRolloutWait: RolloutWaitBudget;
   deps: CutoverDeps;
+  allowExecDiagnostics?: boolean;
 }
+
+/**
+ * The routing tier's per-step rollout timings, completed with its live pods' grace periods.
+ *
+ * The outgoing pods predate the current render and may carry a longer grace than the
+ * Deployment's template (the deploy that first shortens the profile), hence the pod listing.
+ * A failed listing is not fatal: the timings then fall back to the GKE default, which only
+ * lengthens the wait. Shared by deploy's D2 gate and the routing revert (edge.ts), so a
+ * rollback waits by the same arithmetic as the deploy it is undoing.
+ */
+export async function readRoutingRolloutStepTimings(
+  releaseName: string,
+  namespace: string,
+  deployment: { minReadySeconds?: string | undefined; templateGraceSeconds?: string | undefined },
+): Promise<RolloutStepTimings> {
+  const tierPods = await execCapture(
+    "kubectl",
+    [
+      "get",
+      "pods",
+      "-n",
+      namespace,
+      "-l",
+      `app.kubernetes.io/name=${releaseName},app.kubernetes.io/component=routing-service`,
+      "-o",
+      'jsonpath={range .items[*]}{.spec.terminationGracePeriodSeconds}{"\\n"}{end}',
+    ],
+    { timeoutMs: EXEC_TIMEOUTS.kubectl },
+  ).catch(() => null);
+  return resolveRolloutStepTimings({
+    ...deployment,
+    podGraceSeconds:
+      tierPods && tierPods.exitCode === 0
+        ? tierPods.stdout
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean)
+        : undefined,
+  });
+}
+
+/**
+ * The wait for an IN-PLACE roll of the routing Deployment that is not deploy's D2 gate: the
+ * revert a rollback or an aborted deploy performs (edge.ts).
+ *
+ * It was a hardcoded 300s there, unrelated to the tier's replica count or its rendered
+ * timings, while D2 budgeted the same rollout at 600s and up. The asymmetry mattered more
+ * than the number: when THAT wait expires the revert is undone, putting the edge back on the
+ * build the operator was rolling away from. One derivation for both directions.
+ *
+ * Never throws and never returns less than the floor: every unreadable field degrades to the
+ * conservative default.
+ */
+export async function deriveRoutingRolloutWaitBudget(
+  releaseName: string,
+  namespace: string,
+): Promise<RolloutWaitBudget> {
+  const read = await execCapture(
+    "kubectl",
+    [
+      "get",
+      "deployment",
+      routingServiceDeploymentName(releaseName),
+      "-n",
+      namespace,
+      "--ignore-not-found",
+      "-o",
+      "jsonpath={.spec.replicas}|{.spec.minReadySeconds}|{.spec.template.spec.terminationGracePeriodSeconds}",
+    ],
+    { timeoutMs: EXEC_TIMEOUTS.kubectl },
+  ).catch(() => null);
+  const [replicasField, minReadyField, templateGraceField] =
+    read && read.exitCode === 0 ? read.stdout.trim().split("|") : [];
+  const timings = await readRoutingRolloutStepTimings(releaseName, namespace, {
+    minReadySeconds: minReadyField,
+    templateGraceSeconds: templateGraceField,
+  });
+  return deriveRolloutWaitBudget(parseInt(replicasField ?? "", 10), timings);
+}
+
+/**
+ * Attempts (at 5s) D7's capacity poll gets before giving up.
+ *
+ * D7 follows `warmUpHpas`, which scales the new build up to the outgoing build's replica
+ * count with NO rollout wait of its own — so the pods D7 is waiting for can be brand new, and
+ * one new pod is allowed `STARTUP_PROBE_BUDGET_SECONDS` (150s) plus a readiness window before
+ * it is Ready by the chart's own probes. The poll used to stop at 24 attempts (120s), shorter
+ * than a single pod's startup budget, so a slow but healthy scale-up (a node scale-up, an
+ * image pull on a fresh node) aborted the cutover. The pool rollout floor is the same "one
+ * pathological pod boot, with headroom for staggered image pulls" bound D1 already waits, so
+ * reuse it. The loop exits as soon as the capacity is there; only the failure path is longer.
+ *
+ * Rollback's `waitPreviousBuildServing` is deliberately NOT on this budget: it runs after a
+ * `kubectl rollout status` on the same Deployments, so its pods are already Available.
+ */
+export const READY_POLL_INTERVAL_SECONDS = 5;
+export const READY_POLL_ATTEMPTS = Math.ceil(
+  ROLLOUT_TIMEOUT_FLOOR_SECONDS / READY_POLL_INTERVAL_SECONDS,
+);
 
 // 7a (D1). Wait for the new build's pool Deployments to be ready.
 // Match the new build's pods/deployments by their EXACT version label — the same value the
@@ -185,32 +376,58 @@ export interface GateContext {
 // version` on every pod). The prior match used a 12-char normalized-prefix substring, so an OLD
 // build whose id shared that prefix could satisfy this readiness check; the cutover would then
 // patch Services to the full new label, match zero pods, drain the NEG, and 503 the origin.
-export async function waitPoolRollouts(ctx: GateContext): Promise<void> {
-  const { releaseName, namespace, safeBuildId, poolRolloutWait, deps } = ctx;
+export async function waitPoolRollouts(
+  ctx: GateContext,
+  pools: string[],
+  waitForSync: boolean,
+): Promise<void> {
+  const { releaseName, namespace, buildId, safeBuildId, poolRolloutWait, deps } = ctx;
   console.log(`\n  → Waiting for new pods to be ready...`);
-  const newDeployResult = await execCapture(
-    "kubectl",
-    [
-      "get",
-      "deployments",
-      "-n",
-      namespace,
-      "-l",
-      `app.kubernetes.io/name=${releaseName},app.kubernetes.io/version=${safeBuildId}`,
-      "-o",
-      'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
-    ],
-    { timeoutMs: EXEC_TIMEOUTS.kubectl },
-  );
-  // The routing service carries the same version label but is a stable in-place Deployment,
-  // verified separately below — exclude it here by EXACT name (a substring match would
-  // also exclude a pool deployment that merely contains "routing-service" in its name).
+  const expected = pools.map((pool) => poolResourceNames(releaseName, pool, buildId).deployment);
+  const deadline = Date.now() + poolRolloutWait.seconds * 1000;
   const routingDeploy = routingServiceDeploymentName(releaseName);
-  const newDeploys = (newDeployResult.stdout?.trim().split("\n") ?? []).filter(
-    (n) => n && n !== routingDeploy,
-  );
+  let newDeploys: string[];
+  for (;;) {
+    const result = await execCapture(
+      "kubectl",
+      [
+        "get",
+        "deployments",
+        "-n",
+        namespace,
+        "-l",
+        `app.kubernetes.io/name=${releaseName},app.kubernetes.io/version=${safeBuildId}`,
+        "-o",
+        // `{"\\n"}` must reach kubectl as backslash-n: a literal newline byte inside the quoted
+        // jsonpath string is "unterminated quoted string" to kubectl, which failed every live
+        // deploy in waitForNewPools (caught on k3d; unit tests mock exec and never parse it).
+        'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
+      ],
+      { timeoutMs: EXEC_TIMEOUTS.kubectl },
+    );
+    newDeploys = (result.stdout?.trim().split("\n") ?? []).filter(
+      (name) => name && name !== routingDeploy,
+    );
+    const missing = expected.filter((name) => !newDeploys.includes(name));
+    if (result.exitCode === 0 && (waitForSync ? missing.length === 0 : newDeploys.length > 0))
+      break;
+    if (!waitForSync || Date.now() >= deadline) {
+      const edge = await deps.restoreEdgeToPreviousBuild();
+      const reason =
+        result.exitCode === 0
+          ? `missing ${missing.join(", ")}`
+          : sanitizeForTerminal(result.stderr.trim()) || `kubectl exited ${result.exitCode}`;
+      throw new Error(
+        [
+          `Could not discover all pool Deployments for ${buildId}: ${reason}.`,
+          ...deps.edgeStatusLines(edge),
+        ].join("\n"),
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
 
-  for (const deployName of newDeploys) {
+  for (const deployName of waitForSync ? expected : newDeploys) {
     console.log(`    Waiting for ${deployName}...`);
     const rollout = await execCapture(
       "kubectl",
@@ -273,11 +490,13 @@ export async function waitRoutingRollout(ctx: GateContext): Promise<void> {
       namespace,
       "--ignore-not-found",
       "-o",
-      "jsonpath={.metadata.name}|{.spec.replicas}",
+      "jsonpath={.metadata.name}|{.spec.replicas}|{.spec.minReadySeconds}|{.spec.template.spec.terminationGracePeriodSeconds}",
     ],
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
   );
-  const [foundName, replicasField] = rsExists.stdout.trim().split("|");
+  const [foundName, replicasField, minReadyField, templateGraceField] = rsExists.stdout
+    .trim()
+    .split("|");
   if (rsExists.exitCode !== 0) {
     const edge = await deps.restoreEdgeToPreviousBuild();
     throw new Error(
@@ -298,9 +517,15 @@ export async function waitRoutingRollout(ctx: GateContext): Promise<void> {
       ].join("\n"),
     );
   }
+  // The per-step cost is the chart's rollout profile, which config `rollout` and the target
+  // decide — so it is read off the live objects rather than restated here.
+  const timings = await readRoutingRolloutStepTimings(releaseName, namespace, {
+    minReadySeconds: minReadyField,
+    templateGraceSeconds: templateGraceField,
+  });
   // An unreadable count degrades to the floor (deriveRolloutWaitBudget), never to zero: the
   // rollout still has to be waited on, and a short wait is the dangerous direction.
-  const rolloutWait = deriveRolloutWaitBudget(parseInt(replicasField ?? "", 10));
+  const rolloutWait = deriveRolloutWaitBudget(parseInt(replicasField ?? "", 10), timings);
   console.log(`    Waiting for ${routingDeploy}...`);
   const rsRollout = await execCapture(
     "kubectl",
@@ -617,6 +842,15 @@ export async function warmUpHpas(
       );
     }
 
+    // Never cut over below the new build's own autoscaling floor. The pool Deployment's
+    // `replicas` is not always rendered (GitOps bundles omit it so a reconciler cannot fight
+    // the HPA), in which case a fresh Deployment starts at the API default of 1 and the HPA
+    // lifts it to minReplicas a moment later. D1's rollout wait can return in that gap, and
+    // for a first deploy or a new pool the target above is only the one-ready-pod floor —
+    // so without this a first GitOps promotion could cut over to a single pod. Waiting for
+    // the floor costs nothing when `replicas` was rendered: D1 already waited for it.
+    capacityTargets.set(poolName, Math.max(capacityTargets.get(poolName) ?? 1, hpaMin));
+
     if (outgoing !== undefined && hpaMin < outgoing) {
       const warmMin = outgoing;
       const warmMax = Math.max(hpaMax, warmMin);
@@ -733,7 +967,9 @@ export async function waitReadyCapacity(
   console.log(`  → Verifying new pods are serving...`);
   let newBuildHealthy = false;
   let lastShortfall = "";
-  const maxHealthAttempts = 24; // 2 minutes (5s intervals)
+  // Derived, not 24: see READY_POLL_ATTEMPTS. The loop still exits the moment the capacity
+  // is there, so a healthy cutover is no slower.
+  const maxHealthAttempts = READY_POLL_ATTEMPTS;
   for (let attempt = 0; attempt < maxHealthAttempts; attempt++) {
     let allHealthy = true;
     let checkedCount = 0;
@@ -781,7 +1017,7 @@ export async function waitReadyCapacity(
       break;
     }
     if (attempt < maxHealthAttempts - 1) {
-      await new Promise((r) => setTimeout(r, 5000));
+      await new Promise((r) => setTimeout(r, READY_POLL_INTERVAL_SECONDS * 1000));
     }
   }
 
@@ -793,7 +1029,10 @@ export async function waitReadyCapacity(
     // N67: and both temporary warm-up bounds go back before we leave — this build is
     // being abandoned, so it must not keep the raised replica floor.
     await restoreWarmedHpas();
-    console.error(`\n  DEPLOY FAILED: New build did not become healthy within 2 minutes.`);
+    console.error(
+      `\n  DEPLOY FAILED: New build did not become healthy within ` +
+        `${(READY_POLL_ATTEMPTS * READY_POLL_INTERVAL_SECONDS) / 60} minutes.`,
+    );
     console.error(
       `  The previous build's pools are still serving traffic. No pool cutover was performed.`,
     );
@@ -830,43 +1069,49 @@ export async function waitReadyCapacity(
         const [podName, phase] = line.split("|");
         if (!podName) continue; // selector already scoped to this build's pool pods
         console.error(`  Pod ${podName}: ${phase}`);
-        // N32: probe the READINESS endpoint, not `/healthz`. `/healthz` returns a
-        // hardcoded 200 before any routing or handler load — it cannot fail, so asking it
-        // here told the operator nothing at exactly the moment they need something.
-        // `/readyz` 503s until the pod can actually serve and its body carries a `reason`
-        // ("instrumentation register() failed", "route module /x failed to load"), which
-        // is the answer to "why is this pod not Ready?" — so print the body too.
-        const readyzResult = await execCapture(
-          "kubectl",
-          [
-            "exec",
-            podName,
-            "-n",
-            namespace,
-            "--",
-            "node",
-            "-e",
-            `const http=require("http");http.get("http://localhost:3000${POOL_READINESS_PATH}",r=>{let d="";r.on("data",c=>d+=c);r.on("end",()=>console.log(r.statusCode,d))}).on("error",e=>console.log("ERR",e.message))`,
-          ],
-          { timeoutMs: EXEC_TIMEOUTS.kubectl },
-        );
-        if (readyzResult.exitCode === 0 && readyzResult.stdout.trim()) {
-          // L14: the body is pod-sourced text — strip terminal control characters.
-          console.error(
-            `  Readiness (${POOL_READINESS_PATH}): ` +
-              `${sanitizeForTerminal(readyzResult.stdout.trim()).slice(0, 300)}`,
+        if (ctx.allowExecDiagnostics !== false) {
+          // N32: probe the READINESS endpoint, not `/healthz`. `/healthz` returns a
+          // hardcoded 200 before any routing or handler load — it cannot fail, so asking it
+          // here told the operator nothing at exactly the moment they need something.
+          // `/readyz` 503s until the pod can actually serve and its body carries a `reason`
+          // ("instrumentation register() failed", "route module /x failed to load"), which
+          // is the answer to "why is this pod not Ready?" — so print the body too.
+          const readyzResult = await execCapture(
+            "kubectl",
+            [
+              "exec",
+              podName,
+              "-n",
+              namespace,
+              // Explicit: a pool pod also runs the compression proxy and, optionally, the
+              // middle cache, neither of which has `node`.
+              "-c",
+              POOL_SERVER_CONTAINER_NAME,
+              "--",
+              "node",
+              "-e",
+              `const http=require("http");http.get("http://localhost:3000${POOL_READINESS_PATH}",r=>{let d="";r.on("data",c=>d+=c);r.on("end",()=>console.log(r.statusCode,d))}).on("error",e=>console.log("ERR",e.message))`,
+            ],
+            { timeoutMs: EXEC_TIMEOUTS.kubectl },
           );
-        } else if (readyzResult.exitCode !== 0) {
-          console.error(
-            `  Readiness (${POOL_READINESS_PATH}): probe could not run ` +
-              `(kubectl exec exited ${readyzResult.exitCode}) — the container may not be ` +
-              `running yet; see the pod logs below.`,
-          );
+          if (readyzResult.exitCode === 0 && readyzResult.stdout.trim()) {
+            // L14: the body is pod-sourced text — strip terminal control characters.
+            console.error(
+              `  Readiness (${POOL_READINESS_PATH}): ` +
+                `${sanitizeForTerminal(readyzResult.stdout.trim()).slice(0, 300)}`,
+            );
+          } else if (readyzResult.exitCode !== 0) {
+            console.error(
+              `  Readiness (${POOL_READINESS_PATH}): probe could not run ` +
+                `(kubectl exec exited ${readyzResult.exitCode}) — the container may not be ` +
+                `running yet; see the pod logs below.`,
+            );
+          }
         }
         // Get last error from logs
         const logsResult = await execCapture(
           "kubectl",
-          ["logs", podName, "-n", namespace, "--tail=20"],
+          ["logs", podName, "-n", namespace, "-c", POOL_SERVER_CONTAINER_NAME, "--tail=20"],
           { timeoutMs: EXEC_TIMEOUTS.kubectl },
         );
         if (logsResult.exitCode === 0) {
@@ -901,27 +1146,58 @@ export async function waitReadyCapacity(
   }
 }
 
-// Rollback's pre-flip serving gate (runRollback step 3). Prove the previous build is
-// actually SERVING before cutting traffic. This replaces a dead "wait for LB health" loop
-// that filtered GCP backend services by build id — pool backends are Gateway-managed and
-// build-agnostic, so the filter never matched and the loop broke on its first iteration.
-// What we can check truthfully: the pods we are about to cut to answer /healthz from inside
-// the cluster (the same probe deploy's diagnostics use). Bounded at ~2 minutes, and an
-// exhausted budget aborts BEFORE any selector patch — the current build keeps serving and
-// state is untouched. GCP's NEG health checks gate the endpoints independently and
-// asynchronously after the selector flip.
+// Rollback's pre-flip serving gate (runRevert step 3). Prove every expected pod of the
+// target build is actually SERVING before cutting traffic (Invariant 3: selectors flip only
+// after every new pod is verified serving).
+//
+// Historical guarantee (what the old `kubectl exec ... /healthz` check proved) and how this
+// EndpointSlice replacement preserves and strengthens it without `pods/exec`:
+//   - The old gate ran `kubectl exec` into `pool-server` to GET `localhost:3000/healthz` and
+//     stopped on the first passing pod per pool. That only proved one `pool-server` container
+//     answered `/healthz` while requiring unscoped `pods/exec` (arbitrary command execution in
+//     any pod in the namespace).
+//   - Every pool Deployment rendered by `deployment.ts` probes port 3000 via kubelet from the
+//     node IP (`nodeCidrs`, permitted by strict NetworkPolicy — unlike `services/proxy`, whose
+//     apiserver/Konnectivity source is blocked by strict pool ingress policies): `startupProbe`
+//     and `livenessProbe` hit `/healthz`, and `readinessProbe` hits `/readyz` (or `/healthz` on
+//     legacy builds) across `pool-server` AND any `middle-cache`/`compression` sidecars.
+//   - Kubernetes marks a Pod `Ready=True` and publishes it in the target build's versioned
+//     Service (`<release>-<pool>-<buildId>`) EndpointSlice as `ready` + `serving` + not
+//     `terminating` ONLY once every container passes those HTTP probes on port 3000.
+//   - Requiring EVERY non-terminating pool pod (at least the planned replica count per pool)
+//     to be `Ready=True` AND published as a ready, serving, non-terminating endpoint on port
+//     3000 in its versioned Service EndpointSlice keeps the serving proof for every expected
+//     replica — strictly stronger than single-pod `/healthz` exec — with read-only
+//     `discovery.k8s.io/endpointslices` `list` and zero `pods/exec`.
+//
+// Bounded at ~2 minutes; an exhausted budget aborts BEFORE any selector patch — the current
+// build keeps serving and state is untouched. GCP's NEG health checks gate the endpoints
+// independently and asynchronously after the selector flip.
 export async function waitPreviousBuildServing(opts: {
   releaseName: string;
   namespace: string;
   previousBuildId: string;
   safePreviousBuild: string;
-  previousDeploys: { name: string }[];
+  /** `pool` is the Deployment's `app.kubernetes.io/component` label — what pods are matched by. */
+  previousDeploys: { name: string; pool: string }[];
+  /**
+   * Minimum expected ready/serving replicas per pool (from `planRollbackCapacity`).
+   * Defaults to 1 per pool when omitted; in all cases EVERY non-terminating pod in the pool
+   * must be Ready and published in the versioned Service's EndpointSlice.
+   */
+  expectedReplicasByPool?: ReadonlyMap<string, number>;
 }): Promise<void> {
-  const { releaseName, namespace, previousBuildId, safePreviousBuild, previousDeploys } = opts;
+  const {
+    releaseName,
+    namespace,
+    previousBuildId,
+    safePreviousBuild,
+    previousDeploys,
+    expectedReplicasByPool,
+  } = opts;
   console.log(`  → Verifying previous build pods are serving...`);
-  const HEALTHZ_SNIPPET =
-    'const http=require("http");http.get("http://localhost:3000/healthz",r=>process.exit(r.statusCode===200?0:1)).on("error",()=>process.exit(1))';
   let serving = false;
+  let lastShortfall = "";
   const maxServeAttempts = 24; // ~2 minutes at 5s intervals
   for (let attempt = 0; attempt < maxServeAttempts && !serving; attempt++) {
     const podsResult = await execCapture(
@@ -934,47 +1210,261 @@ export async function waitPreviousBuildServing(opts: {
         "-l",
         `app.kubernetes.io/name=${releaseName},app.kubernetes.io/version=${safePreviousBuild},app.kubernetes.io/component!=routing-service`,
         "-o",
-        'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}',
+        "json",
       ],
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
-    const pods =
-      podsResult.exitCode === 0 ? podsResult.stdout.trim().split("\n").filter(Boolean) : [];
-    let allServing = pods.length > 0;
+
+    type PodInfo = {
+      name: string;
+      uid?: string;
+      component: string;
+      ready: boolean;
+      ips: Set<string>;
+    };
+    const pods: PodInfo[] = [];
+    let podsReadable = false;
+    if (podsResult.exitCode === 0 && podsResult.stdout.trim()) {
+      try {
+        const parsed = JSON.parse(podsResult.stdout) as {
+          items?: Array<{
+            metadata?: {
+              name?: string;
+              uid?: string;
+              deletionTimestamp?: string;
+              labels?: Record<string, string>;
+            };
+            status?: {
+              phase?: string;
+              podIP?: string;
+              podIPs?: Array<{ ip?: string }>;
+              conditions?: Array<{ type?: string; status?: string }>;
+            };
+          }>;
+        };
+        if (Array.isArray(parsed.items)) {
+          podsReadable = true;
+          for (const item of parsed.items) {
+            const name = item?.metadata?.name;
+            if (typeof name !== "string" || !name || item?.metadata?.deletionTimestamp) continue;
+            // Pods that already ran to completion (phase Failed/Succeeded: evictions, node
+            // admission rejections, GKE spot/graceful node shutdown) keep the build's labels and
+            // are never garbage-collected by the ReplicaSet while it exists — even at 0
+            // replicas. They are not capacity and will never become Ready; counting them made
+            // one stale evicted pod block every rollback of a long-lived build (review P1).
+            const phase = item.status?.phase;
+            if (phase === "Failed" || phase === "Succeeded") continue;
+            const ips = new Set<string>();
+            if (typeof item.status?.podIP === "string" && item.status.podIP) {
+              ips.add(item.status.podIP);
+            }
+            for (const entry of item.status?.podIPs ?? []) {
+              if (typeof entry?.ip === "string" && entry.ip) ips.add(entry.ip);
+            }
+            const ready =
+              Array.isArray(item.status?.conditions) &&
+              item.status.conditions.some((c) => c?.type === "Ready" && c?.status === "True");
+            pods.push({
+              name,
+              ...(typeof item.metadata?.uid === "string" && item.metadata.uid
+                ? { uid: item.metadata.uid }
+                : {}),
+              component: item.metadata?.labels?.["app.kubernetes.io/component"] ?? "",
+              ready,
+              ips,
+            });
+          }
+        }
+      } catch {
+        podsReadable = false;
+      }
+    }
+
+    const shortfalls: string[] = [];
+    let allServing = podsReadable && previousDeploys.length > 0;
+    if (!podsReadable) {
+      shortfalls.push("could not read target build pods");
+    }
+
     for (const previousDeploy of previousDeploys) {
-      if (!allServing) break;
-      // Pod names are <deployment>-<replicaset-hash>-<rand>; the trailing "-" in the
-      // prefix keeps this exact (a build id suffix can never contain "-<hash>" ambiguity
-      // because the deployment name itself is fixed).
-      const depPods = pods.filter((p) => p.startsWith(`${previousDeploy.name}-`));
-      let depServing = false;
-      for (const pod of depPods) {
-        const healthz = await execCapture(
-          "kubectl",
-          ["exec", pod, "-n", namespace, "--", "node", "-e", HEALTHZ_SNIPPET],
-          { timeoutMs: EXEC_TIMEOUTS.kubectl },
+      if (!podsReadable) break;
+      const expected = Math.max(1, expectedReplicasByPool?.get(previousDeploy.pool) ?? 1);
+      // Matched by LABEL, never by pod-name prefix. A pod is named from its ReplicaSet's
+      // generateName (`<deployment>-<hash>-`), which the API server truncates to 58
+      // characters before appending its 5-character suffix. A Deployment name of 58..63
+      // characters — valid under validateConfig — therefore yields pods whose names do NOT
+      // start with `<deployment>-`: the old prefix filter matched nothing and every rollback
+      // of such a release timed out here with its target healthy.
+      const depPods = pods.filter((pod) => pod.component === previousDeploy.pool);
+      if (depPods.length < expected) {
+        shortfalls.push(`${previousDeploy.pool}: ${depPods.length}/${expected} pods scheduled`);
+        allServing = false;
+        continue;
+      }
+      const unready = depPods.filter((pod) => !pod.ready);
+      if (unready.length > 0) {
+        const named = unready
+          .slice(0, 3)
+          .map((pod) => pod.name)
+          .join(", ");
+        shortfalls.push(
+          `${previousDeploy.pool}: ${depPods.length - unready.length}/${depPods.length} pods Ready ` +
+            `(not Ready: ${named}${unready.length > 3 ? ", …" : ""})`,
         );
-        if (healthz.exitCode === 0) {
-          depServing = true;
-          break;
+        allServing = false;
+        continue;
+      }
+
+      // Verify the target build's versioned Service EndpointSlices publish every one of
+      // those Ready pods as ready, serving, and non-terminating on port 3000.
+      const slicesResult = await execCapture(
+        "kubectl",
+        [
+          "get",
+          "endpointslices",
+          "-n",
+          namespace,
+          "-l",
+          `kubernetes.io/service-name=${previousDeploy.name}`,
+          "-o",
+          "json",
+        ],
+        { timeoutMs: EXEC_TIMEOUTS.kubectl },
+      );
+      if (slicesResult.exitCode !== 0 || !slicesResult.stdout.trim()) {
+        shortfalls.push(
+          `${previousDeploy.pool}: could not read EndpointSlices for ${previousDeploy.name}`,
+        );
+        allServing = false;
+        continue;
+      }
+      let sliceItems: Array<{
+        metadata?: { labels?: Record<string, string> };
+        ports?: Array<{ port?: number; protocol?: string }>;
+        endpoints?: Array<{
+          addresses?: unknown[];
+          conditions?: { ready?: unknown; serving?: unknown; terminating?: unknown };
+          targetRef?: { kind?: string; name?: string; uid?: string };
+        }>;
+      }>;
+      try {
+        const parsedSlices = JSON.parse(slicesResult.stdout) as { items?: unknown };
+        sliceItems = Array.isArray(parsedSlices.items) ? parsedSlices.items : [];
+      } catch {
+        shortfalls.push(
+          `${previousDeploy.pool}: invalid EndpointSlices JSON for ${previousDeploy.name}`,
+        );
+        allServing = false;
+        continue;
+      }
+
+      const podByName = new Map(depPods.map((pod) => [pod.name, pod]));
+      const readyEndpointPods = new Set<string>();
+      for (const slice of sliceItems) {
+        const svcLabel = slice?.metadata?.labels?.["kubernetes.io/service-name"];
+        if (svcLabel !== undefined && svcLabel !== previousDeploy.name) continue;
+        if (
+          Array.isArray(slice.ports) &&
+          slice.ports.length > 0 &&
+          !slice.ports.some(
+            (port) =>
+              port?.port === 3000 && (port.protocol === undefined || port.protocol === "TCP"),
+          )
+        ) {
+          continue;
+        }
+        // Skip slices another manager labelled as its own (mirroring, multi-cluster sync): they
+        // can name endpoints the Service selector never selected. Unlabelled slices still count
+        // so older clusters and test fixtures pass, which means this does NOT stop a principal
+        // with EndpointSlice write access from forging one — pod Ready=True, required above, is
+        // the real protection (review P3-3).
+        const managedBy = slice?.metadata?.labels?.["endpointslice.kubernetes.io/managed-by"];
+        if (managedBy !== undefined && managedBy !== "endpointslice-controller.k8s.io") continue;
+        for (const endpoint of slice.endpoints ?? []) {
+          // EndpointSlice v1 defines nil `ready` as true and nil `serving` as `ready`.
+          // Terminating endpoints may still drain in-flight traffic but are not durable capacity.
+          if (
+            endpoint?.conditions?.ready === false ||
+            endpoint?.conditions?.serving === false ||
+            endpoint?.conditions?.terminating === true
+          ) {
+            continue;
+          }
+          if (!Array.isArray(endpoint.addresses) || endpoint.addresses.length === 0) continue;
+          if (endpoint.targetRef?.kind !== "Pod" || typeof endpoint.targetRef.name !== "string") {
+            continue;
+          }
+          const pod = podByName.get(endpoint.targetRef.name);
+          if (!pod) continue;
+          if (
+            pod.uid &&
+            typeof endpoint.targetRef.uid === "string" &&
+            endpoint.targetRef.uid !== pod.uid
+          ) {
+            continue;
+          }
+          if (
+            pod.ips.size > 0 &&
+            endpoint.addresses.some((addr) => typeof addr !== "string" || !pod.ips.has(addr))
+          ) {
+            continue;
+          }
+          readyEndpointPods.add(pod.name);
         }
       }
-      if (!depServing) allServing = false;
+
+      if (sliceItems.length === 0) {
+        // No slices at all: usually the versioned Service itself is gone (every supported path
+        // keeps it for the retained build, so this is operator drift). Say so instead of
+        // reporting "0/N pods ready in EndpointSlices" while every pod is Ready (review P3-1).
+        const svc = await execCapture(
+          "kubectl",
+          [
+            "get",
+            "service",
+            previousDeploy.name,
+            "-n",
+            namespace,
+            "--ignore-not-found",
+            "-o",
+            "name",
+          ],
+          { timeoutMs: EXEC_TIMEOUTS.kubectl },
+        );
+        if (svc.exitCode === 0 && !svc.stdout.trim()) {
+          throw new Error(
+            `Previous build ${previousBuildId}: versioned Service "${previousDeploy.name}" is ` +
+              `missing in namespace "${namespace}", so its pods cannot be proven serving. ` +
+              `Traffic was NOT switched — the current build is still serving, and the target ` +
+              `build was left scaled up. Recreate the Service (or redeploy the target build) ` +
+              `and re-run the rollback.`,
+          );
+        }
+      }
+      if (readyEndpointPods.size < depPods.length) {
+        shortfalls.push(
+          `${previousDeploy.pool}: ${readyEndpointPods.size}/${depPods.length} pods ready in EndpointSlices for ${previousDeploy.name}`,
+        );
+        allServing = false;
+      }
     }
+
+    lastShortfall = shortfalls.join("; ");
     if (allServing) {
       serving = true;
       console.log(`    Previous build is serving ✓`);
     } else if (attempt < maxServeAttempts - 1) {
-      await new Promise((r) => setTimeout(r, 5000));
+      await new Promise((r) => setTimeout(r, READY_POLL_INTERVAL_SECONDS * 1000));
     }
   }
   if (!serving) {
     throw new Error(
-      `Previous build ${previousBuildId} did not pass /healthz within 2 minutes. Traffic ` +
-        `was NOT switched — the current build is still serving. Both builds were left scaled ` +
-        `up; investigate (kubectl logs -n ${namespace} -l ` +
-        `app.kubernetes.io/version=${safePreviousBuild}) and ` +
-        `re-run the rollback.`,
+      `Previous build ${previousBuildId} did not become ready and serving on its versioned ` +
+        `Service EndpointSlices within 2 minutes` +
+        (lastShortfall ? ` (${lastShortfall})` : "") +
+        `. Traffic was NOT switched — the current build is still serving. Both builds were left ` +
+        `scaled up; investigate (kubectl logs -n ${namespace} -l ` +
+        `app.kubernetes.io/version=${safePreviousBuild}) and re-run the rollback.`,
     );
   }
 }

@@ -11,6 +11,7 @@ import {
   poolResourceNames,
   sanitizeK8sName,
 } from "../emit/templates/utils.js";
+import { EXTERNAL_SECRET_COMPONENT } from "../emit/templates/external-secret.js";
 import { routeExtJobName } from "../emit/templates/route-ext-update-job.js";
 import {
   ROUTING_MANIFEST_SNAPSHOT_COMPONENT,
@@ -227,6 +228,7 @@ export async function gcSupersededResources(opts: {
   previousPools: string[];
   hasPortableOrigin: boolean;
   hasHealthCheckPolicy: boolean;
+  hasExternalSecrets?: boolean;
 }): Promise<void> {
   const { releaseName, namespace, buildId, previousBuildId, pools, previousPools } = opts;
   const routingDeploy = routingServiceDeploymentName(releaseName);
@@ -255,6 +257,8 @@ export async function gcSupersededResources(opts: {
     ],
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
   );
+  let deploymentsParsed = false;
+  let hasRoutingDeployment = false;
   if (allDeploys.exitCode === 0 && allDeploys.stdout.trim()) {
     let deployments: Array<{
       metadata?: { name?: string; labels?: Record<string, string> };
@@ -271,7 +275,10 @@ export async function gcSupersededResources(opts: {
     }> = [];
     try {
       const parsed = JSON.parse(allDeploys.stdout) as { items?: typeof deployments };
-      deployments = Array.isArray(parsed.items) ? parsed.items : [];
+      if (Array.isArray(parsed.items)) {
+        deployments = parsed.items;
+        deploymentsParsed = true;
+      }
     } catch {
       console.warn(
         `  ! Could not parse the release Deployment list; skipping superseded Deployment ` +
@@ -284,7 +291,11 @@ export async function gcSupersededResources(opts: {
       // The routing tier is a stable in-place Deployment — never a cleanup candidate.
       // EXACT name match: a substring match would also spare (or, elsewhere, drop) a
       // pool deployment that merely contains "routing-service" in its name.
-      if (!name || name === routingDeploy) continue;
+      if (!name) continue;
+      if (name === routingDeploy) {
+        hasRoutingDeployment = true;
+        continue;
+      }
       // Keep current build
       if (currentDeployNames.has(name)) continue;
       // Keep previous build (rollback target)
@@ -397,6 +408,103 @@ export async function gcSupersededResources(opts: {
         `${err instanceof Error ? err.message : String(err)}. The deploy is committed; ` +
         `the retained objects were left in place for a later retry.`,
     );
+  }
+
+  // When a release transitions from ext_proc to portableRouting(), the routing-service
+  // NetworkPolicy is kept across the upgrade/sync (helm.sh/resource-policy: keep) so terminating
+  // routing pods stay behind their :8443 allowlist for their full terminationGracePeriodSeconds.
+  // Once the routing Deployment is gone AND zero routing-service pods remain, sweep that retained
+  // NetworkPolicy. Uses `list` + `delete` on networkpolicies and `list` on pods, all already
+  // granted to the cutover Job Role.
+  if (deploymentsParsed && !hasRoutingDeployment) {
+    const routingPolicyName = `${releaseName}-routing-service`;
+    const routingPolicies = await execCapture(
+      "kubectl",
+      [
+        "get",
+        "networkpolicy",
+        "-n",
+        namespace,
+        "-l",
+        `app.kubernetes.io/name=${releaseName},app.kubernetes.io/component=routing-service`,
+        "-o",
+        "json",
+      ],
+      { timeoutMs: EXEC_TIMEOUTS.kubectl },
+    );
+    if (routingPolicies.exitCode === 0 && routingPolicies.stdout.trim()) {
+      try {
+        const items = (JSON.parse(routingPolicies.stdout) as { items?: unknown[] }).items;
+        const retainedRoutingPolicy = Array.isArray(items)
+          ? items.find((item) => {
+              const obj = objectRecord(item);
+              const meta = objectRecord(obj?.metadata);
+              const labels = objectRecord(meta?.labels);
+              const annotations = objectRecord(meta?.annotations);
+              const matchLabels = objectRecord(
+                objectRecord(objectRecord(obj?.spec)?.podSelector)?.matchLabels,
+              );
+              return (
+                meta?.name === routingPolicyName &&
+                annotations?.["helm.sh/resource-policy"] === "keep" &&
+                labels?.["app.kubernetes.io/name"] === releaseName &&
+                labels?.["app.kubernetes.io/component"] === "routing-service" &&
+                matchLabels?.["app.kubernetes.io/name"] === releaseName &&
+                matchLabels?.["app.kubernetes.io/component"] === "routing-service"
+              );
+            })
+          : undefined;
+        if (retainedRoutingPolicy) {
+          const routingPods = await execCapture(
+            "kubectl",
+            [
+              "get",
+              "pods",
+              "-n",
+              namespace,
+              "-l",
+              `app.kubernetes.io/name=${releaseName},app.kubernetes.io/component=routing-service`,
+              "-o",
+              "json",
+            ],
+            { timeoutMs: EXEC_TIMEOUTS.kubectl },
+          );
+          if (routingPods.exitCode === 0 && routingPods.stdout.trim()) {
+            const podItems = (JSON.parse(routingPods.stdout) as { items?: unknown[] }).items;
+            if (Array.isArray(podItems) && podItems.length === 0) {
+              console.log(`  → Deleting obsolete routing NetworkPolicy: ${routingPolicyName}`);
+              const deleted = await execCapture(
+                "kubectl",
+                [
+                  "delete",
+                  "networkpolicy",
+                  routingPolicyName,
+                  "-n",
+                  namespace,
+                  "--ignore-not-found",
+                ],
+                { timeoutMs: EXEC_TIMEOUTS.kubectl },
+              );
+              if (deleted.exitCode !== 0) {
+                console.warn(
+                  `  ! Could not delete obsolete routing NetworkPolicy ${routingPolicyName}: ` +
+                    `${sanitizeForTerminal(deleted.stderr.trim()) || `kubectl exited ${deleted.exitCode}`}`,
+                );
+              }
+            } else if (Array.isArray(podItems) && podItems.length > 0) {
+              console.log(
+                `  → Keeping routing NetworkPolicy ${routingPolicyName} while ` +
+                  `${podItems.length} routing-service pod(s) finish terminating`,
+              );
+            }
+          }
+        }
+      } catch {
+        console.warn(
+          `  ! Could not verify obsolete routing NetworkPolicy ${routingPolicyName}; keeping it for a later cleanup.`,
+        );
+      }
+    }
   }
 
   // Clean up OLD route-ext Jobs (K8s Jobs are immutable; each deploy creates a fresh
@@ -640,6 +748,74 @@ export async function gcSupersededResources(opts: {
         `Old per-build dispatch Secrets stay until the next successful deploy.`,
     );
   } else {
+    if (opts.hasExternalSecrets) {
+      const result = await execCapture(
+        "kubectl",
+        [
+          "get",
+          "externalsecrets.external-secrets.io",
+          "-n",
+          namespace,
+          "-l",
+          `app.kubernetes.io/name=${releaseName},app.kubernetes.io/component=${EXTERNAL_SECRET_COMPONENT}`,
+          "-o",
+          "json",
+        ],
+        { timeoutMs: EXEC_TIMEOUTS.kubectl },
+      );
+      if (result.exitCode === 0 && result.stdout.trim()) {
+        try {
+          const { items } = JSON.parse(result.stdout) as {
+            items: {
+              metadata?: { name?: string };
+              spec?: { target?: { name?: string; creationPolicy?: string } };
+            }[];
+          };
+          for (const item of items) {
+            const name = item.metadata?.name;
+            if (
+              !name ||
+              referencedSecrets.has(name) ||
+              !name.startsWith(`${releaseName}-ihs-`) ||
+              !/^[a-z0-9-]+-[0-9a-f]{8}$/.test(name) ||
+              item.spec?.target?.name !== name ||
+              item.spec.target.creationPolicy !== "Owner"
+            )
+              continue;
+            // Stop the controller first. The owned Secret is garbage-collected with it.
+            const deleted = await execCapture(
+              "kubectl",
+              [
+                "delete",
+                "externalsecrets.external-secrets.io",
+                name,
+                "-n",
+                namespace,
+                "--ignore-not-found",
+              ],
+              { timeoutMs: EXEC_TIMEOUTS.kubectl },
+            );
+            if (deleted.exitCode !== 0) {
+              referencedSecrets.add(name);
+              console.warn(
+                `  ! Could not delete ExternalSecret ${name}: ${sanitizeForTerminal(deleted.stderr.trim())}`,
+              );
+            }
+          }
+        } catch {
+          console.warn(
+            "  ! Could not verify obsolete ExternalSecrets. Leaving dispatch Secrets in place.",
+          );
+          return;
+        }
+      } else if (
+        result.exitCode !== 0 &&
+        !result.stderr.includes("the server doesn't have a resource type")
+      ) {
+        console.warn("  ! Could not list ExternalSecrets. Leaving dispatch Secrets in place.");
+        return;
+      }
+    }
     const internalSecrets = await execCapture(
       "kubectl",
       [
@@ -655,13 +831,24 @@ export async function gcSupersededResources(opts: {
       ],
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
-    if (internalSecrets.exitCode === 0) {
+    if (internalSecrets.exitCode !== 0) {
+      console.warn(
+        `  ! Could not list dispatch Secrets: ${sanitizeForTerminal(internalSecrets.stderr.trim())}`,
+      );
+    } else {
       for (const secretName of internalSecrets.stdout.trim().split("\n")) {
         if (!secretName || referencedSecrets.has(secretName)) continue;
-        console.log(`  → Deleting unreferenced internal dispatch Secret: ${secretName}`);
-        await execCapture("kubectl", ["delete", "secret", secretName, "-n", namespace], {
-          timeoutMs: EXEC_TIMEOUTS.kubectl,
-        });
+        console.log(`  → Deleting unreferenced adapter Secret: ${secretName}`);
+        const deleted = await execCapture(
+          "kubectl",
+          ["delete", "secret", secretName, "-n", namespace, "--ignore-not-found"],
+          { timeoutMs: EXEC_TIMEOUTS.kubectl },
+        );
+        if (deleted.exitCode !== 0) {
+          console.warn(
+            `  ! Could not delete dispatch Secret ${secretName}: ${sanitizeForTerminal(deleted.stderr.trim())}`,
+          );
+        }
       }
     }
   }

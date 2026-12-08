@@ -90,7 +90,7 @@ What the proof does **not** do is authenticate callers to the routing service. `
 
 `deploy` resolves every image to its immutable `@sha256:` digest **from the registry** and deploys that, with `imagePullPolicy: IfNotPresent`. A mutable tag would let a retag change what a pool runs on its next restart or scale-up—and these pods hold the dispatch secret and cache credentials. If a digest cannot be resolved, the deploy aborts unless `--allow-mutable-tags` is passed.
 
-The **base** image is tracked by tag (`node:24-slim`) so upstream security patches keep flowing. For reproducible builds, pin it with `ADAPTER_K8S_NODE_BASE_DIGEST=sha256:…`—which you then own updating.
+The **base** image is tracked by tag (`node:24-slim`) so upstream Node 24 security patches keep flowing on rebuild, while both serving runtimes enforce Node >= 24.12.0 and a boot-time `(?i:…)` regexp self-test so a stale cache or mirror cannot serve an affected Node/V8 release. For reproducible builds, pin it with `ADAPTER_K8S_NODE_BASE_DIGEST=sha256:…`—which you then own updating (ensure any pinned digest is Node >= 24.12.0).
 
 Rollback and cutover recovery take the literal image, dispatch Secret reference, and architecture
 from the live routing Deployment or retained ReplicaSets owned by that Deployment’s controller UID.
@@ -111,7 +111,7 @@ The adapter therefore creates instances **with AUTH + TLS** (`SERVER_AUTHENTICAT
 
 Two rules regardless of provider:
 
-- **Never commit a cache password.** `adapter.config.mjs` is typically in git; a literal `cache.password` leaks the AUTH string into repo history. Use the managed path or `password: process.env.VALKEY_PASSWORD`. Generated secrets under `.k8s-adapter/` are git-ignored and written `0600`; the config file itself is the exposure.
+- **Never commit a cache password.** `adapter.config.mjs` is typically in git; a literal `cache.password` leaks the AUTH string into repo history. Use the managed path or `password: process.env.VALKEY_PASSWORD`. Generated secrets and state under `.k8s-adapter/` are git-ignored (`.k8s-adapter/*`, unignoring only the committable `.k8s-adapter/gitops/` and `gitops.*/` bundle directories) and written `0600`; the config file itself is the exposure.
 - **One instance, one tenant.** Cache keys are namespaced by build id, but that namespace is not a security boundary. Don't point two unrelated applications at the same instance.
 
 ## Cloud IAM: two identities, split by pod-assumability
@@ -129,7 +129,7 @@ Two rules regardless of provider:
 
 - **HTTPS redirect**: with TLS enabled, the chart emits an HTTP→HTTPS `RequestRedirect` route so plaintext is never served.
 - **Input validation at every boundary**: release name, hostnames, registry, namespace, and build id are charset-validated before reaching Helm values, YAML, or the privileged registration Job. A custom `generateBuildId()` outside `[A-Za-z0-9._-]` fails the build.
-- **Secrets never touch command lines, logs, or git** (`init` scaffolds `.k8s-adapter/` into `.gitignore`).
+- **Secrets never touch command lines, logs, or git** (`next build` and `init` scaffold `.k8s-adapter/*` into `.gitignore` — unignoring only `.k8s-adapter/gitops/` and `gitops.*/` for GitOps bundles — and verify secret paths with `git check-ignore`).
 - **Reserved probe paths**: a route or static file at `/healthz` or `/readyz` fails the build, because those paths are read as the pod's own verdict—a static 200 at `/readyz` would promote a pod whose instrumentation failed.
 
 ## Known limits and planned work

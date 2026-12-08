@@ -78,6 +78,22 @@ beforeEach(() => {
 afterEach(() => rmSync(tmpDir, { recursive: true, force: true }));
 
 describe("readJobEmitMetadata — the mounted emit-metadata ConfigMap", () => {
+  it("keeps a custom Traffic Extension identity available before loading the plan", () => {
+    const trafficExtension = { projectId: "my-project", extensionName: "custom-extension" };
+    expect(
+      readJobEmitMetadata(mount(metadataFixture({ trafficExtension }))).trafficExtension,
+    ).toEqual(trafficExtension);
+    expect(() =>
+      readJobEmitMetadata(
+        mount(
+          metadataFixture({
+            trafficExtension: { ...trafficExtension, extensionName: "unsafe/name" },
+          }),
+        ),
+      ),
+    ).toThrow(/traffic extension name/);
+  });
+
   it("happy path: returns the Job-consumed subset, with the platform parsed", () => {
     const meta = readJobEmitMetadata(mount(metadataFixture()));
     expect(meta).toEqual({
@@ -96,6 +112,7 @@ describe("readJobEmitMetadata — the mounted emit-metadata ConfigMap", () => {
       hasPortableOrigin: true,
       hasRoutingTier: true,
       hasHealthCheckPolicy: true,
+      hasExternalSecrets: true,
       projectId: "my-project",
     });
   });
@@ -251,10 +268,21 @@ describe("isAlreadyPromoted — the cheap-idempotent short-circuit (§4.3)", () 
     pools,
     state,
   });
-  const selector = (v: string) => ({ exitCode: 0, stdout: v, stderr: "" });
+  const serviceJson = (selector: Record<string, string>) => ({
+    exitCode: 0,
+    stdout: JSON.stringify({ kind: "Service", spec: { selector } }),
+    stderr: "",
+  });
 
-  it("TRUE only when the state CM and EVERY pool's live selector agree", async () => {
-    vi.mocked(execCapture).mockResolvedValue(selector(BUILD));
+  it("TRUE only when the state CM and EVERY pool's live selector agree on name, component, and version", async () => {
+    vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
+      const pool = args[2] === "my-app-api" ? "api" : "ssr";
+      return serviceJson({
+        "app.kubernetes.io/name": RELEASE,
+        "app.kubernetes.io/component": pool,
+        "app.kubernetes.io/version": BUILD,
+      });
+    });
     expect(await isAlreadyPromoted(opts({ buildId: BUILD, previousBuildId: PREV }))).toBe(true);
     // Read by exact stable-Service NAME (Helm rewrites the managed-by label on live
     // objects, so a label selector would match nothing), with the absence discipline.
@@ -271,12 +299,60 @@ describe("isAlreadyPromoted — the cheap-idempotent short-circuit (§4.3)", () 
     expect(vi.mocked(execCapture)).not.toHaveBeenCalled();
   });
 
-  it("FALSE when ANY pool's selector still names another build (a half-run promotion)", async () => {
+  it("FALSE when ANY pool's selector disagrees on version, component, or release name", async () => {
     vi.mocked(execCapture).mockImplementation(async (_cmd, args) =>
-      args[2] === "my-app-api" ? selector(PREV) : selector(BUILD),
+      serviceJson({
+        "app.kubernetes.io/name": RELEASE,
+        "app.kubernetes.io/component": args[2] === "my-app-api" ? "api" : "ssr",
+        "app.kubernetes.io/version": args[2] === "my-app-api" ? PREV : BUILD,
+      }),
     );
-    // State alone is not durability: selectors that disagree mean the promotion must re-run.
     expect(await isAlreadyPromoted(opts({ buildId: BUILD, previousBuildId: PREV }))).toBe(false);
+
+    // Wrong release name -> FALSE.
+    vi.mocked(execCapture).mockImplementation(async (_cmd, args) =>
+      serviceJson({
+        "app.kubernetes.io/name": "other-release",
+        "app.kubernetes.io/component": args[2] === "my-app-api" ? "api" : "ssr",
+        "app.kubernetes.io/version": BUILD,
+      }),
+    );
+    expect(await isAlreadyPromoted(opts({ buildId: BUILD, previousBuildId: PREV }))).toBe(false);
+
+    // Missing/empty component on portable origin -> FALSE (never accepted as a truthy bypass).
+    vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
+      if (args[2] === "my-app-origin") {
+        return serviceJson({
+          "app.kubernetes.io/name": RELEASE,
+          "app.kubernetes.io/version": BUILD,
+        });
+      }
+      return serviceJson({
+        "app.kubernetes.io/name": RELEASE,
+        "app.kubernetes.io/component": "ssr",
+        "app.kubernetes.io/version": BUILD,
+      });
+    });
+    expect(
+      await isAlreadyPromoted({
+        ...opts({ buildId: BUILD, previousBuildId: PREV }, ["ssr"]),
+        originDefaultPool: "ssr",
+      }),
+    ).toBe(false);
+  });
+
+  it("requires the portable origin to select both the build and the default pool", async () => {
+    vi.mocked(execCapture).mockImplementation(async (_cmd, args) =>
+      serviceJson({
+        "app.kubernetes.io/name": RELEASE,
+        "app.kubernetes.io/component":
+          args[2] === "my-app-origin" ? "api" : args[2] === "my-app-api" ? "api" : "ssr",
+        "app.kubernetes.io/version": BUILD,
+      }),
+    );
+    const promoted = opts({ buildId: BUILD, previousBuildId: PREV });
+    await expect(isAlreadyPromoted({ ...promoted, originDefaultPool: "ssr" })).resolves.toBe(false);
+    await expect(isAlreadyPromoted({ ...promoted, originDefaultPool: "api" })).resolves.toBe(true);
   });
 
   it("FALSE on a kubectl READ FAILURE — the gate battery is the authority", async () => {
@@ -291,7 +367,13 @@ describe("isAlreadyPromoted — the cheap-idempotent short-circuit (§4.3)", () 
   it("compares the SANITIZED build id — the same value the cutover patches selectors to", async () => {
     // sanitizeK8sName prefixes ids that start with a digit; comparing the raw id would
     // make every such build look un-promoted and re-run the whole battery each sync.
-    vi.mocked(execCapture).mockResolvedValue(selector("b-9build"));
+    vi.mocked(execCapture).mockResolvedValue(
+      serviceJson({
+        "app.kubernetes.io/name": RELEASE,
+        "app.kubernetes.io/component": "ssr",
+        "app.kubernetes.io/version": "b-9build",
+      }),
+    );
     expect(
       await isAlreadyPromoted({
         ...opts({ buildId: "9build", previousBuildId: PREV }, ["ssr"]),
