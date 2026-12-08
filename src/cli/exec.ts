@@ -226,6 +226,7 @@ export function exec(command: string, args: string[], options?: ExecOptions): Pr
     const child = spawn(plan.command, plan.args, {
       stdio: ["inherit", "pipe", "pipe"],
       cwd: options?.cwd,
+      ...(options?.env ? { env: { ...process.env, ...options.env } } : {}),
       shell: false, // M2: never a shell we don't escape for (see buildWindowsCmdInvocation)
       windowsVerbatimArguments: plan.windowsVerbatimArguments,
       ...(options?.signal ? { signal: options.signal, killSignal: "SIGKILL" as const } : {}),

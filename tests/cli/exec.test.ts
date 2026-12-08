@@ -11,7 +11,7 @@ import {
   resolveBuildTimeoutMs,
   resolveWindowsCommand,
 } from "../../src/cli/exec.js";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
@@ -295,6 +295,37 @@ describe("resolveBuildTimeoutMs — the operator-tunable build tier", () => {
     // the operator believed they had raised it.
     for (const bad of ["45m", "0", "-1", "1.5", "NaN", "1e6 ", "twenty"]) {
       expect(() => resolveBuildTimeoutMs(bad)).toThrow(/ADAPTER_K8S_BUILD_TIMEOUT_MS/);
+    }
+  });
+});
+
+describe("streaming exec / execOrThrow env forwarding (real subprocess boundary)", () => {
+  it("merges options.env over process.env when spawning a real child process", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-exec-env-"));
+    try {
+      const outPath = path.join(dir, "observed-env.json");
+      await execOrThrow(
+        process.execPath,
+        [
+          "-e",
+          `const fs = require("node:fs");` +
+            `fs.writeFileSync(${JSON.stringify(outPath)}, JSON.stringify({` +
+            `nonce: process.env.ADAPTER_K8S_EMIT_BUILD_NONCE ?? null,` +
+            `hasPath: Boolean(process.env.PATH)` +
+            `}));`,
+        ],
+        {
+          cwd: dir,
+          env: { ADAPTER_K8S_EMIT_BUILD_NONCE: "deadbeef0123456789abcdef01234567" },
+        },
+      );
+      const observed = JSON.parse(readFileSync(outPath, "utf-8"));
+      expect(observed).toEqual({
+        nonce: "deadbeef0123456789abcdef01234567",
+        hasPath: true,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

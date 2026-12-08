@@ -216,6 +216,19 @@ describe("checkContainerRuntime (S24: doctor must not fail a podman-only host)",
     expect(r.message).toContain("podman");
   });
 
+  it("rejects a forced nerdctl whose buildkit daemon is unreachable", async () => {
+    vi.stubEnv("ADAPTER_K8S_CONTAINER_CLI", "nerdctl");
+    vi.mocked(exec.execCapture).mockImplementation((async (cmd: string) =>
+      cmd === "buildctl" ? missing : ok) as never);
+    try {
+      const result = await checkContainerRuntime();
+      expect(result.status).toBe("fail");
+      expect(result.fix).toMatch(/buildkit is not reachable/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("fails only when NO runtime is available, and says which are accepted", async () => {
     vi.mocked(exec.execCapture).mockResolvedValue(missing as never);
     const r = await checkContainerRuntime();
