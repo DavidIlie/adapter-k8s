@@ -7,6 +7,7 @@ import {
   resetLogSuppressionForTests,
 } from "../../../src/pool-server/valkey-cache/stream-codec.js";
 import {
+  evaluateEntry,
   MAX_CLOCK_SKEW_MS,
   TAG_MANIFEST_EPOCH_FIELD,
   TAG_MANIFEST_TTL_SECONDS,
@@ -15,6 +16,7 @@ import type { CacheEntry } from "../../../src/pool-server/valkey-cache/types.js"
 import {
   STORE_USE_CACHE_ENTRY_SCRIPT,
   ValkeyCacheHandler,
+  writeGenerationBucket,
 } from "../../../src/pool-server/valkey-cache/use-cache-handler.js";
 import { READ_VALKEY_TIME_SCRIPT } from "../../../src/pool-server/valkey-cache/valkey-clock.js";
 
@@ -75,17 +77,50 @@ class FakeValkeyClient implements ValkeyClient {
     const serverNow = () => (this.serverNowFn ? this.serverNowFn() : this.serverNow || Date.now());
     if (String(args[0]) === READ_VALKEY_TIME_SCRIPT) return serverNow();
     if (String(args[0]) === STORE_USE_CACHE_ENTRY_SCRIPT) {
+      // Emulates STORE_USE_CACHE_ENTRY_SCRIPT — keep in sync with the real script (the
+      // integration tests verify it against a real server): args are
+      // [script, 2, entryKey, tagsKey, meta, value, ttl, entryTimestamp, clientNow, adopt,
+      //  ...softTags]. With adopt == "1" a FRESH existing entry is kept and returned (N92).
       this.multiCount++;
       const key = String(args[2]);
-      const meta = JSON.parse(String(args[3])) as Record<string, unknown>;
-      const entryTimestamp = Number(args[6]);
-      const clientNow = Number(args[7]);
+      const meta = JSON.parse(String(args[4])) as Record<string, unknown>;
+      const entryTimestamp = Number(args[7]);
+      const clientNow = Number(args[8]);
       const sharedNow = serverNow();
+      const skewed = Math.abs(sharedNow - clientNow) > MAX_CLOCK_SKEW_MS ? 1 : 0;
+      const existing = this.hashes.get(key);
+      if (String(args[9]) === "1" && existing?.m && existing.v) {
+        const stored = JSON.parse(existing.m.toString("utf8")) as {
+          timestamp: number;
+          revalidate: number;
+          expire: number;
+          tags: string[];
+        };
+        const tags = [...stored.tags, ...args.slice(10).map(String)];
+        const manifest = new Map<string, { stale?: number; expired?: number }>();
+        for (const tag of tags) {
+          const raw = this.tagFields.get(tag);
+          if (raw) manifest.set(tag, JSON.parse(raw) as { stale?: number; expired?: number });
+        }
+        // The real script also refuses a row the reader would reject (parseStoredMeta).
+        if (
+          [
+            stored.timestamp,
+            stored.revalidate,
+            stored.expire,
+            (stored as { stale?: unknown }).stale,
+          ].every((v) => typeof v === "number" && Number.isFinite(v)) &&
+          Array.isArray(stored.tags) &&
+          evaluateEntry({ ...stored, tags }, manifest, sharedNow).state === "fresh"
+        ) {
+          return [skewed, existing.m, existing.v];
+        }
+      }
       meta.timestamp = sharedNow + entryTimestamp - clientNow;
-      await this.hset(key, "m", JSON.stringify(meta), "v", args[4]!);
-      this.multiExpireArgs.push(Number(args[5]));
+      await this.hset(key, "m", JSON.stringify(meta), "v", args[5]!);
+      this.multiExpireArgs.push(Number(args[6]));
       if (this.execFailure) throw this.execFailure;
-      return Math.abs(sharedNow - clientNow) > MAX_CLOCK_SKEW_MS ? 1 : 0;
+      return skewed;
     }
     if (args.length === 4) {
       const key = String(args[2]);
@@ -1260,5 +1295,344 @@ describe("scheduled tag expiry in the local front", () => {
       expect(await h.get("k", softTags)).toBeDefined();
       expect(await preparedGet(h, "k", softTags)).toBeDefined();
     });
+  });
+});
+
+describe("N92: replicas sharing one Valkey converge on one `use cache` value", () => {
+  // The Sep 2026 benchmark: three replicas, one build, one Valkey served three different values
+  // for one key for the whole revalidate window, and again after every revalidateTag. A staged
+  // `get` cold-misses on each replica, Next recomputes, and the store used to OVERWRITE the shared
+  // entry and admit the replica's own value. The real script runs against a server in
+  // use-cache-convergence.integration.test.ts; these pin the handler logic on the fake.
+
+  interface Replica {
+    name: string;
+    handler: ValkeyCacheHandler;
+    renders: number;
+  }
+
+  function replicas(client: FakeValkeyClient, buildId: string, now: () => number): Replica[] {
+    return ["A", "B", "C"].map((name) => ({
+      name,
+      renders: 0,
+      handler: new ValkeyCacheHandler({ client, buildId, now }),
+    }));
+  }
+
+  /** Next's use-cache-wrapper flow inside one pool request: get → miss → compute → set. */
+  async function request(
+    replica: Replica,
+    key: string,
+    now: number,
+    softTags: string[] = ["_N_T_/page"],
+  ): Promise<string> {
+    const run = await replica.handler.prepareForInvocation();
+    return run(async () => {
+      const hit = await replica.handler.get(key, softTags);
+      if (hit) return readStream(hit.value);
+      replica.renders++;
+      const value = `${replica.name}-render#${replica.renders}`;
+      await replica.handler.set(
+        key,
+        Promise.resolve(
+          makeEntry(value, { tags: ["t"], timestamp: now, revalidate: 900, expire: 3600 }),
+        ),
+      );
+      return value;
+    });
+  }
+
+  // Council R3 (reproduced against Redis): Next's root-param flow reads a COARSE key, misses,
+  // then writes a redirect at it and the value at a SPECIFIC key it never read. That specific
+  // write belongs to the same cold-miss regeneration and must adopt, not overwrite.
+  it("adopts at a root-param key the invocation never read", async () => {
+    const client = new FakeValkeyClient();
+    let now = 1_000_000;
+    client.serverNowFn = () => now;
+    const [a, b] = replicas(client, "n92-root", () => now);
+    const write = async (r: Replica) => {
+      const run = await r.handler.prepareForInvocation();
+      return run(async () => {
+        expect(await r.handler.get("coarse", ["_N_T_/page"])).toBeUndefined();
+        const entry = (v: string) =>
+          makeEntry(v, { tags: ["t"], timestamp: now, revalidate: 900, expire: 3600 });
+        await r.handler.set("coarse", Promise.resolve(entry(`${r.name}-redirect`)));
+        await r.handler.set("coarse|root=en", Promise.resolve(entry(`${r.name}-value`)));
+      });
+    };
+    await write(a!);
+    now += 100;
+    await write(b!);
+    expect(client.hashes.get("k8s:n92-root:entry:coarse|root=en")!.v.toString()).toBe("A-value");
+  });
+
+  // Council R3: an adopting set may keep a completed warm; if Valkey then refuses adoption (an
+  // invalidation landed while the value computed) and overwrites, the kept pre-invalidation
+  // value must not survive for a second read in the same render.
+  it("evicts a kept warm when the store refuses adoption after a mid-compute invalidation", async () => {
+    const client = new FakeValkeyClient();
+    let now = 1_000_000;
+    client.serverNowFn = () => now;
+    const [a, b] = replicas(client, "n92-evict", () => now);
+    await request(a!, "k", now);
+    now += 100;
+    const run = await b!.handler.prepareForInvocation();
+    await run(async () => {
+      expect(await b!.handler.get("k", ["_N_T_/page"])).toBeUndefined();
+      await sleep(20); // the background warm completes and admits A's value locally
+      now += 100;
+      await a!.handler.updateTags(["t"]); // invalidation lands while B computes
+      now += 100;
+      await b!.handler.set(
+        "k",
+        Promise.resolve(
+          makeEntry("B-late", { tags: ["t"], timestamp: now - 150, revalidate: 900, expire: 3600 }),
+        ),
+      );
+      const again = await b!.handler.get("k", ["_N_T_/page"]);
+      expect(again ? await readStream(again.value) : undefined).not.toBe("A-render#1");
+    });
+    expect(client.hashes.get("k8s:n92-evict:entry:k")!.v.toString()).toBe("B-late");
+  });
+
+  // Council R4 (reproduced against Redis): write generations are per hash BUCKET, so an unrelated
+  // key's write in the same bucket used to skip the eviction above.
+  it("still evicts the kept warm when an unrelated same-bucket key is written meanwhile", async () => {
+    let collider = "";
+    for (let i = 0; !collider; i++) {
+      if (
+        `other-${i}` !== "k" &&
+        writeGenerationBucket(`other-${i}`) === writeGenerationBucket("k")
+      )
+        collider = `other-${i}`;
+    }
+    const client = new FakeValkeyClient();
+    let now = 1_000_000;
+    client.serverNowFn = () => now;
+    const [a, b] = replicas(client, "n92-bucket", () => now);
+    await request(a!, "k", now);
+    now += 100;
+    const run = await b!.handler.prepareForInvocation();
+    await run(async () => {
+      expect(await b!.handler.get("k", ["_N_T_/page"])).toBeUndefined();
+      await sleep(20);
+      now += 100;
+      await a!.handler.updateTags(["t"]);
+      now += 100;
+      const late = b!.handler.set(
+        "k",
+        Promise.resolve(
+          makeEntry("B-late", { tags: ["t"], timestamp: now - 150, revalidate: 900, expire: 3600 }),
+        ),
+      );
+      // An unrelated write that lands in the same generation bucket while the first is pending.
+      await b!.handler.set(collider, Promise.resolve(makeEntry("other")));
+      await late;
+      const again = await b!.handler.get("k", ["_N_T_/page"]);
+      expect(again ? await readStream(again.value) : undefined).not.toBe("A-render#1");
+    });
+  });
+
+  // Council R4 (reproduced against Redis): a `get` that bails out on an epoch change mid-invocation
+  // must not let its key's `set` pass for a never-read root-param key and adopt a stale entry
+  // against OTHER keys' implicit tags.
+  it("does not adopt across an epoch change mid-invocation (revalidatePath of another path)", async () => {
+    const client = new FakeValkeyClient();
+    let now = 1_000_000;
+    client.serverNowFn = () => now;
+    const [a, b] = replicas(client, "n92-epoch", () => now);
+    const entry = (v: string, t: number) =>
+      makeEntry(v, { tags: [], timestamp: t, revalidate: 900, expire: 3600 });
+    await a!.handler.set("keyB", Promise.resolve(entry("STALE-B", now)));
+    now += 100;
+    const run = await b!.handler.prepareForInvocation();
+    await run(async () => {
+      expect(await b!.handler.get("keyA", ["_N_T_/a"])).toBeUndefined();
+      now += 10;
+      await b!.handler.updateTags(["_N_T_/b"]); // revalidatePath("/b") inside the invocation
+      now += 10;
+      expect(await b!.handler.get("keyB", ["_N_T_/b"])).toBeUndefined();
+      await b!.handler.set("keyB", Promise.resolve(entry("FRESH-B", now)));
+    });
+    expect(client.hashes.get("k8s:n92-epoch:entry:keyB")!.v.toString()).toBe("FRESH-B");
+  });
+
+  it("does not adopt a stored row the reader would reject (stale: null)", async () => {
+    const client = new FakeValkeyClient();
+    const now = 1_000_000;
+    client.serverNowFn = () => now;
+    const [a] = replicas(client, "n92-badmeta", () => now);
+    client.hashes.set("k8s:n92-badmeta:entry:k", {
+      m: Buffer.from(
+        JSON.stringify({ timestamp: now, revalidate: 900, expire: 3600, stale: null, tags: [] }),
+      ),
+      v: Buffer.from("unreadable"),
+    });
+    await request(a!, "k", now);
+    expect(client.hashes.get("k8s:n92-badmeta:entry:k")!.v.toString()).toBe("A-render#1");
+  });
+
+  it("adopts the first writer's fresh entry instead of overwriting it", async () => {
+    const client = new FakeValkeyClient();
+    let now = 1_000_000;
+    client.serverNowFn = () => now;
+    const fleet = replicas(client, "n92-converge", () => now);
+
+    const first: string[] = [];
+    for (const r of fleet) {
+      first.push(await request(r, "k", now));
+      now += 100;
+    }
+    // A staged get may not await I/O, so each replica's FIRST response is its own computation.
+    expect(first).toEqual(["A-render#1", "B-render#1", "C-render#1"]);
+    // ...but Valkey kept the first writer's entry, and every front adopted it.
+    expect(client.hashes.get("k8s:n92-converge:entry:k")!.v.toString()).toBe("A-render#1");
+    for (let round = 0; round < 3; round++) {
+      const row: string[] = [];
+      for (const r of fleet) row.push(await request(r, "k", now));
+      expect(row).toEqual(["A-render#1", "A-render#1", "A-render#1"]);
+      now += 100;
+    }
+    expect(fleet.map((r) => r.renders)).toEqual([1, 1, 1]);
+
+    // A revalidateTag from any replica: the first writer AFTER the invalidation wins.
+    now += 1;
+    await fleet[1]!.handler.updateTags(["t"]);
+    now += 1;
+    for (const r of fleet) await request(r, "k", now);
+    for (const r of fleet) expect(await request(r, "k", now)).toBe("A-render#2");
+  });
+
+  it("never adopts an entry that predates a newer tag watermark (invalidation mid-compute)", async () => {
+    const client = new FakeValkeyClient();
+    const clock = { t: 2_000_000 };
+    client.serverNowFn = () => clock.t;
+    const [a, b] = replicas(client, "n92-mid-compute", () => clock.t);
+    await request(a!, "k", clock.t);
+
+    // B cold-misses and starts computing; the invalidation lands before B's set.
+    const run = await b!.handler.prepareForInvocation();
+    await run(async () => {
+      expect(await b!.handler.get("k", ["_N_T_/page"])).toBeUndefined();
+      const computationStarted = clock.t;
+      clock.t += 10;
+      await a!.handler.updateTags(["t"]);
+      clock.t += 10;
+      await b!.handler.set(
+        "k",
+        Promise.resolve(makeEntry("B-late", { tags: ["t"], timestamp: computationStarted })),
+      );
+    });
+
+    // The pre-invalidation entry was replaced, not adopted, and B's own value — computed from
+    // data that predates the watermark — is not served either.
+    expect(client.hashes.get("k8s:n92-mid-compute:entry:k")!.v.toString()).toBe("B-late");
+    expect(await preparedGet(b!.handler, "k", ["_N_T_/page"])).toBeUndefined();
+    expect(await b!.handler.get("k", [])).toBeUndefined();
+  });
+
+  it("checks the invocation's implicit tags before adopting (revalidatePath)", async () => {
+    const client = new FakeValkeyClient();
+    let now = 3_000_000;
+    client.serverNowFn = () => now;
+    const [a, b] = replicas(client, "n92-soft", () => now);
+    await request(a!, "k", now, ["_N_T_/p"]);
+    now += 1;
+    // Only the implicit path tag is invalidated; the entry's explicit tag `t` is untouched.
+    await a!.handler.updateTags(["_N_T_/p"]);
+    now += 1;
+    expect(await request(b!, "k", now, ["_N_T_/p"])).toBe("B-render#1");
+    expect(client.hashes.get("k8s:n92-soft:entry:k")!.v.toString()).toBe("B-render#1");
+    expect(await request(b!, "k", now, ["_N_T_/p"])).toBe("B-render#1");
+  });
+
+  it("still overwrites when Next regenerates without a staged miss (forced revalidation)", async () => {
+    const client = new FakeValkeyClient();
+    const now = 4_000_000;
+    client.serverNowFn = () => now;
+    const [a, b] = replicas(client, "n92-forced", () => now);
+    await request(a!, "k", now);
+    // On-demand ISR / draft mode: Next skips `get` and calls `set` directly.
+    const run = await b!.handler.prepareForInvocation();
+    await run(() =>
+      b!.handler.set("k", Promise.resolve(makeEntry("forced", { tags: ["t"], timestamp: now }))),
+    );
+    expect(client.hashes.get("k8s:n92-forced:entry:k")!.v.toString()).toBe("forced");
+    expect(await readStream((await preparedGet(b!.handler, "k", []))!.value)).toBe("forced");
+  });
+
+  it("keeps a completed warm of the same key when the regenerated write cannot be stored", async () => {
+    const client = new FakeValkeyClient();
+    client.serverNow = 1000;
+    client.hashes.set("k8s:n92-keep-warm:entry:k", {
+      m: Buffer.from(validMeta({ timestamp: 1000, revalidate: 60, expire: 300 })),
+      v: Buffer.from("shared"),
+    });
+    const h = new ValkeyCacheHandler({ client, buildId: "n92-keep-warm", now: () => 1000 });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const run = await h.prepareForInvocation();
+    await run(async () => {
+      expect(await h.get("k", [])).toBeUndefined();
+      // A long render: the background warm lands before Next's set.
+      await vi.waitFor(async () => expect(await preparedGet(h, "k", [])).toBeDefined());
+      client.evalError = new Error("store failed");
+      await h.set("k", Promise.resolve(makeEntry("regenerated", { timestamp: 1000 })));
+    });
+    client.evalError = null;
+    expect(error).toHaveBeenCalled();
+    // Pre-N92 the set dropped the warmed shared value before even trying to store.
+    expect(await readStream((await preparedGet(h, "k", []))!.value)).toBe("shared");
+  });
+
+  it("re-admits a kept entry with more implicit tags verified despite clock-sample jitter", async () => {
+    // Two clock samples of ONE stored timestamp disagree by a few ms whenever the server clock
+    // moves differently from the local one between samples. The kept local copy then looks
+    // "newer" than the adopted copy, and the old timestamp guard refused the re-admission, so the
+    // replica missed (and recomputed) on every request carrying an implicit tag.
+    const client = new FakeValkeyClient();
+    let server = 5_000_000;
+    let local = 5_000_000;
+    client.serverNowFn = () => (server += 7);
+    const now = () => (local += 1);
+    const h = new ValkeyCacheHandler({ client, buildId: "n92-jitter", now });
+    const forced = await h.prepareForInvocation();
+    await forced(() =>
+      h.set("k", Promise.resolve(makeEntry("forced", { timestamp: local, revalidate: 900 }))),
+    );
+    // A request with an implicit tag the forced write never verified: one miss, then adopt.
+    const run = await h.prepareForInvocation();
+    await run(async () => {
+      expect(await h.get("k", ["_N_T_/page"])).toBeUndefined();
+      await h.set("k", Promise.resolve(makeEntry("own", { timestamp: local, revalidate: 900 })));
+    });
+    expect(client.hashes.get("k8s:n92-jitter:entry:k")!.v.toString()).toBe("forced");
+    const hit = await preparedGet(h, "k", ["_N_T_/page"]);
+    expect(await readStream(hit!.value)).toBe("forced");
+  });
+
+  it("a write of one key does not void an in-flight warm of another key", async () => {
+    const client = new FakeValkeyClient();
+    client.serverNow = 1000;
+    const stored = {
+      m: Buffer.from(validMeta({ timestamp: 1000, revalidate: 60, expire: 300 })),
+      v: Buffer.from("shared-y"),
+    };
+    client.hashes.set("k8s:n92-buckets:entry:y", stored);
+    const h = new ValkeyCacheHandler({ client, buildId: "n92-buckets", now: () => 1000 });
+    let releaseRead!: () => void;
+    const blockedRead = new Promise<Record<string, Buffer>>((resolve) => {
+      releaseRead = () => resolve(stored);
+    });
+    const hgetall = vi.spyOn(client, "hgetallBuffer").mockImplementationOnce(() => blockedRead);
+    expect(await preparedGet(h, "y", [])).toBeUndefined();
+
+    // Pre-N92 one process-wide generation meant this unrelated write discarded y's warm.
+    await h.set("x", Promise.resolve(makeEntry("x", { timestamp: 1000 })));
+    releaseRead();
+    await vi.waitFor(async () => {
+      const warmed = await preparedGet(h, "y", []);
+      expect(await readStream(warmed!.value)).toBe("shared-y");
+    });
+    expect(hgetall).toHaveBeenCalledTimes(1);
   });
 });

@@ -65,8 +65,28 @@ const SERVER_TIMESTAMP_MARKER = "__adapter_k8s_valkey_time__";
  * The translation must preserve the elapsed render time: stamping completion time would let an
  * invalidation that arrived during a long computation lose to the completed write.
  *
- * ARGV is `[meta, value, ttlSeconds, entryTimestamp, clientNow]`. Meta keeps the marker first so
- * the exact-prefix replacement cannot collide with application tags or future fields.
+ * KEYS is `[entryKey, tagManifestKey]`. ARGV is
+ * `[meta, value, ttlSeconds, entryTimestamp, clientNow, adopt, ...softTags]`. Meta keeps the
+ * marker first so the exact-prefix replacement cannot collide with application tags or future
+ * fields.
+ *
+ * N92 — "adopt, don't overwrite". This used to be an unconditional HSET, and together with the
+ * staged local front (which makes every replica's first request for a key a miss, see `get`) it
+ * meant replicas sharing one Valkey NEVER converged: each replica recomputed, overwrote the shared
+ * entry with its own value and admitted its own value locally. The Sep 2026 benchmark measured it
+ * — three replicas, one build, one Valkey, three different values for one key for the whole
+ * revalidate window, and again after every revalidateTag; Valkey was effectively write-only and N
+ * replicas meant N computations. With `adopt == '1'` the script keeps an existing entry that is
+ * still fresh in the Valkey clock domain — inside its revalidate/expire windows and with no stale
+ * or expired watermark newer than its timestamp on any of its explicit tags or the caller's
+ * implicit tags — and returns `{skewFlag, m, v}` instead of writing, so the caller admits THAT
+ * entry to its local front. First writer after an invalidation wins. An entry that predates a
+ * newer watermark is never adopted, so an invalidation that arrives while a value is computing
+ * still wins (the computed value is stored and then refused admission by its own tag check).
+ * A corrupt manifest field refuses adoption: overwriting is the pre-N92 behavior, never a
+ * resurrection.
+ *
+ * Returns the skew flag (0/1) when the caller's entry was stored.
  */
 export const STORE_USE_CACHE_ENTRY_SCRIPT = `
 local t = redis.call('TIME')
@@ -81,12 +101,61 @@ local entryTimestamp = tonumber(ARGV[4])
 if not clientNow or not entryTimestamp then
   return redis.error_reply('use-cache entry timestamp arguments invalid')
 end
+local skewed = 0
+if math.abs(now - clientNow) > ${MAX_CLOCK_SKEW_MS} then skewed = 1 end
+local function freshExisting()
+  local existing = redis.call('HMGET', KEYS[1], 'm', 'v')
+  local rawMeta, value = existing[1], existing[2]
+  if not rawMeta or not value then return nil end
+  local okMeta, meta = pcall(cjson.decode, rawMeta)
+  if not okMeta or type(meta) ~= 'table' or type(meta.tags) ~= 'table' then return nil end
+  -- Same shape the reader accepts (parseStoredMeta), or a good computation could never replace a
+  -- row every request then misses on: JSON NUMBERS (tonumber() would also accept "300"), and an
+  -- ARRAY of tags. cjson decodes {} and [] alike, so the array check reads the raw JSON too (an
+  -- unescaped '"tags":[' can only be the key itself; inside a string the quote is escaped).
+  local function num(v)
+    if type(v) ~= 'number' or v ~= v or v == math.huge or v == -math.huge then return nil end
+    return v
+  end
+  local ts = num(meta.timestamp)
+  local revalidate = num(meta.revalidate)
+  local expire = num(meta.expire)
+  local stale = num(meta.stale)
+  if not ts or not revalidate or not expire or not stale then return nil end
+  if not string.find(rawMeta, '"tags":[', 1, true) then return nil end
+  local n = 0
+  for _ in pairs(meta.tags) do n = n + 1 end
+  if n ~= #meta.tags then return nil end
+  -- Mirrors evaluateEntry: only a FRESH entry is adoptable; stale (SWR) and expired are replaced.
+  if now > ts + expire * 1000 or now > ts + revalidate * 1000 then return nil end
+  local tags = {}
+  for _, tag in ipairs(meta.tags) do
+    if type(tag) ~= 'string' then return nil end
+    tags[#tags + 1] = tag
+  end
+  for i = 7, #ARGV do tags[#tags + 1] = ARGV[i] end
+  for _, tag in ipairs(tags) do
+    local raw = redis.call('HGET', KEYS[2], tag)
+    if raw then
+      local okState, state = pcall(cjson.decode, raw)
+      if not okState or type(state) ~= 'table' then return nil end
+      local staleAt = tonumber(state.stale)
+      local expiredAt = tonumber(state.expired)
+      if staleAt and staleAt > ts then return nil end
+      if expiredAt and expiredAt <= now and expiredAt > ts then return nil end
+    end
+  end
+  return { rawMeta, value }
+end
+if ARGV[6] == '1' then
+  local adopted = freshExisting()
+  if adopted then return { skewed, adopted[1], adopted[2] } end
+end
 local storedTimestamp = now + entryTimestamp - clientNow
 local stamped = '{"timestamp":' .. storedTimestamp .. string.sub(payload, string.len(marker) + 1)
 redis.call('HSET', KEYS[1], 'm', stamped, 'v', ARGV[2])
 redis.call('EXPIRE', KEYS[1], ARGV[3])
-if math.abs(now - clientNow) > ${MAX_CLOCK_SKEW_MS} then return 1 end
-return 0
+return skewed
 `;
 
 /** Extra seconds of Valkey key retention beyond the entry's own `expire` window. */
@@ -101,6 +170,14 @@ const LOCAL_FRONT_MAX_ENTRIES = 10_000;
 const LOCAL_FRONT_MAX_CONCURRENT_WARMS = 64;
 /** Conservative fixed allowance for the Map slot, object, arrays, and Buffer wrapper. */
 const LOCAL_ENTRY_OVERHEAD_BYTES = 256;
+/**
+ * N92: write generations are tracked per hash bucket of the cache key, not per process. One
+ * process-wide counter meant a `set` of ANY key voided every in-flight backing warm, so under
+ * steady traffic warms rarely landed. A fixed bucket array keeps the original reason for the
+ * coarse counter — no per-key version map for attacker-chosen keys — while a collision only costs
+ * a discarded warm (the safe direction).
+ */
+const WRITE_GENERATION_BUCKETS = 1024;
 
 /**
  * Bound on how long `get` waits for an in-flight same-key `set` before proceeding as a miss
@@ -129,6 +206,27 @@ interface PreparedInvocation {
   /** Implicit tags Next supplied while reading a key in this invocation. A successful matching
    * set can then safely write through to the local front instead of forcing another render. */
   softTagsByCacheKey: Map<string, string[]>;
+  /**
+   * N92: keys whose staged `get` in this invocation missed ONLY because the local front was cold
+   * (or not verified for these implicit tags). A `set` for such a key may adopt a still-fresh
+   * shared entry instead of overwriting it. Keys Next regenerates for any other reason — a forced
+   * revalidation (on-demand ISR, draft mode), which skips `get` entirely, or a hit Next itself
+   * discarded as stale — are absent and keep the unconditional overwrite.
+   */
+  localMisses: Set<string>;
+  /** Keys this invocation has already `set`. Only the FIRST set of a key may adopt; a later one in
+   * the same invocation is a deliberate rewrite. */
+  settledKeys: Set<string>;
+}
+
+/** FNV-1a over UTF-16 code units; only used to spread keys across write-generation buckets. */
+/** Exported for tests. */
+export function writeGenerationBucket(cacheKey: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < cacheKey.length; i++) {
+    hash = Math.imul(hash ^ cacheKey.charCodeAt(i), 0x01000193);
+  }
+  return (hash >>> 0) % WRITE_GENERATION_BUCKETS;
 }
 
 /** Closure returned by preflight and used to scope only the matching Next invocation. */
@@ -157,6 +255,24 @@ function parseStoredMeta(raw: string): StoredMeta | undefined {
   }
   if (!Array.isArray(m.tags) || !m.tags.every((tag) => typeof tag === "string")) return undefined;
   return m as unknown as StoredMeta;
+}
+
+/**
+ * Decode the `{skewFlag, m, v}` reply of an adopting store (N92). The production RESP client
+ * returns bulk replies as Buffers (binary-safe); a string-decoding client (ioredis in the Docker
+ * integration tests) returns strings, which are accepted for text values only.
+ */
+function parseAdoptedEntry(
+  rawMeta: unknown,
+  rawValue: unknown,
+): { meta: StoredMeta; value: Buffer } | undefined {
+  const asBuffer = (x: unknown): Buffer | undefined =>
+    Buffer.isBuffer(x) ? x : typeof x === "string" ? Buffer.from(x, "utf8") : undefined;
+  const metaBuf = asBuffer(rawMeta);
+  const value = asBuffer(rawValue);
+  if (!metaBuf || !value) return undefined;
+  const meta = parseStoredMeta(metaBuf.toString("utf8"));
+  return meta ? { meta, value } : undefined;
 }
 
 export interface ValkeyCacheHandlerOptions {
@@ -201,7 +317,8 @@ export class ValkeyCacheHandler implements CacheHandler {
   private manifestEpoch: string | undefined;
   private backingAvailable = true;
   private readonly warming = new Set<string>();
-  private writeGeneration = 0;
+  /** Per-bucket write generations (N92); see WRITE_GENERATION_BUCKETS. */
+  private readonly writeGenerations = new Float64Array(WRITE_GENERATION_BUCKETS);
   private readonly preparedInvocations = new AsyncLocalStorage<PreparedInvocation>();
 
   constructor(options: ValkeyCacheHandlerOptions) {
@@ -238,9 +355,16 @@ export class ValkeyCacheHandler implements CacheHandler {
     this.localBytes -= this.localEntrySize(cacheKey, current);
   }
 
-  private putLocalEntry(cacheKey: string, entry: LocalEntry): void {
+  /**
+   * `supersede` is for `set` admissions only. A set holds its key's write generation and no
+   * same-key warm can start while it is pending, so the only entry it can find in the front is one
+   * it deliberately kept (N92) — usually the very entry it is now admitting with more implicit tags
+   * verified. The timestamp guard would compare two clock samples of that one timestamp and, on
+   * jitter, refuse the re-admission (measured under `npm test` load: the next request missed again).
+   */
+  private putLocalEntry(cacheKey: string, entry: LocalEntry, supersede = false): void {
     const current = this.localEntries.get(cacheKey);
-    if (current && current.timestamp > entry.timestamp) return;
+    if (!supersede && current && current.timestamp > entry.timestamp) return;
     this.removeLocalEntry(cacheKey);
     const entrySize = this.localEntrySize(cacheKey, entry);
     if (entrySize > LOCAL_FRONT_MAX_BYTES) return;
@@ -256,20 +380,42 @@ export class ValkeyCacheHandler implements CacheHandler {
     }
   }
 
-  private readLocalEntry(cacheKey: string, softTags: string[]): CacheEntry | undefined {
+  private writeGeneration(cacheKey: string): number {
+    return this.writeGenerations[writeGenerationBucket(cacheKey)]!;
+  }
+
+  private bumpWriteGeneration(cacheKey: string): number {
+    return ++this.writeGenerations[writeGenerationBucket(cacheKey)]!;
+  }
+
+  /**
+   * The local front's own freshness verdict. New tag updates clear the front via the epoch; a
+   * previously scheduled expiry must also be checked locally, because time passing does not
+   * produce another tag update or epoch change. Evicts the entry when it is no longer usable.
+   */
+  private freshLocalEntry(
+    cacheKey: string,
+  ): { entry: LocalEntry; freshness: Freshness } | undefined {
     const entry = this.localEntries.get(cacheKey);
     if (!entry) return undefined;
-    // A cache key can be reused with different implicit path tags. Never transfer one backing
-    // read's tag verdict to another set: the new combination takes one safe miss and warms itself.
-    if (softTags.some((tag) => !entry.verifiedSoftTags.includes(tag))) return undefined;
-    // New tag updates clear the front via the epoch. A previously scheduled expiry must also
-    // be checked locally: time passing does not produce another tag update or epoch change.
     const now = this.now();
     const freshness = evaluateEntry({ ...entry, tags: [] }, EMPTY_MANIFEST, now);
     if (now >= entry.tagExpiresAt || freshness.state === "expired") {
       this.removeLocalEntry(cacheKey);
       return undefined;
     }
+    return { entry, freshness };
+  }
+
+  private readLocalEntry(cacheKey: string, softTags: string[]): CacheEntry | undefined {
+    const current = this.localEntries.get(cacheKey);
+    if (!current) return undefined;
+    // A cache key can be reused with different implicit path tags. Never transfer one backing
+    // read's tag verdict to another set: the new combination takes one safe miss and warms itself.
+    if (softTags.some((tag) => !current.verifiedSoftTags.includes(tag))) return undefined;
+    const local = this.freshLocalEntry(cacheKey);
+    if (!local) return undefined;
+    const { entry, freshness } = local;
     // Map insertion order is the eviction order; refresh it on every hit.
     this.localEntries.delete(cacheKey);
     this.localEntries.set(cacheKey, entry);
@@ -296,7 +442,7 @@ export class ValkeyCacheHandler implements CacheHandler {
       return;
     }
     const epoch = invocation.epoch;
-    const writeGeneration = this.writeGeneration;
+    const writeGeneration = this.writeGeneration(cacheKey);
     this.warming.add(cacheKey);
     void this.readStored(cacheKey, softTags)
       .then((read) => {
@@ -307,7 +453,7 @@ export class ValkeyCacheHandler implements CacheHandler {
           !read ||
           read.freshness.state !== "fresh" ||
           this.manifestEpoch !== epoch ||
-          this.writeGeneration !== writeGeneration
+          this.writeGeneration(cacheKey) !== writeGeneration
         ) {
           return;
         }
@@ -374,6 +520,8 @@ export class ValkeyCacheHandler implements CacheHandler {
     const invocation: PreparedInvocation = {
       epoch: preparedEpoch,
       softTagsByCacheKey: new Map(),
+      localMisses: new Set(),
+      settledKeys: new Set(),
     };
     return <T>(callback: () => T): T => this.preparedInvocations.run(invocation, callback);
   }
@@ -422,14 +570,23 @@ export class ValkeyCacheHandler implements CacheHandler {
   async get(cacheKey: string, softTags: string[]): Promise<CacheEntry | undefined> {
     const invocation = this.preparedInvocations.getStore();
     if (invocation) {
-      if (invocation.epoch !== this.manifestEpoch) return undefined;
+      // Record the implicit tags BEFORE the epoch guard: `set` reads this map to tell
+      // a key Next read from a root-param key it never read, and a key whose `get` bailed out on
+      // an epoch change must not be mistaken for the latter.
       const previousSoftTags = invocation.softTagsByCacheKey.get(cacheKey) ?? [];
       invocation.softTagsByCacheKey.set(cacheKey, capTags([...previousSoftTags, ...softTags]));
+      if (invocation.epoch !== this.manifestEpoch) return undefined;
       const local = this.readLocalEntry(cacheKey, softTags);
       if (local) return local;
       // Do not await the backing store here. Cache Components observes that I/O boundary and
       // moves an otherwise-static component into the runtime stage. The current request safely
       // recomputes; the read warms a later request (and a concurrent `set` wins by timestamp).
+      // N92: that recomputation must not REPLACE a fresh shared entry, or every replica ends up
+      // serving its own value. Record the cold miss so the matching `set` adopts instead. The
+      // first response on each replica still carries its own computation — unavoidable while
+      // `get` may not await I/O — but its local front and every later response converge on the
+      // first writer's value.
+      invocation.localMisses.add(cacheKey);
       this.warmLocalEntry(cacheKey, softTags);
       return undefined;
     }
@@ -469,10 +626,39 @@ export class ValkeyCacheHandler implements CacheHandler {
   }
 
   async set(cacheKey: string, pendingEntry: Promise<CacheEntry>): Promise<void> {
-    // A writer supersedes any local value and every in-flight backing warm. One coarse generation
-    // keeps that race bounded without retaining a per-key version map for attacker-chosen keys.
-    const writeGeneration = ++this.writeGeneration;
-    this.removeLocalEntry(cacheKey);
+    const invocation = this.preparedInvocations.getStore();
+    // N92: adopt a fresh shared entry only when this invocation's staged `get` cold-missed the
+    // key. Every other `set` is a deliberate regeneration and must replace what is stored.
+    //
+    // One more shape counts: Next's root-param flow reads
+    // a COARSE key, misses, discovers the root params while rendering, and then writes both a
+    // redirect at the coarse key and the value at a SPECIFIC key it never read. That specific
+    // write is part of the same cold-miss regeneration, so it adopts too — checked against the
+    // implicit tags of every key this invocation cold-missed (a superset only narrows adoption).
+    // A forced regeneration (on-demand ISR, draft mode) never calls `get`, so it has no cold miss
+    // and still overwrites.
+    const derivedFromColdMiss =
+      invocation !== undefined &&
+      invocation.localMisses.size > 0 &&
+      !invocation.softTagsByCacheKey.has(cacheKey);
+    // Never across a stale epoch: once a tag update has
+    // moved the manifest epoch during this invocation, the cold misses it recorded predate an
+    // invalidation, so this set overwrites exactly as before N92.
+    const adopt =
+      invocation !== undefined &&
+      invocation.epoch === this.manifestEpoch &&
+      !invocation.settledKeys.has(cacheKey) &&
+      (invocation.localMisses.has(cacheKey) || derivedFromColdMiss);
+    invocation?.settledKeys.add(cacheKey);
+    // A writer supersedes every in-flight backing warm for its key bucket (N92: not the whole
+    // process — see WRITE_GENERATION_BUCKETS).
+    const writeGeneration = this.bumpWriteGeneration(cacheKey);
+    // A writer also supersedes the local value — unless this is a cold-miss regeneration and a
+    // backing warm has since admitted a fresh shared entry (N92). Such an entry was verified
+    // against the current epoch (the front is cleared on every epoch change), and discarding it
+    // here threw away exactly the shared value this replica should converge on.
+    const keptLocal = adopt ? this.freshLocalEntry(cacheKey)?.entry : undefined;
+    if (!keptLocal) this.removeLocalEntry(cacheKey);
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -480,6 +666,7 @@ export class ValkeyCacheHandler implements CacheHandler {
     this.pendingSets.set(cacheKey, gate);
     const key = this.entryKey(cacheKey);
     let stored = false;
+    let admitted = false;
     try {
       const entry = await pendingEntry;
       // H4: a NON-FINITE lifetime would produce a NaN/Infinity EXPIRE argument, which Valkey
@@ -523,31 +710,65 @@ export class ValkeyCacheHandler implements CacheHandler {
         Math.max(entry.expire, entry.revalidate, 1) + RETENTION_MARGIN_SECONDS,
         DURABLE_TTL_SECONDS,
       );
+      const softTags = derivedFromColdMiss
+        ? capTags(
+            [...invocation!.localMisses].flatMap(
+              (k) => invocation!.softTagsByCacheKey.get(k) ?? [],
+            ),
+          )
+        : (invocation?.softTagsByCacheKey.get(cacheKey) ?? []);
       const clientNow = this.now();
-      const clamped = await this.client.eval(
+      const reply = await this.client.eval(
         STORE_USE_CACHE_ENTRY_SCRIPT,
-        1,
+        2,
         key,
+        this.tagsKey,
         JSON.stringify(meta),
         buf,
         String(Math.ceil(ttl)),
         String(entry.timestamp),
         String(clientNow),
+        adopt ? "1" : "0",
+        // The implicit tags this invocation's `get` checked: an entry invalidated by
+        // revalidatePath must not be adopted just because its explicit tags are untouched.
+        ...(adopt ? softTags : []),
       );
       stored = true;
-      warnOnClockSkewClamp(clamped);
-      const invocation = this.preparedInvocations.getStore();
-      if (invocation && invocation.epoch === this.manifestEpoch && this.backingAvailable) {
+      // A non-array reply means our entry was written. An array means the script kept a fresh
+      // existing entry (N92); a malformed one is admitted nowhere — Valkey still holds an entry
+      // the script judged fresh, and the next request warms it.
+      let adopted: { meta: StoredMeta; value: Buffer } | null | undefined;
+      if (Array.isArray(reply)) {
+        warnOnClockSkewClamp(reply[0]);
+        adopted = parseAdoptedEntry(reply[1], reply[2]) ?? null;
+      } else {
+        warnOnClockSkewClamp(reply);
+      }
+      if (
+        adopted !== null &&
+        invocation &&
+        invocation.epoch === this.manifestEpoch &&
+        this.backingAvailable
+      ) {
         // Preflight records only the epoch, not individual tag watermarks. Check explicit and
         // implicit tags before admitting a write, just as a backing warm does. This I/O belongs
         // to set(), never the staged get() callback, and does not download the stored body again.
-        const softTags = invocation.softTagsByCacheKey.get(cacheKey) ?? [];
-        const tags = [...meta.tags, ...softTags];
+        const lifetimes = adopted?.meta ?? entry;
+        const entryTags = adopted?.meta.tags ?? meta.tags;
+        const tags = [...entryTags, ...softTags];
         const manifest = await this.tagStates(tags);
         const clock = await sampleValkeyClock(this.client, this.now);
-        const serverTimestamp = entry.timestamp + clock.serverNow - clock.localNow;
+        // An adopted entry is already in Valkey's clock domain; our own computation is not.
+        const serverTimestamp = adopted
+          ? adopted.meta.timestamp
+          : entry.timestamp + clock.serverNow - clock.localNow;
         const freshness = evaluateEntry(
-          { ...entry, timestamp: serverTimestamp, tags },
+          {
+            timestamp: serverTimestamp,
+            revalidate: lifetimes.revalidate,
+            expire: lifetimes.expire,
+            tags,
+          },
           manifest,
           clock.serverNow,
         );
@@ -555,18 +776,23 @@ export class ValkeyCacheHandler implements CacheHandler {
           freshness.state === "fresh" &&
           invocation.epoch === this.manifestEpoch &&
           this.backingAvailable &&
-          this.writeGeneration === writeGeneration
+          this.writeGeneration(cacheKey) === writeGeneration
         ) {
-          this.putLocalEntry(cacheKey, {
-            tags: meta.tags,
-            verifiedSoftTags: softTags,
-            stale: entry.stale,
-            timestamp: entry.timestamp,
-            tagExpiresAt: clock.toLocal(nextTagExpiration(serverTimestamp, manifest)),
-            expire: entry.expire,
-            revalidate: entry.revalidate,
-            value: buf,
-          });
+          this.putLocalEntry(
+            cacheKey,
+            {
+              tags: entryTags,
+              verifiedSoftTags: softTags,
+              stale: lifetimes.stale,
+              timestamp: adopted ? clock.toLocal(serverTimestamp) : entry.timestamp,
+              tagExpiresAt: clock.toLocal(nextTagExpiration(serverTimestamp, manifest)),
+              expire: lifetimes.expire,
+              revalidate: lifetimes.revalidate,
+              value: adopted?.value ?? buf,
+            },
+            true,
+          );
+          admitted = true;
         }
       }
     } catch (error) {
@@ -583,6 +809,20 @@ export class ValkeyCacheHandler implements CacheHandler {
         error,
       );
     } finally {
+      // N92. An adopting set may have KEPT a fresh local warm (above). Once the store
+      // has committed, that warm is only valid if this set admitted it: when Valkey refused
+      // adoption and overwrote the key (an invalidation landed while this value computed), or the
+      // admission check found it no longer fresh, or admission threw, the kept entry is exactly
+      // the pre-invalidation value — and the epoch may not have moved yet to clear it. Evict it.
+      // A store that failed before committing
+      // leaves the warm alone: Valkey still holds the entry it was read from.
+      // By IDENTITY, not write generation: generations are
+      // per hash bucket, so an unrelated key's write in the same bucket would skip this eviction.
+      // Only the exact entry this set kept is removed; a newer writer's entry is a different
+      // object and stays.
+      if (stored && !admitted && keptLocal && this.localEntries.get(cacheKey) === keptLocal) {
+        this.removeLocalEntry(cacheKey);
+      }
       // Only clear the gate if it's still ours — an overlapping `set` may have replaced it, and
       // deleting a newer set's gate would let a concurrent `get` skip the required wait.
       if (this.pendingSets.get(cacheKey) === gate) this.pendingSets.delete(cacheKey);

@@ -113,6 +113,8 @@ Run `npm test` and `npx tsc --noEmit` before considering any change done.
 - Unit tests are hermetic: localhost-only sockets, `mkdtemp` tmp dirs, env save/restore around
   mutations. Keep them that way.
 - `*.integration.test.ts` need Docker (ephemeral Valkey) and skip cleanly otherwise.
+  `use-cache-convergence.integration.test.ts` also runs against a local `valkey-server`/
+  `redis-server` on PATH when Docker is absent.
 - CLI tests mock `exec.js` — see `tests/cli/rollback.test.ts` for the pattern.
 - Live e2e (`vitest.e2e-live.config.ts`) runs against real GCP deployments gated on per-fixture
   env vars.
