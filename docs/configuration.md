@@ -95,6 +95,9 @@ containers, use `env: { ADAPTER_K8S_ALLOW_UNSUPPORTED_NEXT: "1" }` in the adapte
 Without the variable, the default version policy applies again. This override does not
 change npm's peer dependency constraints.
 
+Next.js 16.5+ experimental Go handlers (`experimental.goRoutes`: `route.go` and `proxy.go`)
+are rejected at build time by default so builds never silently ship unrunnable native binaries.
+
 ## Environment variables
 
 `.env` files are never staged into an image — they routinely hold secrets, and an image layer is a poor place for one. Runtime environment is supplied to the containers instead:

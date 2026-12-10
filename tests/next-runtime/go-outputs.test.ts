@@ -37,11 +37,26 @@ describe("assertNoGoRuntimeOutputs", () => {
     ).toThrow(/\/api\/go\/route\.go \(appRoutes\), \/api\/go-dyn\/\[id\]\/route\.go \(appRoutes\)/);
   });
 
-  it("refuses proxy.go", () => {
+  it("refuses proxy.go (16.5.0 and 16.5.1 assets-free container shape)", () => {
     expect(() =>
       assertNoGoRuntimeOutputs({
         appRoutes: [],
         middleware: { id: "/_middleware", sourcePage: "/proxy", runtime: "go" },
+      }),
+    ).toThrow(/proxy\.go \(middleware\)/);
+
+    expect(() =>
+      assertNoGoRuntimeOutputs({
+        appRoutes: [],
+        middleware: {
+          id: "/_middleware",
+          pathname: "/_middleware",
+          sourcePage: "/src/proxy",
+          runtime: "go",
+          filePath: "/app/.next/server/go-proxy-def456",
+          assets: {},
+          assetsHashes: {},
+        },
       }),
     ).toThrow(/proxy\.go \(middleware\)/);
   });
