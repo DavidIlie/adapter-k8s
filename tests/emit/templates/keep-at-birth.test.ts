@@ -230,13 +230,18 @@ describe.skipIf(!helmAvailable())("real helm: keep-at-birth is mode-gated end to
       expect(metadataBlock).toContain("annotations:");
       expect(metadataBlock).toContain("helm.sh/resource-policy: keep");
     }
-    // Nothing else changes between the two modes for these objects — the annotations are
-    // the ONLY delta, so flipping the gate cannot alter a workload's spec.
+    // The annotations are one of exactly TWO deltas between the modes. The other is the pool
+    // Deployment's `replicas`: a reconciler keeps enforcing whatever the bundle renders, so
+    // under mode: job the count is left to the HPA instead of being reset to the floor on
+    // every sync. Nothing else in a workload's spec may move with the gate.
     const strip = (s: string) =>
       s
         .split("\n")
         .filter((l) => !KEEP_ANNOTATIONS.some((a) => l.includes(a)) && l.trim() !== "annotations:")
         .join("\n");
-    expect(strip(out)).toBe(strip(helmRender("none")));
+    const none = strip(helmRender("none"));
+    expect(none).toMatch(/\nspec:\n {2}replicas: \d+\n/);
+    expect(strip(out)).not.toMatch(/^ {2}replicas:/m);
+    expect(strip(out)).toBe(none.replace(/\n {2}replicas: \d+\n/, "\n"));
   });
 });

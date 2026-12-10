@@ -77,7 +77,7 @@ describe.skipIf(!helmAvailable())("real helm: image digest seam (S7)", () => {
     renderRoutingServiceDeployment({
       releaseName: "my-app",
       buildId: "b1",
-      imageRegistry: "gcr.io/proj",
+      imageRegistry: "REGISTRY",
     });
 
   it("pool: no digest in values ⇒ tag + Always (a retag must never be served from cache)", () => {
@@ -96,11 +96,16 @@ describe.skipIf(!helmAvailable())("real helm: image digest seam (S7)", () => {
 
   it("routing service: same seam, both arms", () => {
     const tagged = render(routing(), []);
-    expect(tagged).toContain('image: "gcr.io/proj/routing-service:b1"');
+    expect(tagged).toContain('image: "gcr.io/proj/my-app-routing-service:b1"');
     expect(tagged).toContain("imagePullPolicy: Always");
 
-    const pinned = render(routing(), [`routingService.image.digest=${DIGEST}`]);
-    expect(pinned).toContain(`image: "gcr.io/proj/routing-service@${DIGEST}"`);
+    const pinned = render(routing(), [
+      `routingService.image.digest=${DIGEST}`,
+      "global.image.registry=registry.example.com/mirror",
+    ]);
+    expect(pinned).toContain(
+      `image: "registry.example.com/mirror/my-app-routing-service@${DIGEST}"`,
+    );
     expect(pinned).toContain("imagePullPolicy: IfNotPresent");
   });
 

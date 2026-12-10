@@ -172,12 +172,30 @@ describe("renderActiveService (stable)", () => {
     expect(yaml).toContain("apiVersion: policy/v1");
     expect(yaml).toContain("kind: PodDisruptionBudget");
     expect(yaml).toContain("name: my-app-ssr-pdb");
-    expect(yaml).toContain("minAvailable: 1");
     // No `version` in the PDB selector: through a cutover BOTH builds' pods exist, and a
     // per-build PDB would leave the incoming build unguarded until the flip.
     const pdbDoc = yaml.split("---").find((d) => d.includes("PodDisruptionBudget"))!;
     expect(pdbDoc).not.toContain("app.kubernetes.io/version");
     expect(pdbDoc).toContain('app.kubernetes.io/component: "ssr"');
+  });
+
+  it("budgets by maxUnavailable, so another build's pod cannot stand in for the serving ones", () => {
+    const yaml = renderActiveService({ poolName: "ssr", releaseName: "my-app" });
+    const pdbSpec = yaml
+      .split("---")
+      .find((d) => d.includes("PodDisruptionBudget"))!
+      .split("\n")
+      .filter((line) => !/^\s*#/.test(line))
+      .join("\n");
+    // Because the selector spans builds, `minAvailable: 1` was satisfied by ANY pod of the
+    // pool: a retained standby replica of the previous build, or the unpromoted new build
+    // during the gates. Every pod of the serving build could then be evicted at once with
+    // the budget still met. It also allowed zero disruptions on a one-replica pool, forever.
+    // maxUnavailable serializes evictions across everything the selector matches.
+    expect(pdbSpec).toMatch(
+      /spec:\n\s+maxUnavailable: 1\n\s+unhealthyPodEvictionPolicy: AlwaysAllow\n\s+selector:/,
+    );
+    expect(pdbSpec).not.toContain("minAvailable");
   });
 
   it("N65: the PDB lives here (rendered once per pool), never in the per-build templates", () => {

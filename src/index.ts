@@ -28,6 +28,11 @@ export default defaultAdapter;
 export type {
   K8sAdapterConfig,
   PoolConfig,
+  PoolsConfig,
+  ResourceConfig,
+  ScalingBehaviorConfig,
+  HpaScalingRulesConfig,
+  HpaScalingPolicyConfig,
   GKEProviderConfig,
   RoutingManifest,
   PoolManifest,

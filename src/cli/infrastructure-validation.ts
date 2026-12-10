@@ -17,6 +17,7 @@ export interface InfrastructureArgvFields {
   gcsBucket?: string | undefined;
   cacheRegion?: string | undefined;
   cacheProjectId?: string | undefined;
+  cacheInstanceName?: string | undefined;
   clusterName?: string | undefined;
 }
 

@@ -226,6 +226,61 @@ describe.skipIf(!helm || !kubeconform)("generated chart Kubernetes schemas", () 
     },
   );
 
+  it("strict-validates operator pod additions, an omitted CPU limit and a custom rollout", () => {
+    // The options that add or remove pod-spec structure. String assertions cannot tell a
+    // mis-indented block from a valid one; the API schema can.
+    const config = {
+      pools: {
+        default: { routes: ["appPages"], resources: { cpu: "500m", cpuLimit: false } },
+      },
+      routingService: { resources: { cpuLimit: false } },
+      rollout: { preStopDrainSeconds: 10, terminationGracePeriodSeconds: 45, minReadySeconds: 0 },
+      podAnnotations: { "prometheus.io/scrape": "true", "example.com/note": "{{ mul 7 6 }}" },
+      podLabels: { team: "web", on: "yes" },
+      runtimeClassName: "gvisor",
+      initContainers: [
+        {
+          name: "init-db",
+          image: "ghcr.io/home-operations/postgres-init:17.6",
+          command: ["sh", "-c", "true"],
+          args: ["--flag"],
+          env: { MODE: "init", URL: { secret: "db", key: "url", optional: true } },
+          envFrom: [{ secret: "app-secret" }, { configMap: "app-config", prefix: "CFG_" }],
+          resources: { cpu: "50m", memory: "64Mi", cpuLimit: "1", memoryLimit: "128Mi" },
+        },
+        { name: "migrate", image: "registry.example.com/schema/migrate:1" },
+      ],
+      provider: {
+        generic: {
+          gateway: {
+            className: "eg",
+            hosts: [{ hostname: "app.example.com", tls: { enabled: true } }],
+            tlsSecretName: "app-tls",
+          },
+        },
+      },
+    } as unknown as K8sAdapterConfig;
+    const poolsWithResources = new Map<string, PoolDefinition>([
+      ["default", { name: "default", outputs: [], config: config.pools.default! }],
+    ]);
+    const output = renderAndValidate(
+      "schema-pod-additions",
+      generateHelmChart({
+        pools: poolsWithResources,
+        buildId: "schema-build",
+        nextVersion: "16.3.8",
+        config,
+        imageRegistry: "registry.example.com/schema",
+        routingManifest,
+        releaseName: "schema-pod-additions",
+        internalSecret: "d".repeat(64),
+      }),
+      ["Gateway", "HTTPRoute", "ClientTrafficPolicy", "EnvoyExtensionPolicy"],
+    );
+    expect(output).toContain("Invalid: 0");
+    expect(output).toContain("Errors: 0");
+  });
+
   it("strict-validates native resources in the GKE profile and names each skipped CRD", () => {
     const config = {
       pools: { default: { routes: ["appPages"] } },

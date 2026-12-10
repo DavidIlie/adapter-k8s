@@ -97,4 +97,11 @@ describe("published package consumer surface", () => {
       expect(content, relative).toContain("ChartVersion");
     }
   });
+
+  it("documents both private-distribution recipes (vendored file: tarball and GitHub Packages npm alias)", () => {
+    const gitops = readFileSync(path.join(repoRoot, "docs", "gitops.md"), "utf8");
+    expect(gitops).toContain("COPY vendor ./vendor");
+    expect(gitops).toContain("file:vendor/");
+    expect(gitops).toContain('"@next-community/adapter-k8s": "npm:@<owner>/adapter-k8s@');
+  });
 });

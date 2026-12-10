@@ -28,14 +28,15 @@ describe("emitted base image", () => {
       "middle-cache",
     );
   });
-  it("pins the default emitted base image to node:24", () => {
+  it("tracks the floating node:24 base tag so Node 24 security releases flow on rebuild", () => {
     expect(DEFAULT_EMITTED_NODE_VERSION).toBe("24");
   });
 
-  it("every emitted Dockerfile defaults to a node:24 base image", () => {
+  it("every emitted Dockerfile defaults to a node:24-slim base image", () => {
     const dockerfiles = [
       generateDockerfile({ containerStrategy: "shared-image", buildId: "abc123" }),
       generatePoolDockerfile({ poolName: "ssr", buildId: "abc123" }),
+      generatePoolBaseDockerfile({ buildId: "abc123" }),
       generateRoutingServiceDockerfile({ buildId: "abc123" }),
     ];
     for (const dockerfile of dockerfiles) {
@@ -158,6 +159,28 @@ describe("generatePoolDockerfile", () => {
     expect(result).not.toContain("npm install");
   });
 
+  it("emits the 3-layer dependencies/content/fetch-cache split when layered is true", () => {
+    const result = generatePoolDockerfile({
+      poolName: "app",
+      buildId: "abc123",
+      layered: true,
+      installSharpVersion: "0.34.5",
+      systemPackages: ["libssl3"],
+    });
+    const apt = result.indexOf("apt-get install -y --no-install-recommends libssl3");
+    const deps = result.indexOf("COPY --chown=node:node dependencies/ .");
+    const sharp = result.indexOf("RUN npm install");
+    const content = result.indexOf("COPY --chown=node:node content/ .");
+    const fetchCache = result.indexOf("COPY --chown=node:node fetch-cache/ .");
+    expect(apt).toBeGreaterThan(-1);
+    expect(deps).toBeGreaterThan(apt);
+    expect(sharp).toBeGreaterThan(deps);
+    expect(content).toBeGreaterThan(sharp);
+    expect(fetchCache).toBeGreaterThan(content);
+    expect(result).toContain("ENV POOL_NAME=app");
+    expect(result).not.toContain("COPY --chown=node:node context/ .");
+  });
+
   // Validate-at-the-point-of-consumption: the version string lands inside a RUN
   // instruction — a tampered sharp package.json must not inject shell.
   it("rejects a sharp version that is not a plain npm version string", () => {
@@ -256,5 +279,78 @@ describe("emitted Dockerfile hygiene (survey batch 2)", () => {
     expect(generatePoolDockerfile({ poolName: "ssr", buildId: "abc123" })).toMatch(
       /^COPY --chown=node:node context\/ \.$/m,
     );
+  });
+});
+
+describe("systemPackages and baseImage customization", () => {
+  it("installs systemPackages in a cached RUN layer before COPY and USER node", () => {
+    const pool = generatePoolDockerfile({
+      poolName: "ssr",
+      buildId: "abc123",
+      systemPackages: ["libssl3", "ca-certificates", "libssl3"],
+    });
+    expect(pool).toContain(
+      "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 \\\n && rm -rf /var/lib/apt/lists/*",
+    );
+    expect(pool.indexOf("apt-get install")).toBeLessThan(
+      pool.indexOf("COPY --chown=node:node context/ ."),
+    );
+    expect(pool.indexOf("apt-get install")).toBeLessThan(pool.indexOf("USER node"));
+
+    const shared = generateDockerfile({
+      containerStrategy: "shared-image",
+      buildId: "abc123",
+      systemPackages: ["libssl3"],
+    });
+    expect(shared.indexOf("apt-get install -y --no-install-recommends libssl3")).toBeLessThan(
+      shared.indexOf("COPY --chown=node:node . ."),
+    );
+
+    const base = generatePoolBaseDockerfile({
+      buildId: "abc123",
+      systemPackages: ["libssl3t64"],
+    });
+    expect(base.indexOf("apt-get install -y --no-install-recommends libssl3t64")).toBeLessThan(
+      base.indexOf("COPY --chown=node:node dependencies/ ."),
+    );
+
+    const routing = generateRoutingServiceDockerfile({
+      buildId: "abc123",
+      systemPackages: ["libsqlite3-0", "openssl"],
+    });
+    expect(routing).toContain("apt-get install -y --no-install-recommends openssl libsqlite3-0");
+  });
+
+  it("supports a validated, digest-pinnable baseImage across emitted Dockerfiles", () => {
+    const pinned = `node:24-trixie-slim@sha256:${"a".repeat(64)}`;
+    expect(
+      generatePoolDockerfile({ poolName: "ssr", buildId: "abc123", baseImage: pinned }),
+    ).toContain(`FROM ${pinned}\n`);
+    expect(
+      generateDockerfile({
+        containerStrategy: "shared-image",
+        buildId: "abc123",
+        baseImage: pinned,
+      }),
+    ).toContain(`FROM ${pinned}\n`);
+    expect(generatePoolBaseDockerfile({ buildId: "abc123", baseImage: pinned })).toContain(
+      `FROM ${pinned}\n`,
+    );
+    expect(generateRoutingServiceDockerfile({ buildId: "abc123", baseImage: pinned })).toContain(
+      `FROM ${pinned}\n`,
+    );
+  });
+
+  it("rejects unsafe systemPackages and baseImage values at the point of consumption", () => {
+    for (const bad of ["libssl3 && rm -rf /", "-o", "LibSSL3", "a", "pkg\nRUN id", ""]) {
+      expect(() =>
+        generatePoolDockerfile({ poolName: "ssr", buildId: "abc123", systemPackages: [bad] }),
+      ).toThrow(/Invalid Debian package name/);
+    }
+    for (const bad of ["node:24-slim\nRUN id", "node:24-slim AS evil", "http://node:24", ""]) {
+      expect(() =>
+        generatePoolDockerfile({ poolName: "ssr", buildId: "abc123", baseImage: bad }),
+      ).toThrow(/Invalid (image\.baseImage|image reference)/);
+    }
   });
 });

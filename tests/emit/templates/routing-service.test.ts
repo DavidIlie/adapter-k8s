@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { renderRoutingServiceDeployment } from "../../../src/emit/templates/routing-service-deployment.js";
+import {
+  deriveRoutingMaxOldSpaceSizeMb,
+  renderRoutingServiceDeployment,
+} from "../../../src/emit/templates/routing-service-deployment.js";
 import { renderRoutingServiceService } from "../../../src/emit/templates/routing-service-service.js";
 import { renderRoutingServiceHPA } from "../../../src/emit/templates/routing-service-hpa.js";
 
@@ -114,7 +117,7 @@ describe("renderRoutingServiceService", () => {
 });
 
 describe("renderRoutingServiceHPA", () => {
-  it("renders an HPA for the routing service", () => {
+  it("renders an HPA for the routing service with safe default scaling behavior", () => {
     const yaml = renderRoutingServiceHPA({
       releaseName: "my-app",
       minReplicas: 2,
@@ -123,6 +126,35 @@ describe("renderRoutingServiceHPA", () => {
     expect(yaml).toContain("kind: HorizontalPodAutoscaler");
     expect(yaml).toContain("minReplicas: 2");
     expect(yaml).toContain("maxReplicas: 10");
+    expect(yaml).toContain("behavior:");
+    expect(yaml).toContain("stabilizationWindowSeconds: 300");
+    expect(yaml).toContain("selectPolicy: Max");
+    expect(yaml).not.toContain("name: memory");
+  });
+
+  it("renders optional targetMemory and custom HPA behavior overrides", () => {
+    const yaml = renderRoutingServiceHPA({
+      releaseName: "my-app",
+      minReplicas: 2,
+      maxReplicas: 10,
+      targetCPU: 65,
+      targetMemory: 80,
+      behavior: {
+        scaleDown: {
+          stabilizationWindowSeconds: 600,
+          selectPolicy: "Min",
+          policies: [{ type: "Pods", value: 1, periodSeconds: 120 }],
+        },
+      },
+    });
+    expect(yaml).toContain("name: memory");
+    expect(yaml).toContain("averageUtilization: 80");
+    expect(yaml).toContain("stabilizationWindowSeconds: 600");
+    expect(yaml).toContain("selectPolicy: Min");
+    expect(yaml).toContain("periodSeconds: 120");
+    // Unspecified direction keeps safe defaults.
+    expect(yaml).toContain("scaleUp:");
+    expect(yaml).toContain("stabilizationWindowSeconds: 0");
   });
 });
 
@@ -206,10 +238,29 @@ describe("renderRoutingServiceDeployment — review findings", () => {
     // auto-upgrade / Autopilot bin-packing are routine voluntary evictions).
     expect(yaml).toContain("kind: PodDisruptionBudget");
     expect(yaml).toContain("name: my-app-routing-service-pdb");
-    expect(yaml).toContain("minAvailable: 1");
+    // One replica at a time, at any tier size. `minAvailable: 1` let every replica but one
+    // go together once the HPA had scaled the tier up, and with scaling.min: 1 it allowed no
+    // disruption at all, so the node hosting the only replica could never be drained.
+    const pdbSpec = yaml
+      .slice(yaml.indexOf("kind: PodDisruptionBudget"))
+      .split("\n")
+      .filter((line) => !/^\s*#/.test(line))
+      .join("\n");
+    expect(pdbSpec).toMatch(
+      /spec:\n\s+maxUnavailable: 1\n\s+unhealthyPodEvictionPolicy: AlwaysAllow\n\s+selector:/,
+    );
+    expect(pdbSpec).not.toContain("minAvailable");
     expect(yaml).toContain("topologySpreadConstraints:");
     expect(yaml).toContain("topologyKey: kubernetes.io/hostname");
+    expect(yaml).not.toContain("topologyKey: topology.kubernetes.io/zone");
     expect(yaml).toContain("whenUnsatisfiable: ScheduleAnyway");
+
+    const withZone = renderRoutingServiceDeployment({ ...base, zoneSpread: true });
+    expect(withZone).toContain("topologyKey: topology.kubernetes.io/zone");
+    expect(withZone).toContain("topologyKey: kubernetes.io/hostname");
+    expect(withZone.indexOf("topologyKey: topology.kubernetes.io/zone")).toBeLessThan(
+      withZone.indexOf("topologyKey: kubernetes.io/hostname"),
+    );
   });
 
   it("N69: bounds the /tmp emptyDir and stops calling it in-memory", () => {
@@ -236,7 +287,9 @@ describe("renderRoutingServiceDeployment — review findings", () => {
     );
     const digest = `sha256:${"b".repeat(64)}`;
     const pinned = renderRoutingServiceDeployment({ ...base, imageDigest: digest });
-    expect(pinned).toContain(`image: "us-docker.pkg.dev/p/r/routing-service@${digest}"`);
+    expect(pinned).toContain(
+      `image: "{{ .Values.global.image.registry }}/my-app-routing-service@${digest}"`,
+    );
     expect(pinned).toContain("imagePullPolicy: IfNotPresent");
   });
 
@@ -277,6 +330,148 @@ describe("renderRoutingServiceDeployment — review findings", () => {
     expect(() => renderRoutingServiceDeployment({ ...base, pullSecrets: ["Bad_Name"] })).toThrow(
       /Invalid Secret name/,
     );
+  });
+
+  it("R2-3: derives NODE_OPTIONS --max-old-space-size from the routing pod memory limit", () => {
+    expect(deriveRoutingMaxOldSpaceSizeMb("512Mi")).toBe(320);
+    expect(deriveRoutingMaxOldSpaceSizeMb("768Mi")).toBe(576);
+    expect(deriveRoutingMaxOldSpaceSizeMb("1Gi")).toBe(768);
+    expect(deriveRoutingMaxOldSpaceSizeMb("2Gi")).toBe(1536);
+    expect(deriveRoutingMaxOldSpaceSizeMb("256Mi")).toBe(160);
+    expect(deriveRoutingMaxOldSpaceSizeMb("500M")).toBe(298);
+    expect(deriveRoutingMaxOldSpaceSizeMb("32Mi")).toBeUndefined();
+
+    // Default 512Mi limit → 320 MiB old-space ceiling.
+    const defaultYaml = renderRoutingServiceDeployment(base);
+    expect(defaultYaml).toMatch(/- name: NODE_OPTIONS\n\s+value: "--max-old-space-size=320"/);
+
+    // Explicit memoryLimit scales the ceiling accordingly.
+    const bigYaml = renderRoutingServiceDeployment({
+      ...base,
+      resources: { memory: "512Mi", memoryLimit: "1Gi" },
+    });
+    expect(bigYaml).toMatch(/- name: NODE_OPTIONS\n\s+value: "--max-old-space-size=768"/);
+  });
+
+  it("R2-3: merges user NODE_OPTIONS flags without duplicate keys and honors explicit heap overrides", () => {
+    // Non-heap flags are merged into a single NODE_OPTIONS entry.
+    const mergedYaml = renderRoutingServiceDeployment({
+      ...base,
+      env: { NODE_OPTIONS: "--enable-source-maps", OTHER_VAR: "1" },
+    });
+    expect(mergedYaml.match(/- name: "?NODE_OPTIONS\b/g)).toHaveLength(1);
+    expect(mergedYaml).toContain('value: "--max-old-space-size=320 --enable-source-maps"');
+    // User env names are quoted (YAML 1.1 keyword safety), adapter-owned literals are not;
+    // the duplicate counts above match both spellings so a quoted user entry can't hide.
+    expect(mergedYaml).toContain('- name: "OTHER_VAR"\n              value: "1"');
+
+    // Explicit --max-old-space-size from the operator wins verbatim with no duplicate entry.
+    const overrideYaml = renderRoutingServiceDeployment({
+      ...base,
+      env: { NODE_OPTIONS: "--max-old-space-size=400 --trace-warnings" },
+    });
+    expect(overrideYaml.match(/- name: "?NODE_OPTIONS\b/g)).toHaveLength(1);
+    expect(overrideYaml).toContain('value: "--max-old-space-size=400 --trace-warnings"');
+    expect(overrideYaml).not.toContain("--max-old-space-size=320");
+
+    // Secret/ConfigMap NODE_OPTIONS ref wins with no duplicate entry.
+    const secretYaml = renderRoutingServiceDeployment({
+      ...base,
+      env: { NODE_OPTIONS: { secret: "runtime-flags", key: "node-options" } },
+    });
+    expect(secretYaml.match(/- name: "?NODE_OPTIONS\b/g)).toHaveLength(1);
+    expect(secretYaml).toContain('name: "runtime-flags"');
+    expect(secretYaml).not.toContain("--max-old-space-size=320");
+  });
+});
+
+describe("renderRoutingServiceDeployment — NODE_OPTIONS vs envFrom and heap-flag spellings", () => {
+  const base = {
+    releaseName: "my-app",
+    buildId: "abc123",
+    imageRegistry: "gcr.io/my-project",
+  } as Parameters<typeof renderRoutingServiceDeployment>[0];
+  const count = (yaml: string) => yaml.match(/- name: "?NODE_OPTIONS\b/g)?.length ?? 0;
+
+  it("derives nothing when an envFrom source can supply NODE_OPTIONS", () => {
+    // An explicit env entry beats every envFrom key in Kubernetes, so a derived entry would
+    // silently drop the operator's ConfigMap/Secret NODE_OPTIONS.
+    for (const prefix of [undefined, "", "NODE_", "NODE_OPTIONS"]) {
+      const yaml = renderRoutingServiceDeployment({
+        ...base,
+        envFrom: [{ configMap: "runtime", ...(prefix === undefined ? {} : { prefix }) }],
+      });
+      expect(count(yaml), String(prefix)).toBe(0);
+      expect(yaml).not.toContain("--max-old-space-size");
+    }
+  });
+
+  it("says at build time which envFrom source dropped the derived ceiling", () => {
+    const notices: string[] = [];
+    renderRoutingServiceDeployment({
+      ...base,
+      envFrom: [{ secret: "app-secrets" }, { configMap: "tuned", prefix: "APP_" }],
+      onNotice: (message) => notices.push(message),
+    });
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain('Secret "app-secrets"');
+    expect(notices[0]).not.toContain("tuned");
+    expect(notices[0]).toContain("--max-old-space-size=320");
+
+    // Nothing to say when the ceiling is rendered, or when the operator set NODE_OPTIONS.
+    const quiet: string[] = [];
+    renderRoutingServiceDeployment({
+      ...base,
+      envFrom: [{ secret: "app-secrets", prefix: "APP_" }],
+      onNotice: (message) => quiet.push(message),
+    });
+    renderRoutingServiceDeployment({
+      ...base,
+      env: { NODE_OPTIONS: "--enable-source-maps" },
+      envFrom: [{ secret: "app-secrets" }],
+      onNotice: (message) => quiet.push(message),
+    });
+    expect(quiet).toEqual([]);
+  });
+
+  it("keeps the derived ceiling when every envFrom source is app-prefixed", () => {
+    const yaml = renderRoutingServiceDeployment({
+      ...base,
+      envFrom: [{ secret: "app-secrets", prefix: "APP_" }],
+    });
+    expect(count(yaml)).toBe(1);
+    expect(yaml).toContain('value: "--max-old-space-size=320"');
+  });
+
+  it("still merges an explicit env NODE_OPTIONS when an envFrom source exists", () => {
+    // The explicit entry already wins over envFrom; adding the ceiling to it changes nothing
+    // about which source applies.
+    const yaml = renderRoutingServiceDeployment({
+      ...base,
+      env: { NODE_OPTIONS: "--enable-source-maps" },
+      envFrom: [{ configMap: "runtime" }],
+    });
+    expect(count(yaml)).toBe(1);
+    expect(yaml).toContain('value: "--max-old-space-size=320 --enable-source-maps"');
+  });
+
+  it("treats every heap-sizing spelling as the operator's own", () => {
+    for (const flags of [
+      "--max_old_space_size=512",
+      "--max-old_space-size 512",
+      "--max-old-space-size-percentage=60",
+      "--trace-warnings --max_old_space_size_percentage=60",
+    ]) {
+      const yaml = renderRoutingServiceDeployment({ ...base, env: { NODE_OPTIONS: flags } });
+      expect(count(yaml), flags).toBe(1);
+      expect(yaml, flags).not.toContain("--max-old-space-size=320");
+    }
+    // A flag that merely starts the same way is not a heap flag.
+    const other = renderRoutingServiceDeployment({
+      ...base,
+      env: { NODE_OPTIONS: "--max-old-space-sizer=1" },
+    });
+    expect(other).toContain('value: "--max-old-space-size=320 --max-old-space-sizer=1"');
   });
 });
 

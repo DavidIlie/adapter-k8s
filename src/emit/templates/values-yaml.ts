@@ -3,14 +3,17 @@ import type { K8sAdapterConfig, PoolDefinition } from "../../types.js";
 import {
   sanitizeK8sName,
   assertSafeBuildId,
+  assertSafeHpaBehavior,
   assertSafeImageRegistry,
   assertSafePoolName,
   assertSafeQuantity,
   assertSafeReplicaCount,
   assertSafeTargetCPU,
+  assertSafeTargetMemory,
   UNCONFIGURED_IMAGE_REGISTRY,
 } from "./utils.js";
 import { POOL_READINESS_PATH } from "./deployment.js";
+import { deriveImageRepositories, DEFAULT_RELEASE_NAME } from "../../image-repositories.js";
 import {
   DEFAULT_TARGET_PLATFORM,
   targetArchitecture,
@@ -37,6 +40,7 @@ export function renderValuesYaml({
   targetPlatform = DEFAULT_TARGET_PLATFORM,
   config,
   imageRegistry,
+  releaseName = DEFAULT_RELEASE_NAME,
   defaultPool = pools.keys().next().value,
   nativePoolRoutingSupported = false,
 }: {
@@ -46,6 +50,7 @@ export function renderValuesYaml({
   targetPlatform?: TargetPlatform;
   config: K8sAdapterConfig;
   imageRegistry: string;
+  releaseName?: string;
   defaultPool?: string;
   nativePoolRoutingSupported?: boolean;
 }): string {
@@ -61,6 +66,14 @@ export function renderValuesYaml({
   // real value.
   if (imageRegistry !== UNCONFIGURED_IMAGE_REGISTRY) assertSafeImageRegistry(imageRegistry);
 
+  const imageRepos = deriveImageRepositories({
+    releaseName,
+    pools: [...pools.keys()],
+    containerStrategy: config.containerStrategy ?? "traced-assets",
+    repositoryPrefix: config.image?.repositoryPrefix,
+    routingServiceRepository: config.image?.routingServiceRepository,
+  });
+
   const values = {
     // Deployment optimization only. Offline/GitOps output keeps the stable origin;
     // the CLI explicitly overwrites this after checking live predecessor endpoints.
@@ -72,7 +85,7 @@ export function renderValuesYaml({
       targetArchitecture: targetArchitecture(targetPlatform),
       image: {
         registry: imageRegistry,
-        repository: "nextjs-app",
+        repository: imageRepos.shared,
         tag: buildId,
       },
       // Empty CIDR lists by default: the deploy CLI passes `--set global.networkPolicy.
@@ -106,32 +119,52 @@ export function renderValuesYaml({
         // rendered valid YAML with `hostNetwork: true` on the POD, which voids both
         // NetworkPolicy postures (N19 in network-policy.ts). Same story for the scaling
         // numbers, which hpa.ts interpolates as bare `minReplicas: {{ … }}` scalars.
+        // `cpuLimit: false` is the one non-quantity: it OMITS `limits.cpu` from the values,
+        // and deployment.ts renders the limit line only when the key is present. Strictly
+        // `=== false`, so no other falsy value can drop a limit by accident.
+        const omitCpuLimit = pool.config.resources?.cpuLimit === false;
         const resources = {
           cpu: pool.config.resources?.cpu ?? DEFAULT_POOL_RESOURCES.cpu,
           memory: pool.config.resources?.memory ?? DEFAULT_POOL_RESOURCES.memory,
-          cpuLimit: pool.config.resources?.cpuLimit ?? DEFAULT_POOL_RESOURCES.cpuLimit,
+          cpuLimit: omitCpuLimit
+            ? undefined
+            : ((pool.config.resources?.cpuLimit as string | undefined) ??
+              DEFAULT_POOL_RESOURCES.cpuLimit),
           memoryLimit: pool.config.resources?.memoryLimit ?? DEFAULT_POOL_RESOURCES.memoryLimit,
         };
         assertSafeQuantity(resources.cpu, `pool "${name}" resources.cpu`);
         assertSafeQuantity(resources.memory, `pool "${name}" resources.memory`);
-        assertSafeQuantity(resources.cpuLimit, `pool "${name}" resources.cpuLimit`);
+        if (resources.cpuLimit !== undefined) {
+          assertSafeQuantity(resources.cpuLimit, `pool "${name}" resources.cpuLimit`);
+        }
         assertSafeQuantity(resources.memoryLimit, `pool "${name}" resources.memoryLimit`);
 
         const scaling = {
           min: pool.config.scaling?.min ?? DEFAULT_POOL_SCALING.min,
           max: pool.config.scaling?.max ?? DEFAULT_POOL_SCALING.max,
           targetCPU: pool.config.scaling?.targetCPU ?? DEFAULT_POOL_SCALING.targetCPU,
+          ...(pool.config.scaling?.targetMemory !== undefined
+            ? { targetMemory: pool.config.scaling.targetMemory }
+            : {}),
+          ...(pool.config.scaling?.behavior !== undefined
+            ? { behavior: pool.config.scaling.behavior }
+            : {}),
         };
         assertSafeReplicaCount(scaling.min, `pool "${name}" scaling.min`);
         assertSafeReplicaCount(scaling.max, `pool "${name}" scaling.max`);
         assertSafeTargetCPU(scaling.targetCPU, `pool "${name}" scaling.targetCPU`);
+        if (scaling.targetMemory !== undefined) {
+          assertSafeTargetMemory(scaling.targetMemory, `pool "${name}" scaling.targetMemory`);
+        }
+        if (scaling.behavior !== undefined) {
+          assertSafeHpaBehavior(scaling.behavior, `pool "${name}" scaling.behavior`);
+        }
 
         return [
           name,
           {
             image: {
-              repository:
-                config.containerStrategy === "shared-image" ? "nextjs-app" : `nextjs-app-${name}`,
+              repository: imageRepos.pools[name]!,
               // S7. Empty by default and filled in by `deploy` with `--set
               // pools.<pool>.image.digest=sha256:…` once `docker push` has RESOLVED it — the
               // chart is generated by `next build`, which runs before the push, so the digest
@@ -142,7 +175,10 @@ export function renderValuesYaml({
             replicas: scaling,
             resources: {
               requests: { cpu: resources.cpu, memory: resources.memory },
-              limits: { cpu: resources.cpuLimit, memory: resources.memoryLimit },
+              limits: {
+                ...(resources.cpuLimit !== undefined ? { cpu: resources.cpuLimit } : {}),
+                memory: resources.memoryLimit,
+              },
             },
             _meta: { outputCount: pool.outputs.length },
           },
@@ -151,7 +187,7 @@ export function renderValuesYaml({
     ),
     // S7: the routing image takes its digest the same way (`--set
     // routingService.image.digest=…`).
-    routingService: { image: { digest: "" } },
+    routingService: { image: { repository: imageRepos.routingService, digest: "" } },
     gateway: gke?.gateway ?? {},
     build: {
       id: buildId,
@@ -188,6 +224,18 @@ export function renderValuesYaml({
     // a pool rename is a selector pair that matches nothing — the emit-metadata
     // previousDefaultPool incident, same shape). Defaults to this build's default pool.
     previousDefaultPool: defaultPool,
+    // Pools whose stable `<release>-<pool>` Services already select ready pods before
+    // this release's cutover flips selectors. Defaults to every pool in this
+    // build so first installs and standalone `helm template` render the full HTTPRoute;
+    // upgrades pin it to the outgoing build's pools so a newly added pool's path/header
+    // rules are withheld (and a new catch-all falls back to the established default pool)
+    // until cutover establishes its endpoints.
+    establishedPools: [...pools.keys()],
+    // Council R1: explicit pre-cutover fallback pool whose stable Service is NOT rendered by
+    // this chart because it was removed in a disjoint pool rename. Empty by default and never
+    // set by GitOps `emit` (where sync prunes removed Services); only CLI `deploy` sets this
+    // after `retainRemovedPoolResources` preserves the Service in the cluster.
+    retainedFallbackPool: "",
     // The path the LOAD BALANCER's HealthCheckPolicy probes on pool backends. Defaults to
     // readiness; `deploy` overrides it to the liveness path for one cycle when the outgoing
     // build may predate /readyz (see AdapterState.readinessPathSupported).

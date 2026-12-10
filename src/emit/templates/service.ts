@@ -294,11 +294,25 @@ spec:
   # GKE node auto-upgrade plus Autopilot bin-packing are routine voluntary-eviction
   # sources. The chart already went to trouble over the ROLLOUT path (maxUnavailable: 0,
   # minReadySeconds, preStop) while leaving the involuntary path unguarded.
-  # minAvailable: 1 (not a percentage): with a single-replica pool a percentage rounds up
-  # to 1 and blocks node drains forever, which turns an upgrade into a stuck cluster;
-  # minAvailable: 1 on a 1-replica pool is the documented "unhealthyPodEvictionPolicy"
-  # trade-off we accept — it delays a drain rather than dropping the pool to zero.
-  minAvailable: 1
+  #
+  # maxUnavailable: 1, not minAvailable: 1. This selector deliberately spans builds (no
+  # version label) so one object covers a cutover, which made minAvailable wrong twice:
+  #   - any OTHER pod of the pool satisfied it. One retained standby replica of the
+  #     previous build, or the unpromoted new build during the gates, counted as the
+  #     "1 available", so a multi-node drain could evict EVERY pod of the serving build at
+  #     once with the budget still met.
+  #   - on a single-replica pool it allowed zero disruptions, permanently. The old comment
+  #     here called that "delaying" a drain; with one healthy pod the eviction is refused
+  #     for as long as the pod lives, which is the stuck node upgrade it meant to avoid.
+  # maxUnavailable counts against the expected size of every Deployment the selector
+  # matches, so voluntary evictions are serialized across both builds: one pod at a time,
+  # and none while a scale-up is still short of Ready. A single-replica pool can now be
+  # drained, at the cost of that pool being down until its replacement is Ready; run
+  # scaling.min >= 2 for a pool that must stay up through node maintenance.
+  maxUnavailable: 1
+  # A pod that is not Ready serves nothing and protects nothing. Without this a crashlooping
+  # pod counts as a disruption already in progress and blocks the drain of its own node.
+  unhealthyPodEvictionPolicy: AlwaysAllow
   selector:
     matchLabels:
       app.kubernetes.io/name: "${releaseName}"

@@ -11,8 +11,24 @@
 // `.env.example` is NOT re-included: example files can drift into real-looking
 // credentials over time, and nothing at runtime needs them inside the image.
 export function generateDockerignore(): string {
-  return `# Keep .env secrets out of image layers — env is injected via Kubernetes at runtime.
-**/.env
-**/.env.*
-`;
+  const privatePaths = [
+    ".env",
+    ".env.*",
+    ".git",
+    ".k8s-adapter/internal-secret.key",
+    ".k8s-adapter/infrastructure.json",
+    ".k8s-adapter/state.json",
+    ".k8s-adapter/output",
+    ".k8s-adapter/output.*",
+    ".k8s-adapter/gitops",
+    ".k8s-adapter/gitops.*",
+  ];
+  // Docker patterns are case-sensitive even when the workspace is on APFS.
+  return (
+    privatePaths
+      .map(
+        (file) => "**/" + file.replace(/[a-z]/g, (letter) => `[${letter}${letter.toUpperCase()}]`),
+      )
+      .join("\n") + "\n"
+  );
 }

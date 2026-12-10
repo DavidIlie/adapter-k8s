@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { factorSharedPoolFiles } from "../src/pool-image-layout.js";
+import { factorSharedPoolFiles, partitionPoolContextLayers } from "../src/pool-image-layout.js";
 
 const roots: string[] = [];
 
@@ -245,5 +245,65 @@ describe("factorSharedPoolFiles", () => {
     expect(existsSync(path.join(api, "nested"))).toBe(false);
     expect(existsSync(path.join(web, "keep-empty"))).toBe(true);
     expect(existsSync(path.join(api, "keep-empty"))).toBe(true);
+  });
+});
+
+describe("partitionPoolContextLayers", () => {
+  it("partitions regular files and preserves empty directories across matching layers", async () => {
+    const root = tempDir();
+    const ctx = path.join(root, "context");
+    write(ctx, "node_modules/pkg/index.js", "dep");
+    write(ctx, ".next/server/app/page.js", "page");
+    write(ctx, ".k8s-adapter/fetch-cache-seed/entry", "seed");
+    mkdirSync(path.join(ctx, ".next/server/empty-dir"), { recursive: true });
+    mkdirSync(path.join(ctx, "node_modules/pkg/empty-sub"), { recursive: true });
+    mkdirSync(path.join(ctx, ".k8s-adapter/fetch-cache-seed/empty-bucket"), { recursive: true });
+
+    const result = await partitionPoolContextLayers(ctx, root);
+
+    expect(existsSync(ctx)).toBe(false);
+    expect(result.dependencyFiles).toBe(1);
+    expect(result.contentFiles).toBe(1);
+    expect(result.fetchCacheFiles).toBe(1);
+    expect(readFileSync(path.join(root, "dependencies/node_modules/pkg/index.js"), "utf8")).toBe(
+      "dep",
+    );
+    expect(readFileSync(path.join(root, "content/.next/server/app/page.js"), "utf8")).toBe("page");
+    expect(
+      readFileSync(path.join(root, "fetch-cache/.k8s-adapter/fetch-cache-seed/entry"), "utf8"),
+    ).toBe("seed");
+    expect(lstatSync(path.join(root, "content/.next/server/empty-dir")).isDirectory()).toBe(true);
+    expect(
+      lstatSync(path.join(root, "dependencies/node_modules/pkg/empty-sub")).isDirectory(),
+    ).toBe(true);
+    expect(
+      lstatSync(
+        path.join(root, "fetch-cache/.k8s-adapter/fetch-cache-seed/empty-bucket"),
+      ).isDirectory(),
+    ).toBe(true);
+  });
+
+  it("fails closed on file or directory symlinks without deleting the staged context", async () => {
+    const root = tempDir();
+    const ctx = path.join(root, "context");
+    write(ctx, "node_modules/pkg/lib/real.js", "real");
+    symlinkSync("lib/real.js", path.join(ctx, "node_modules/pkg/index.js"));
+
+    await expect(partitionPoolContextLayers(ctx, root)).rejects.toThrow(
+      /unexpected symlink.*node_modules\/pkg\/index\.js/,
+    );
+    // Original staged context remains intact on failure.
+    expect(existsSync(ctx)).toBe(true);
+    expect(lstatSync(path.join(ctx, "node_modules/pkg/index.js")).isSymbolicLink()).toBe(true);
+
+    // Directory symlink is also rejected loudly.
+    const root2 = tempDir();
+    const ctx2 = path.join(root2, "context");
+    write(ctx2, "node_modules/pkg/lib/real.js", "real");
+    symlinkSync("lib", path.join(ctx2, "node_modules/pkg/dist"));
+    await expect(partitionPoolContextLayers(ctx2, root2)).rejects.toThrow(
+      /unexpected symlink.*node_modules\/pkg\/dist/,
+    );
+    expect(existsSync(ctx2)).toBe(true);
   });
 });

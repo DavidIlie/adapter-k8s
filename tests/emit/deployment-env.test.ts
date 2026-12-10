@@ -1,9 +1,41 @@
 // Rendering of user-supplied runtime environment into the pool pod template.
 // Companion to tests/config-env.test.ts, which covers validation. See that file's header
 // for why this exists at all (cluster run, 2026-07-29, middleware-general).
+import { readFileSync, readdirSync } from "node:fs";
 import { describe, it, expect } from "vitest";
 import { renderDeployment } from "../../src/emit/templates/deployment.js";
 import { renderRoutingServiceDeployment } from "../../src/emit/templates/routing-service-deployment.js";
+
+import { ADAPTER_MERGED_ENV_NAMES, assertSafeUserEnvName } from "../../src/emit/templates/utils.js";
+
+it("reserves every literal env name in the chart and image templates", () => {
+  const templates = new URL("../../src/emit/templates/", import.meta.url);
+  const files = [
+    ...readdirSync(templates)
+      .filter((name) => name.endsWith(".ts"))
+      .map((name) => new URL(name, templates)),
+    new URL("../../src/emit/dockerfiles.ts", import.meta.url),
+  ];
+  const names = new Set(
+    files.flatMap((file) =>
+      Array.from(
+        readFileSync(file, "utf8").matchAll(/(?:- name: |^ENV )([A-Z_][A-Z_0-9]+)(?=\\n|\n|=)/gm),
+        ([, name]) => name!,
+      ),
+    ),
+  );
+  for (const name of names) {
+    if (ADAPTER_MERGED_ENV_NAMES.has(name)) {
+      // Merged into the adapter's single entry rather than reserved (see the constant).
+      expect(() => assertSafeUserEnvName(name, "Test"), name).not.toThrow();
+      continue;
+    }
+    expect(() => assertSafeUserEnvName(name, "Test"), name).toThrow(/reserved/);
+  }
+  // Every exemption is still something a template actually emits — a stale entry would
+  // silently exempt a name that should be reserved again.
+  for (const name of ADAPTER_MERGED_ENV_NAMES) expect(names.has(name), name).toBe(true);
+});
 
 const render = (
   over: Parameters<typeof renderDeployment>[0] extends infer T ? Partial<T> : never,
@@ -15,7 +47,34 @@ const render = (
     ...over,
   } as Parameters<typeof renderDeployment>[0]);
 
+it("reserves runtime trust inputs and pins pool defaults against envFrom", () => {
+  for (const name of [
+    "TRUST_INTERNAL_HEADERS",
+    "__NEXT_PRIVATE_ORIGIN",
+    "__NEXT_PREVIEW_MODE_ID",
+    "NEXT_ENABLE_ADAPTER",
+    "ADAPTER_K8S_CACHE_KEYSPACE",
+  ]) {
+    expect(() => render({ env: { [name]: "custom" } })).toThrow(/reserved/);
+  }
+  const yaml = render({ compression: false, envFrom: [{ secret: "app-config" }] });
+  for (const [name, value] of [
+    ["TRUST_INTERNAL_HEADERS", "0"],
+    ["__NEXT_PREVIEW_MODE_ID", ""],
+    ["CONFIG_DIR", "/app/config"],
+    ["PORT", "3000"],
+  ]) {
+    expect(yaml).toContain(`- name: ${name}\n              value: "${value}"`);
+  }
+});
+
 describe("renderDeployment env", () => {
+  it("does not mount the stable Valkey Secret when the incoming build disables cache", () => {
+    const yaml = render({ cacheEnabled: false, envFrom: [{ secret: "app-config" }] });
+    expect(yaml).toContain('- name: VALKEY_URL\n              value: ""');
+    expect(yaml).not.toContain("name: test-app-valkey");
+  });
+
   it("stamps a validated telemetry provider identity", () => {
     const yaml = render({ providerName: "nginx-ingress" });
     expect(yaml).toContain(
@@ -36,13 +95,13 @@ describe("renderDeployment env", () => {
     // Unquoted, a value like `1.20` or `yes` becomes a YAML float/bool and Kubernetes
     // rejects the manifest, because env values must be strings.
     const yaml = render({ env: { API_URL: "https://api.example.com", VERSION: "1.20" } });
-    expect(yaml).toContain('- name: API_URL\n              value: "https://api.example.com"');
-    expect(yaml).toContain('- name: VERSION\n              value: "1.20"');
+    expect(yaml).toContain('- name: "API_URL"\n              value: "https://api.example.com"');
+    expect(yaml).toContain('- name: "VERSION"\n              value: "1.20"');
   });
 
   it("renders a secret reference as secretKeyRef", () => {
     const yaml = render({ env: { API_KEY: { secret: "app-secrets", key: "api-key" } } });
-    expect(yaml).toContain("- name: API_KEY");
+    expect(yaml).toContain('- name: "API_KEY"');
     expect(yaml).toContain("secretKeyRef:");
     expect(yaml).toContain('name: "app-secrets"');
     expect(yaml).toContain('key: "api-key"');
@@ -90,12 +149,15 @@ describe("renderDeployment env", () => {
     expect(yaml).not.toContain("{{ .Release.Namespace }}");
   });
 
-  it("keeps the adapter's own variables ahead of user values", () => {
-    // If a user value somehow shared a name with a built-in, Kubernetes takes the LAST
-    // occurrence — so user entries must come after, and validation separately forbids the
-    // collision. Order here is what makes that guarantee real rather than incidental.
-    const yaml = render({ env: { USER_VALUE: "x" } });
-    expect(yaml.indexOf("name: NEXT_BUILD_ID")).toBeLessThan(yaml.indexOf("name: USER_VALUE"));
+  it("quotes boolean-like names and places adapter entries last", () => {
+    const yaml = render({ env: { NO: "x" } });
+    expect(yaml).toContain('- name: "NO"');
+    expect(yaml.indexOf('- name: "NO"')).toBeLessThan(yaml.indexOf("name: NEXT_BUILD_ID"));
+  });
+
+  it("validates explicit env names at the template boundary", () => {
+    expect(() => render({ env: { "A\nB": "x" } })).toThrow(/invalid environment variable name/);
+    expect(() => render({ env: { ROUTING_FAIL_OPEN: "true" } })).toThrow(/reserved/);
   });
 });
 
@@ -103,8 +165,7 @@ describe("renderRoutingServiceDeployment env", () => {
   // Full-run cluster (middleware-general node-runtime, 66/68 after the staging fix): a
   // NODE-runtime middleware executes in the ROUTING container and reads process.env at
   // request time — but only pool deployments rendered user env, so the suite's declared
-  // variable was undefined in middleware. Same rendering rules as pools: after built-ins
-  // (K8s last-wins), JSON-quoted, Helm-action-escaped.
+  // variable was undefined in middleware.
   const renderRouting = (over: Record<string, unknown>) =>
     renderRoutingServiceDeployment({
       releaseName: "test-app",
@@ -113,10 +174,12 @@ describe("renderRoutingServiceDeployment env", () => {
       ...over,
     } as Parameters<typeof renderRoutingServiceDeployment>[0]);
 
-  it("renders user env after the adapter's own entries", () => {
+  it("renders user env before the adapter's own entries", () => {
     const yaml = renderRouting({ env: { MIDDLEWARE_VAR: "asdf2" } });
-    expect(yaml).toContain('- name: MIDDLEWARE_VAR\n              value: "asdf2"');
-    expect(yaml.indexOf("name: NEXT_BUILD_ID")).toBeLessThan(yaml.indexOf("name: MIDDLEWARE_VAR"));
+    expect(yaml).toContain('- name: "MIDDLEWARE_VAR"\n              value: "asdf2"');
+    expect(yaml.indexOf('name: "MIDDLEWARE_VAR"')).toBeLessThan(
+      yaml.indexOf("name: NEXT_BUILD_ID"),
+    );
   });
 
   it("stamps the same telemetry provider identity", () => {
@@ -147,10 +210,10 @@ describe("NEXT_DEPLOYMENT_ID rendering", () => {
   // Full-run v4 deployment-id family (next-image-legacy ?dpl=, worker NEXT_DEPLOYMENT_ID,
   // both deployment-skew suites): Next's runtime reads process.env.NEXT_DEPLOYMENT_ID and
   // config load REFUSES a mismatch, so both containers must carry the exact build value.
-  it("pool pods carry the build's deploymentId before user env", () => {
+  it("pool pods carry the build's deploymentId after user env", () => {
     const yaml = render({ deploymentId: "k8s-3f9a12bc45de", env: { A: "b" } });
     expect(yaml).toContain('- name: NEXT_DEPLOYMENT_ID\n              value: "k8s-3f9a12bc45de"');
-    expect(yaml.indexOf("NEXT_DEPLOYMENT_ID")).toBeLessThan(yaml.indexOf("- name: A"));
+    expect(yaml.indexOf('- name: "A"')).toBeLessThan(yaml.indexOf("NEXT_DEPLOYMENT_ID"));
   });
 
   it("routing pods carry it too (node middleware runs there)", () => {

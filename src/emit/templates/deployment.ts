@@ -10,19 +10,38 @@ import {
   assertSafeProbePath,
   assertSafeQuantity,
   assertSafeReleaseName,
+  assertSafeSecretName,
   assertSafeTelemetryProviderName,
   assertSafeReplicaCount,
+  assertSafeTrustForwardedHost,
   escapeHelmActions,
+  parseCpuQuantityMillicores,
+  parseMemoryQuantityBytes,
   renderImagePullSecrets,
   renderKeepAtBirthAnnotations,
   renderUserEnvBlocks,
 } from "./utils.js";
-import type { EnvValue, EnvFromSource } from "../../types.js";
+import type { EnvValue, EnvFromSource, InitContainerConfig, ResourceConfig } from "../../types.js";
 import { renderInternalSecretEnv } from "./internal-secret.js";
 import { renderValkeyEnv } from "./valkey-secret.js";
 import type { TargetArchitecture } from "../../target-platform.js";
 import { normalizeNextDistDir } from "../../next-runtime/dist-dir.js";
 import { COMPRESSION_ENVOY_IMAGE, compressionProxyConfig } from "../envoy-compression.js";
+import {
+  DEFAULT_CONTAINER_ANNOTATION,
+  renderInitContainers,
+  renderPodAnnotations,
+  renderPodLabelEntries,
+  renderRuntimeClassName,
+} from "./pod-customization.js";
+import {
+  applicationDrainSeconds,
+  assertSafeRolloutProfile,
+  SHUTDOWN_GRACE_ENV_NAME,
+  TERMINAL_FLUSH_CUSHION_SECONDS,
+  GKE_NEG_ROLLOUT_PROFILE,
+  type RolloutProfile,
+} from "./rollout-profile.js";
 
 /**
  * N63. Pod-termination timings for a NEG-backed pod, from Google's own guidance —
@@ -42,9 +61,15 @@ import { COMPRESSION_ENVOY_IMAGE, compressionProxyConfig } from "../envoy-compre
  * auto-upgrade, and deploy's own `kubectl scale --replicas=0` dropped in-flight requests
  * while the GFE was still sending them to the endpoint. The routing tier had the shape but
  * slept 25 s against its own comment measuring a ~90 s NEG drain.
+ *
+ * These are the GKE profile, and the default a direct render gets. They are no longer what
+ * every chart carries: a target whose data plane follows EndpointSlices (Envoy Gateway, an
+ * Ingress controller) resolves a much shorter profile, and config `rollout` overrides
+ * either — see rollout-profile.ts. Templates must interpolate the resolved profile, never
+ * these constants.
  */
-export const PRESTOP_DRAIN_SECONDS = 120;
-export const TERMINATION_GRACE_SECONDS = 210;
+export const PRESTOP_DRAIN_SECONDS = GKE_NEG_ROLLOUT_PROFILE.preStopDrainSeconds;
+export const TERMINATION_GRACE_SECONDS = GKE_NEG_ROLLOUT_PROFILE.terminationGracePeriodSeconds;
 
 /**
  * A2. The rest of the rollout arithmetic, exported (and interpolated into the manifest
@@ -61,13 +86,14 @@ export const TERMINATION_GRACE_SECONDS = 210;
  * A2-repair: the old-pod occupancy term of a surge step is `TERMINATION_GRACE_SECONDS`
  * above, not `PRESTOP_DRAIN_SECONDS` plus a mirror of the pool server's application drain.
  * That mirror (`POOL_SHUTDOWN_GRACE_SECONDS`, 60 s) was described as "real wall-clock time"
- * while being env-overridable via `ADAPTER_K8S_SHUTDOWN_GRACE_MS` in the same breath — both
+ * while being env-overridable via `ADAPTER_K8S_SHUTDOWN_GRACE_MS` in the same breath (the
+ * chart now sets that variable itself from the rollout profile and refuses a user value) — both
  * cannot be true of a constant, and an operator raising the knob would have made each surge
  * step outlast what the cutover budgeted for it. The kubelet's grace period is the actual
  * ceiling on slot occupancy (SIGKILL lands there regardless), cannot be moved from the pod's
  * env, and covers the routing tier too — which has no such knob at all.
  */
-export const MIN_READY_SECONDS = 30;
+export const MIN_READY_SECONDS = GKE_NEG_ROLLOUT_PROFILE.minReadySeconds;
 export const READINESS_PROBE_PERIOD_SECONDS = 5;
 export const READINESS_PROBE_FAILURE_THRESHOLD = 3;
 export const STARTUP_PROBE_PERIOD_SECONDS = 5;
@@ -101,10 +127,83 @@ export const EPHEMERAL_STORAGE_REQUEST = "2Gi";
  */
 export const POOL_READINESS_PATH = "/readyz";
 
+/**
+ * The app container's name in every pool pod, unchanged since the first chart. The cutover
+ * gates pass it to `kubectl logs|exec -c`, so a retained build's pods resolve it too.
+ */
+export const POOL_SERVER_CONTAINER_NAME = "pool-server";
+
+/**
+ * Default requests and limits for the per-pool Envoy compression sidecar.
+ *
+ * Kept at the historical defaults (`100m`/`64Mi` requests, `1`/`128Mi` limits) so existing
+ * deployments do not silently lose sidecar headroom. Override via `compression.resources`
+ * (including `cpuLimit: false` or smaller budgets like `50m`/`200m` on tight nodes — measured
+ * at 0% CFS throttling at `100m` CPU and ~15 MiB RSS on uk-cluster).
+ */
+export const DEFAULT_COMPRESSION_RESOURCES = {
+  cpu: "100m",
+  memory: "64Mi",
+  cpuLimit: "1",
+  memoryLimit: "128Mi",
+} as const;
+
+/**
+ * Resolve and validate the compression sidecar's effective requests/limits after merging
+ * partial overrides with `DEFAULT_COMPRESSION_RESOURCES`. Rejects malformed quantities and
+ * any configuration where an effective request exceeds its limit (which Kubernetes rejects
+ * at pod admission).
+ */
+export function resolveCompressionResources(resources?: ResourceConfig): {
+  cpu: string;
+  memory: string;
+  cpuLimit: string | undefined;
+  memoryLimit: string;
+} {
+  const cpu = resources?.cpu ?? DEFAULT_COMPRESSION_RESOURCES.cpu;
+  const memory = resources?.memory ?? DEFAULT_COMPRESSION_RESOURCES.memory;
+  const cpuLimit =
+    resources?.cpuLimit === false
+      ? undefined
+      : (resources?.cpuLimit ?? DEFAULT_COMPRESSION_RESOURCES.cpuLimit);
+  const memoryLimit = resources?.memoryLimit ?? DEFAULT_COMPRESSION_RESOURCES.memoryLimit;
+
+  assertSafeQuantity(cpu, "compression.resources.cpu");
+  assertSafeQuantity(memory, "compression.resources.memory");
+  if (cpuLimit !== undefined) {
+    assertSafeQuantity(cpuLimit, "compression.resources.cpuLimit");
+  }
+  assertSafeQuantity(memoryLimit, "compression.resources.memoryLimit");
+
+  if (cpuLimit !== undefined) {
+    const reqM = parseCpuQuantityMillicores(cpu);
+    const limM = parseCpuQuantityMillicores(cpuLimit);
+    if (reqM !== undefined && limM !== undefined && reqM > limM) {
+      throw new Error(
+        `compression.resources.cpu (${JSON.stringify(cpu)}) exceeds ` +
+          `compression.resources.cpuLimit (${JSON.stringify(cpuLimit)}): Kubernetes rejects pods ` +
+          `whose request is greater than their limit. Raise cpuLimit (or set cpuLimit: false) or lower cpu.`,
+      );
+    }
+  }
+  const reqBytes = parseMemoryQuantityBytes(memory);
+  const limBytes = parseMemoryQuantityBytes(memoryLimit);
+  if (reqBytes !== undefined && limBytes !== undefined && reqBytes > limBytes) {
+    throw new Error(
+      `compression.resources.memory (${JSON.stringify(memory)}) exceeds ` +
+        `compression.resources.memoryLimit (${JSON.stringify(memoryLimit)}): Kubernetes rejects pods ` +
+        `whose request is greater than their limit. Raise memoryLimit or lower memory.`,
+    );
+  }
+
+  return { cpu, memory, cpuLimit, memoryLimit };
+}
+
 export interface DeploymentResourceLiterals {
   cpu?: string;
   memory?: string;
-  cpuLimit?: string;
+  /** A quantity, or `false` to render no CPU limit (see PoolConfig.resources). */
+  cpuLimit?: string | false;
   memoryLimit?: string;
   ephemeralStorage?: string;
 }
@@ -120,8 +219,10 @@ export function renderDeployment({
   replicas,
   readinessPath = POOL_READINESS_PATH,
   internalSecretRef,
+  valkeySecretName,
   env,
   envFrom,
+  cacheEnabled = true,
   deploymentId,
   retention = false,
   providerName,
@@ -130,6 +231,14 @@ export function renderDeployment({
   distDir = ".next",
   middleCache = false,
   compression = true,
+  trustForwardedHost = false,
+  compressionResources,
+  rollout = GKE_NEG_ROLLOUT_PROFILE,
+  podAnnotations,
+  podLabels: userPodLabels,
+  runtimeClassName,
+  initContainers,
+  zoneSpread = false,
 }: {
   poolName: string;
   buildId: string;
@@ -164,9 +273,12 @@ export function renderDeployment({
   readinessPath?: string;
   /** Literal Secret name override. Omitted means the name derived from this build id. */
   internalSecretRef?: string;
+  /** Operator-managed Valkey Secret name (`cache.existingSecret`). Defaults to `<release>-valkey`. */
+  valkeySecretName?: string;
   /** User-supplied runtime environment, already merged (top-level config + this pool). */
   env?: Record<string, EnvValue>;
   envFrom?: EnvFromSource[];
+  cacheEnabled?: boolean;
   /**
    * next.config `deploymentId` — Next's runtime reads process.env.NEXT_DEPLOYMENT_ID for
    * `?dpl=` asset/image URLs and skew headers, and config load REFUSES a mismatch, so the
@@ -189,6 +301,30 @@ export function renderDeployment({
   /** Go file-byte cache in this build's pod; all Services keep their existing port. */
   middleCache?: boolean;
   compression?: boolean;
+  /** Opt in to trusting an upstream proxy/CDN's `x-forwarded-host` header. Defaults to false. */
+  trustForwardedHost?: boolean;
+  /** Requests/limits override for the Envoy compression sidecar (`DEFAULT_COMPRESSION_RESOURCES`). */
+  compressionResources?: ResourceConfig;
+  /**
+   * Resolved drain/rollout timings (rollout-profile.ts). Defaults to the GKE profile so a
+   * direct render keeps the conservative numbers; generateHelmChart passes the target's.
+   */
+  rollout?: RolloutProfile;
+  /**
+   * Operator pod-template additions (config `podAnnotations` / `podLabels` /
+   * `runtimeClassName` / `initContainers`). Validated and escaped where they are rendered
+   * (pod-customization.ts). Labels reach the pod template only, never the selector.
+   */
+  podAnnotations?: Record<string, string>;
+  podLabels?: Record<string, string>;
+  runtimeClassName?: string;
+  initContainers?: InitContainerConfig[];
+  /**
+   * Add a soft `topology.kubernetes.io/zone` spread constraint ahead of hostname spread.
+   * Defaults to false so direct/generic renders preserve hostname spread (N65) on clusters
+   * whose nodes lack zone labels (kube-scheduler ignores nodes missing ANY constraint key).
+   */
+  zoneSpread?: boolean;
 }): string {
   // Sanitize at the point of consumption (AGENTS.md). These three land in resource names,
   // label values, label SELECTORS, and `value: "…"` env scalars; none of them was checked
@@ -196,10 +332,38 @@ export function renderDeployment({
   assertSafeReleaseName(releaseName);
   assertSafePoolName(poolName);
   assertSafeBuildId(buildId);
+  if (typeof zoneSpread !== "boolean") {
+    throw new Error(`Invalid topology.zoneSpread: expected boolean, got ${typeof zoneSpread}`);
+  }
   if (image !== undefined) assertSafeImageReference(image);
   if (imageDigest !== undefined) assertSafeImageDigest(imageDigest);
   if (replicas !== undefined) assertSafeReplicaCount(replicas, "replicas");
   if (providerName !== undefined) assertSafeTelemetryProviderName(providerName);
+  assertSafeTrustForwardedHost(trustForwardedHost);
+  // Validated here as well as in resolveRolloutProfile: these integers reach a shell
+  // `sleep` and bare YAML scalars below, and a direct caller can pass any object.
+  assertSafeRolloutProfile(rollout);
+  const preStopSeconds = rollout.preStopDrainSeconds;
+  const drainSeconds = applicationDrainSeconds(rollout);
+  // The pool server's post-SIGTERM drain budget, ALWAYS set by the chart from the profile, so
+  // the process closes streams and exits by itself inside the window instead of being
+  // SIGKILLed mid-response (and gets more time when the operator widens the window).
+  //
+  // Adapter-owned, and that must not depend on where user env is rendered relative to this
+  // entry: Kubernetes takes the last duplicate, so "ours comes later" would silently become
+  // "theirs wins" the day the order changes. A user value is refused outright instead. A
+  // value above the window is the SIGKILL this exists to prevent; the supported knob is
+  // rollout.terminationGracePeriodSeconds.
+  if (env !== undefined && Object.hasOwn(env, SHUTDOWN_GRACE_ENV_NAME)) {
+    throw new Error(
+      `pool "${poolName}" env sets ${SHUTDOWN_GRACE_ENV_NAME}, which the adapter sets itself ` +
+        `from the rollout profile (${drainSeconds * 1000} here). To give in-flight responses ` +
+        `more time, raise rollout.terminationGracePeriodSeconds instead: the drain budget is ` +
+        `the window after preStopDrainSeconds minus 30 seconds.`,
+    );
+  }
+  const shutdownGraceEnv = `\n            - name: ${SHUTDOWN_GRACE_ENV_NAME}\n              value: "${drainSeconds * 1000}"`;
+  if (valkeySecretName !== undefined) assertSafeSecretName(valkeySecretName);
   const normalizedDistDir = normalizeNextDistDir(distDir);
   const cacheMountPath = path.posix.join("/app", normalizedDistDir, "cache");
 
@@ -215,28 +379,27 @@ export function renderDeployment({
     "            ",
     internalSecretRef,
   );
-  // Always emit the Valkey env — the secret refs are `optional: true`, so this is inert when no
-  // cache is configured (the pool only registers the handler when VALKEY_URL is actually set).
-  // Emitting it unconditionally keeps the generated pod template independent of cache.enabled.
-  const valkeyEnv = "\n" + renderValkeyEnv(releaseName, "            ");
-  // Built-in, so it renders BEFORE user env (user config can never shadow it). Quoted via
-  // JSON + Helm-action escaping like every other user-shaped scalar in this template.
+  // Gate the Valkey secret refs on `cacheEnabled` — when disabled, pin VALKEY_URL / VALKEY_AUTH /
+  // VALKEY_CA_CERT to empty strings so an unprefixed `envFrom` source cannot accidentally attach a cache.
+  const valkeyEnv = cacheEnabled
+    ? "\n" + renderValkeyEnv(releaseName, "            ", valkeySecretName)
+    : `\n            - name: VALKEY_URL
+              value: ""
+            - name: VALKEY_AUTH
+              value: ""
+            - name: VALKEY_CA_CERT
+              value: ""`;
   const deploymentIdEnv = deploymentId
     ? `\n            - name: NEXT_DEPLOYMENT_ID\n              value: ${escapeHelmActions(JSON.stringify(deploymentId))}`
-    : "";
+    : envFrom?.length
+      ? `\n            - name: NEXT_DEPLOYMENT_ID\n              value: ""`
+      : "";
   const providerNameEnv = providerName
     ? `\n            - name: ADAPTER_K8S_PROVIDER_NAME\n              value: ${JSON.stringify(providerName)}`
-    : "";
+    : envFrom?.length
+      ? `\n            - name: ADAPTER_K8S_PROVIDER_NAME\n              value: ""`
+      : "";
 
-  // User-supplied runtime environment. Rendered AFTER the adapter's own entries: Kubernetes
-  // takes the last occurrence of a duplicated name, so this ordering makes "user config can
-  // never shadow a built-in" a property of the output rather than of validation alone
-  // (validateConfig rejects the collision too — belt and braces, cheap).
-  //
-  // Every interpolated string is JSON.stringify'd (env values must be YAML strings, and a
-  // bare `1.20` or `yes` would parse as a float/bool and be rejected at apply time) and then
-  // escapeHelmActions'd, because chart templates are Go-template-evaluated before the YAML is
-  // parsed — see the S5 note in utils.ts.
   const { userEnv, userEnvFrom } = renderUserEnvBlocks(env, envFrom);
 
   // N60. Literal quantities are validated here too: a `.Values`-sourced quantity is
@@ -250,7 +413,19 @@ export function renderDeployment({
   };
   const cpuRequest = quantity(resources?.cpu, "resources.cpu", "requests.cpu");
   const memoryRequest = quantity(resources?.memory, "resources.memory", "requests.memory");
-  const cpuLimit = quantity(resources?.cpuLimit, "resources.cpuLimit", "limits.cpu");
+  // The CPU limit is the one optional line (config `cpuLimit: false`: no CFS throttling).
+  // Three shapes: a literal `false` renders nothing, a literal quantity renders it, and the
+  // values-driven default renders it only when values.yaml carries the key — values-yaml.ts
+  // drops `limits.cpu` for `cpuLimit: false`. `{{- with … }}` / `{{- end }}` eat the newline
+  // before each action, so the limits block has no blank line in either case.
+  const cpuLimitLine =
+    resources?.cpuLimit === false
+      ? ""
+      : resources?.cpuLimit !== undefined
+        ? `\n              cpu: "${quantity(resources.cpuLimit, "resources.cpuLimit", "limits.cpu")}"`
+        : `\n{{- with (index .Values.pools "${poolName}").resources.limits.cpu }}` +
+          `\n              cpu: "{{ . }}"` +
+          `\n{{- end }}`;
   const memoryLimit = quantity(resources?.memoryLimit, "resources.memoryLimit", "limits.memory");
   const ephemeralStorage = resources?.ephemeralStorage ?? EPHEMERAL_STORAGE_REQUEST;
   assertSafeQuantity(ephemeralStorage, `pool "${poolName}" resources.ephemeralStorage`);
@@ -294,14 +469,41 @@ export function renderDeployment({
   // Deployment to the floor instead of leaving the HPA's current count alone — bounded to
   // "scaled down to minReplicas, then the HPA climbs back", which is strictly better than
   // the previous "every new build starts at 1".
+  //
+  // GitOps exception: under `cutover.mode: job` the field is NOT rendered. There the bundle
+  // is re-applied by a reconciler for as long as it is the desired state, and a rendered
+  // `replicas` is a value it keeps enforcing: a pool the HPA had scaled from 2 to 8 under
+  // load was reset to 2 on every sync that corrects drift (Argo CD selfHeal, a Flux
+  // Kustomization over the raw manifests, HelmRelease drift detection), killing six serving
+  // pods each time. The HPA owns the count in that mode, exactly as it always has for the
+  // routing tier. N64's guarantee does not depend on this line there: the cutover Job's
+  // capacity gate refuses to cut over below the HPA floor or the outgoing build's count
+  // (warmUpHpas), and the HPA raises a fresh Deployment from the API default of 1 to its
+  // minReplicas without needing metrics.
+  //
+  // The `and .Values.cutover` guard is the same nil-guard renderKeepAtBirthAnnotations
+  // needs; `{{-` on both actions eats the preceding newline, so neither arm leaves a blank
+  // line under `spec:`.
   const replicaLine =
     replicas !== undefined
-      ? `  replicas: ${replicas}\n`
-      : `  replicas: {{ (index .Values.pools "${poolName}").replicas.min }}\n`;
+      ? `\n  replicas: ${replicas}`
+      : `\n{{- if not (and .Values.cutover (eq .Values.cutover.mode "job")) }}` +
+        `\n  replicas: {{ (index .Values.pools "${poolName}").replicas.min }}` +
+        `\n{{- end }}`;
 
+  // User labels are appended AFTER the adapter's three and can never be one of them
+  // (renderPodLabelEntries rejects every key the adapter selects on), so the selector and
+  // the cutover's version patch keep matching exactly what they matched before.
   const podLabels = `        app.kubernetes.io/name: "${releaseName}"
         app.kubernetes.io/component: "${poolName}"
-        app.kubernetes.io/version: "${safeBuildId}"`;
+        app.kubernetes.io/version: "${safeBuildId}"${renderPodLabelEntries(userPodLabels, "        ")}`;
+  // `kubectl logs|exec <pod>` with no `-c` lands on the app container, not on whichever
+  // sidecar happens to be listed first — and without the "Defaulted container" notice.
+  const podAnnotationsBlock = renderPodAnnotations(podAnnotations, "      ", {
+    [DEFAULT_CONTAINER_ANNOTATION]: POOL_SERVER_CONTAINER_NAME,
+  });
+  const runtimeClassBlock = renderRuntimeClassName(runtimeClassName, "      ");
+  const initContainersBlock = renderInitContainers(initContainers);
   const nodeSelector =
     `      # The adapter emits a single-platform image for this build. Pin scheduling to\n` +
     `      # the matching node architecture in mixed-architecture clusters.\n` +
@@ -310,19 +512,13 @@ export function renderDeployment({
   // Registry pull auth (config imagePullSecrets) — empty string when unconfigured, so
   // charts for public registries stay byte-identical to before the surface existed.
   const pullSecretsBlock = renderImagePullSecrets(pullSecrets, "      ");
-  const middleCacheEnv =
-    (middleCache
-      ? `
+  const middleCacheEnv = `
             - name: ADAPTER_K8S_MIDDLE_CACHE
-              value: "1"`
-      : "") +
-    (middleCache || compression
-      ? `
+              value: "${middleCache ? "1" : "0"}"
             - name: PORT
-              value: "3001"
+              value: "${middleCache || compression ? "3001" : "3000"}"
             - name: ADAPTER_K8S_LISTEN_HOST
-              value: "127.0.0.1"`
-      : "");
+              value: "${middleCache || compression ? "127.0.0.1" : ""}"`;
   const middleCacheContainer = middleCache
     ? `        - name: middle-cache
           image: "${imageRef}"
@@ -333,6 +529,11 @@ export function renderDeployment({
               value: "192MiB"
             - name: MIDDLE_CACHE_LISTEN_ADDRESS
               value: "${compression ? "127.0.0.1:3002" : ":3000"}"
+            # The pod's one drain number again: the middle cache sits in the request path in
+            # front of the pool server, so a fixed shutdown timeout of its own either cut the
+            # pool's drain short or overran the window (docker/middle-cache/main.go).
+            - name: ${SHUTDOWN_GRACE_ENV_NAME}
+              value: "${drainSeconds * 1000}"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -343,7 +544,7 @@ export function renderDeployment({
           lifecycle:
             preStop:
               exec:
-                command: ["/bin/sh", "-c", "sleep ${PRESTOP_DRAIN_SECONDS}"]
+                command: ["/bin/sh", "-c", "sleep ${preStopSeconds}"]
           readinessProbe:
             httpGet:
               path: ${readinessPath}
@@ -359,8 +560,42 @@ export function renderDeployment({
               memory: "256Mi"
 `
     : "";
-  const compressionContainer = compression
-    ? `        - name: compression
+  let compressionContainer = "";
+  if (compression) {
+    // Validate at the point of consumption (AGENTS.md): direct callers of renderDeployment
+    // bypass validateConfig, and these quantities interpolate straight into the container spec.
+    const {
+      cpu: compCpuReq,
+      memory: compMemReq,
+      cpuLimit: compCpuLim,
+      memoryLimit: compMemLim,
+    } = resolveCompressionResources(compressionResources);
+    const compCpuLimitLine = compCpuLim !== undefined ? `\n              cpu: "${compCpuLim}"` : "";
+    // Keep serving during the load balancer's drain, then trigger Envoy's gradual listener drain
+    // and poll active downstream connections/requests up to `drainSeconds` (wall-clock via bash
+    // $SECONDS) so idle pods exit quickly instead of sleeping the entire drain budget.
+    // Safety properties:
+    //  - Unreachable admin falls back to sleeping the full `drainSeconds` (never breaks early).
+    //  - `read -t 2` bounds a hung admin so kubelet never SIGKILLs mid-poll.
+    //  - Two consecutive zero samples (`z >= 2`) are required before exiting early while the
+    //    graceful listener is still open.
+    //  - Trailing TERMINAL_FLUSH_CUSHION_SECONDS always runs so the pool server's final SSE/WS
+    //    close frames flush before Envoy receives SIGTERM.
+    const compressionPreStopScript =
+      `sleep ${preStopSeconds}; ` +
+      `printf 'POST /drain_listeners?graceful HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\nContent-Length: 0\\r\\n\\r\\n' > /dev/tcp/127.0.0.1/9901 2>/dev/null || true; ` +
+      `end=$((SECONDS+${drainSeconds})); z=0; ` +
+      `while [ "$SECONDS" -lt "$end" ]; do ` +
+      `if exec 3<>/dev/tcp/127.0.0.1/9901 2>/dev/null; then ` +
+      `printf 'GET /stats?filter=^http\\\\.compression\\\\.downstream_(cx|rq)_active$ HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 2>/dev/null || true; ` +
+      `out=""; IFS= read -t 2 -r -d "" out <&3 || true; exec 3<&- 3>&-; ` +
+      `if [[ "$out" =~ downstream_cx_active:\\ 0($|[[:space:]]) && "$out" =~ downstream_rq_active:\\ 0($|[[:space:]]) ]]; then ` +
+      `z=$((z+1)); [ "$z" -ge 2 ] && break; ` +
+      `else z=0; fi; ` +
+      `else z=0; fi; ` +
+      `[ "$SECONDS" -lt "$end" ] && sleep 1; done; ` +
+      `sleep ${TERMINAL_FLUSH_CUSHION_SECONDS}`;
+    compressionContainer = `        - name: compression
           image: "${COMPRESSION_ENVOY_IMAGE}"
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/envoy"]
@@ -369,8 +604,12 @@ export function renderDeployment({
             - ${JSON.stringify(JSON.stringify(compressionProxyConfig(middleCache ? 3002 : 3001)))}
             - --concurrency
             - "2"
+            # The pod's one drain number (rollout-profile.ts applicationDrainSeconds): the
+            # maximum seconds the preStop below keeps Envoy up after it starts draining. A fixed
+            # 60 here outlived a shorter window, so SIGTERM ended Envoy before the gradual
+            # drain had ramped far enough to have closed its connections.
             - --drain-time-s
-            - "60"
+            - "${drainSeconds}"
             - --drain-strategy
             - gradual
             - --log-level
@@ -385,8 +624,12 @@ export function renderDeployment({
           lifecycle:
             preStop:
               exec:
-                # Keep serving during NEG drain, then drain existing connections alongside Node.
-                command: ["/bin/bash", "-c", "sleep ${PRESTOP_DRAIN_SECONDS}; printf 'POST /drain_listeners?graceful HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\nContent-Length: 0\\r\\n\\r\\n' > /dev/tcp/127.0.0.1/9901; sleep 60"]
+                # Keep serving during the load balancer's drain, then drain existing connections alongside Node.
+                # Exits early after two consecutive samples with 0 active downstream connections/requests,
+                # capped at drainSeconds (falls back to the full budget when the admin port is unreachable),
+                # followed by TERMINAL_FLUSH_CUSHION_SECONDS so the pool server's final SSE/WebSocket close
+                # frames flush before Envoy receives SIGTERM.
+                command: ["/bin/bash", "-c", ${JSON.stringify(compressionPreStopScript)}]
           readinessProbe:
             httpGet:
               path: ${readinessPath}
@@ -395,13 +638,12 @@ export function renderDeployment({
             timeoutSeconds: 3
           resources:
             requests:
-              cpu: "100m"
-              memory: "64Mi"
-            limits:
-              cpu: "1"
-              memory: "128Mi"
-`
-    : "";
+              cpu: "${compCpuReq}"
+              memory: "${compMemReq}"
+            limits:${compCpuLimitLine}
+              memory: "${compMemLim}"
+`;
+  }
 
   return `apiVersion: apps/v1
 kind: Deployment
@@ -422,16 +664,16 @@ ${renderKeepAtBirthAnnotations("  ")}  labels:
     # name was the one value that wasn't.
     app.kubernetes.io/component: "${poolName}"
     app.kubernetes.io/version: "${safeBuildId}"
-spec:
-${replicaLine}  # N63. The other half of the 502/503 fix: a pool Deployment DOES get rolled by an
+spec:${replicaLine}
+  # N63. The other half of the 502/503 fix: a pool Deployment DOES get rolled by an
   # image/pod-template change. With the default
   # RollingUpdate 25%/25% the pool can dip BELOW its live replica count while the active
   # Service still selects it. maxUnavailable: 0 + maxSurge: 1 never dips, and
   # minReadySeconds gives the GFE time to health-check each new pod into the NEG before the
   # next one is replaced — the same shape the routing tier already used.
   #
-  # A2: this shape is also what makes an IN-PLACE rollout serial (MIN_READY_SECONDS below +
-  # TERMINATION_GRACE_SECONDS per surge step, times the replica count — see
+  # A2: this shape is also what makes an IN-PLACE rollout serial (minReadySeconds below +
+  # terminationGracePeriodSeconds per surge step, times the replica count — see
   # deriveRolloutWaitBudget). A2-repair: that derivation is NOT this template's rollout wait.
   # A pool Deployment carries the build id in its name, and an identical build id is refused
   # before helm runs (assertBuildIdChangedSinceServing), so the cutover only ever CREATES these
@@ -442,7 +684,7 @@ ${replicaLine}  # N63. The other half of the 502/503 fix: a pool Deployment DOES
     rollingUpdate:
       maxUnavailable: 0
       maxSurge: 1
-  minReadySeconds: ${MIN_READY_SECONDS}
+  minReadySeconds: ${rollout.minReadySeconds}
   selector:
     matchLabels:
       app.kubernetes.io/name: "${releaseName}"
@@ -450,25 +692,39 @@ ${replicaLine}  # N63. The other half of the 502/503 fix: a pool Deployment DOES
       app.kubernetes.io/version: "${safeBuildId}"
   template:
     metadata:
-      labels:
+${podAnnotationsBlock}      labels:
 ${podLabels}
     spec:
       # The pool server never calls the Kubernetes API — don't mount a SA token.
       automountServiceAccountToken: false
-${pullSecretsBlock}${nodeSelector}      securityContext:
+${runtimeClassBlock}${pullSecretsBlock}${nodeSelector}      securityContext:
         runAsNonRoot: true
         runAsUser: 1000
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
-      # N63: keep the pod alive while the GFE reprograms the NEG to stop sending it
-      # traffic (preStop below), then allow the drain to finish before SIGKILL.
-      terminationGracePeriodSeconds: ${TERMINATION_GRACE_SECONDS}
-      # N65: spread a build's replicas across nodes. ScheduleAnyway (not DoNotSchedule):
-      # a soft constraint never blocks a scale-up on a small/single-node pool, which would
-      # turn a capacity event into an outage; it only stops the scheduler from stacking
-      # every replica on one node, where a single drain takes the whole pool out.
-      topologySpreadConstraints:
+      # N63: keep the pod alive while the load balancer stops sending it traffic (preStop
+      # below), then allow the drain to finish before SIGKILL. The numbers are the
+      # target's rollout profile (120s/210s behind a GKE NEG; see rollout-profile.ts).
+      terminationGracePeriodSeconds: ${rollout.terminationGracePeriodSeconds}
+      # N65: spread a build's replicas across nodes (and across zones when zone labels are
+      # guaranteed or opted in). Both use ScheduleAnyway (not DoNotSchedule) so a small cluster
+      # never fails to schedule. Zone spread is omitted unless enabled because kube-scheduler's
+      # PodTopologySpread ignores nodes lacking ANY constraint key, which would otherwise turn
+      # off hostname spread on unlabeled clusters (k3d, kind, bare metal).
+      topologySpreadConstraints:${
+        zoneSpread
+          ? `
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: "${releaseName}"
+              app.kubernetes.io/component: "${poolName}"
+              app.kubernetes.io/version: "${safeBuildId}"`
+          : ""
+      }
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: ScheduleAnyway
@@ -477,8 +733,8 @@ ${pullSecretsBlock}${nodeSelector}      securityContext:
               app.kubernetes.io/name: "${releaseName}"
               app.kubernetes.io/component: "${poolName}"
               app.kubernetes.io/version: "${safeBuildId}"
-      containers:
-        - name: pool-server
+${initContainersBlock}      containers:
+        - name: ${POOL_SERVER_CONTAINER_NAME}
           image: "${imageRef}"
           imagePullPolicy: ${imagePullPolicy}
           securityContext:
@@ -493,13 +749,33 @@ ${pullSecretsBlock}${nodeSelector}      securityContext:
               # endpoint is drained in the load balancer." Without it the pool closes its
               # listener the moment SIGTERM lands and in-flight requests the GFE is still
               # routing here become 502s (and requests to the deleted endpoint, 503s).
+              # The sleep is the target's rollout profile: 120s behind a GKE NEG, far
+              # shorter where the proxy follows EndpointSlices.
               exec:
-                command: ["/bin/sh", "-c", "sleep ${PRESTOP_DRAIN_SECONDS}"]
+                command: ["/bin/sh", "-c", "sleep ${preStopSeconds}"]
           ports:
             - containerPort: ${middleCache || compression ? 3001 : 3000}
-          env:
+          env:${userEnv}
             - name: NODE_ENV
               value: production
+            - name: CONFIG_DIR
+              value: "/app/config"
+            - name: TRUST_INTERNAL_HEADERS
+              value: "0"
+            - name: ADAPTER_K8S_TRUST_FORWARDED_HOST
+              value: "${trustForwardedHost ? "1" : "0"}"
+            - name: __NEXT_PRIVATE_ORIGIN
+              value: ""
+            - name: __NEXT_PREVIEW_MODE_ID
+              value: ""
+            - name: __NEXT_PREVIEW_MODE_SIGNING_KEY
+              value: ""
+            - name: __NEXT_PREVIEW_MODE_ENCRYPTION_KEY
+              value: ""
+            - name: NEXT_ENABLE_ADAPTER
+              value: "0"
+            - name: ADAPTER_K8S_DEBUG_ACTIONS
+              value: "0"
             - name: NEXT_BUILD_ID
               value: "${buildId}"
             - name: POOL_NAME
@@ -509,7 +785,12 @@ ${pullSecretsBlock}${nodeSelector}      securityContext:
             # can't reach sibling pools in any release not named that.
             - name: RELEASE_NAME
               value: "${releaseName}"
-${retention ? retentionEnv : ""}${internalSecretEnv}${valkeyEnv}${deploymentIdEnv}${providerNameEnv}${middleCacheEnv}${userEnv}${userEnvFrom}
+${
+  retention
+    ? retentionEnv
+    : `            - name: ADAPTER_K8S_RETENTION_FILE
+              value: ""\n`
+}${internalSecretEnv}${valkeyEnv}${deploymentIdEnv}${providerNameEnv}${middleCacheEnv}${shutdownGraceEnv}${userEnvFrom}
           volumeMounts:
 ${retention ? retentionMount : ""}            # readOnlyRootFilesystem makes / read-only; Next still needs a writable
             # scratch dir, so /tmp is an emptyDir. NOT in-memory: a bare \`emptyDir: {}\`
@@ -563,8 +844,7 @@ ${retention ? retentionMount : ""}            # readOnlyRootFilesystem makes / r
               # operator chose rather than a platform default (Autopilot otherwise applies
               # its own and evicts silently once it is exceeded).
               ephemeral-storage: "${ephemeralStorage}"
-            limits:
-              cpu: "${cpuLimit}"
+            limits:${cpuLimitLine}
               memory: "${memoryLimit}"
 ${middleCacheContainer}${compressionContainer}      volumes:
 ${retention ? retentionVolume(releaseName) : ""}        - name: tmp

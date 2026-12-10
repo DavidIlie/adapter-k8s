@@ -139,13 +139,13 @@ describe("generic provider", () => {
 
   it("defaults the GatewayClass to Envoy Gateway's", () => {
     const files = provider().emitIngressTemplates(ctx(cfg({ gateway: { hosts: HOSTS } })));
-    expect(files["templates/gateway.yaml"]).toContain("gatewayClassName: eg");
+    expect(files["templates/gateway.yaml"]).toContain('gatewayClassName: "eg"');
   });
 
   it("honours an explicit GatewayClass", () => {
     const c = cfg({ gateway: { hosts: HOSTS, className: "custom-eg" } });
     const files = resolveProvider(c).emitIngressTemplates(ctx(c));
-    expect(files["templates/gateway.yaml"]).toContain("gatewayClassName: custom-eg");
+    expect(files["templates/gateway.yaml"]).toContain('gatewayClassName: "custom-eg"');
   });
 });
 

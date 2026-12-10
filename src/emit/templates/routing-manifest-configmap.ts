@@ -5,6 +5,7 @@ import {
   renderJobModeReconcilerKeepEntries,
 } from "./utils.js";
 import { renderConfigMap } from "./configmap.js";
+import { extractDefaultLocales } from "../../pool-server/public-files.js";
 
 /**
  * The routing service (ext_proc edge) mounts its routing manifest from a STABLE ConfigMap
@@ -91,11 +92,34 @@ function assertManifestFitsConfigMap(routingManifestJson: string): void {
   const MAX_CONFIGMAP_BYTES = 950 * 1024; // ~950 KiB, leaves headroom under the ~1 MiB limit
   const routingManifestBytes = Buffer.byteLength(routingManifestJson, "utf8");
   if (routingManifestBytes > MAX_CONFIGMAP_BYTES) {
+    // Name the likely cause. Routes are rarely it: every public/ file is a `pathnames` entry,
+    // repeated per i18n default locale (defaultLocale plus each domain's) and again in its
+    // percent-encoded form when its name needs encoding (pool-server/public-files.ts,
+    // buildPublicRoutingPathnames). 5,000 public files under basePath with three default
+    // locales measured ~825 KiB on their own, so "reduce the number of routes" sent operators
+    // after the wrong thing.
+    let pathnameCount: number | undefined;
+    let defaultLocaleCount = 0;
+    try {
+      const parsed = JSON.parse(routingManifestJson) as {
+        pathnames?: unknown;
+        i18n?: { defaultLocale?: unknown; domains?: { defaultLocale?: unknown }[] } | null;
+      };
+      if (Array.isArray(parsed.pathnames)) pathnameCount = parsed.pathnames.length;
+      defaultLocaleCount = extractDefaultLocales(parsed.i18n).length;
+    } catch {
+      // The size is the error; the breakdown is a hint.
+    }
     throw new Error(
       `Routing manifest is too large to embed in a ConfigMap: ${routingManifestBytes} bytes ` +
         `exceeds the ${MAX_CONFIGMAP_BYTES}-byte limit (~950 KiB, under the ~1 MiB ` +
-        `Kubernetes/etcd object size limit). Reduce the number of routes per manifest ` +
-        `or split the app across multiple releases.`,
+        `Kubernetes/etcd object size limit).` +
+        (pathnameCount !== undefined ? ` It lists ${pathnameCount} pathnames.` : "") +
+        ` Every public/ file is one of them, repeated once per i18n default locale` +
+        (defaultLocaleCount > 0 ? ` (${defaultLocaleCount} configured)` : "") +
+        ` and again percent-encoded when its name needs encoding, so a large public/ ` +
+        `directory is the usual cause: serve bulk assets from object storage or a CDN instead ` +
+        `of public/. Otherwise reduce the number of routes or split the app across releases.`,
     );
   }
 }

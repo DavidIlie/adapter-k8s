@@ -28,6 +28,8 @@ import {
   SHARP_RUNTIME_PACKAGES,
   resolveSharpDepDir,
   prerenderSiblingFiles,
+  blockingFallbackShellFiles,
+  appOutputCacheOwner,
 } from "../src/adapter.js";
 
 let tmpDir: string;
@@ -133,6 +135,16 @@ describe("stageFile", () => {
       expect(existsSync(path.join(tmpDir, ".k8s-adapter/output/pools/ssr/escaped.js"))).toBe(false);
     });
 
+    it("rejects an alias to a private file outside the workspace", async () => {
+      const src = write("other/.k8s-adapter/fixture.txt", "private fixture");
+      const app = path.join(tmpDir, "app");
+      mkdirSync(app);
+      symlinkSync(src, path.join(app, "alias.txt"));
+      await expect(stageFile(app, "alias.txt", "alias.txt", "ssr")).rejects.toThrow(
+        /Refusing to stage a private runtime file: alias.txt/,
+      );
+    });
+
     it("cannot overwrite a file in the repository, however many ../ segments", async () => {
       const victim = write("package.json", '{"real":true}');
       const evil = write("evil.json", '{"OVERWRITTEN":true}');
@@ -207,6 +219,52 @@ describe("prerenderSiblingFiles", () => {
     ).toEqual([".next/server/pages/blog/post.meta"]);
   });
 
+  it("returns the .meta sibling for Next 16.5 route-cache prerenders", () => {
+    // 16.5 writes prerenders under server/route-cache/<kind>/<sha256>/$<path> (G2).
+    const key = ".next/server/route-cache/APP_PAGE/0f3c/$/blog/post";
+    expect(prerenderSiblingFiles({ filePath: `${key}.html`, prerender: true })).toEqual([
+      `${key}.meta`,
+    ]);
+    // App Route handler prerenders keep their body as `.body` with the same sidecar.
+    const routeKey = ".next/server/route-cache/APP_ROUTE/9a1b/$/feed.xml";
+    expect(prerenderSiblingFiles({ filePath: `${routeKey}.body`, prerender: true })).toEqual([
+      `${routeKey}.meta`,
+    ]);
+    expect(prerenderSiblingFiles({ filePath: `${key}.rsc`, prerender: true })).toEqual([]);
+  });
+
+  it("returns .html and .meta siblings for segment-prefetch prerenders of blocking templates", () => {
+    // Blocking (`fallback: null`, `response: "empty"`) PPR templates omit `fallback.filePath` on
+    // the primary HTML PRERENDER output, so static-assets.json only carries their segment files.
+    // Next's `app-page-runtime` reads `<route>.html` + `<route>.meta` under `isFallback: true`
+    // whenever a concrete entry misses or expires under `partialPrefetching`; missing them makes
+    // runtime prerendering throw `NEXT_STATIC_GEN_BAILOUT` (500).
+    const key = ".next/server/route-cache/APP_PAGE/17749b9b/$/[locale]/lab/load";
+    expect(
+      prerenderSiblingFiles({
+        filePath: `${key}.segments/_tree.segment.rsc`,
+        prerender: true,
+      }),
+    ).toEqual([`${key}.html`, `${key}.meta`]);
+    expect(
+      prerenderSiblingFiles({
+        filePath:
+          ".next/server/app/[locale]/lab/load.segments/$d$locale/lab/load/__PAGE__.segment.rsc",
+        prerender: true,
+      }),
+    ).toEqual([
+      ".next/server/app/[locale]/lab/load.html",
+      ".next/server/app/[locale]/lab/load.meta",
+    ]);
+    // Non-prerender segment files or public files are ignored.
+    expect(
+      prerenderSiblingFiles({
+        filePath: `${key}.segments/_tree.segment.rsc`,
+        prerender: false,
+      }),
+    ).toEqual([]);
+  });
+
   it("returns nothing for non-prerenders, non-html assets, and public files", () => {
     expect(
       prerenderSiblingFiles({ filePath: ".next/server/app/index.html", prerender: false }),
@@ -215,6 +273,94 @@ describe("prerenderSiblingFiles", () => {
       prerenderSiblingFiles({ filePath: ".next/server/app/index.rsc", prerender: true }),
     ).toEqual([]);
     expect(prerenderSiblingFiles({ filePath: "public/logo.svg", prerender: true })).toEqual([]);
+  });
+});
+
+describe("blockingFallbackShellFiles", () => {
+  const sampleOutputs = {
+    appPages: [
+      {
+        id: "/[locale]/lab/load",
+        filePath: ".next/server/app/[locale]/lab/load/page.js",
+        pathname: "/[locale]/lab/load",
+        type: "APP_PAGE",
+        runtime: "nodejs",
+        sourcePage: "/[locale]/lab/load/page",
+      },
+    ] as any,
+    prerenders: [
+      // Blocking template — no fallback.filePath
+      {
+        id: "/[locale]/lab/load",
+        type: "PRERENDER",
+        pathname: "/docs/[locale]/lab/load",
+        parentOutputId: "/[locale]/lab/load",
+        config: { renderingMode: "PARTIALLY_STATIC" },
+      },
+      // Sibling .rsc and .segments entries are ignored
+      {
+        id: "/[locale]/lab/load.rsc",
+        type: "PRERENDER",
+        pathname: "/docs/[locale]/lab/load.rsc",
+        parentOutputId: "/[locale]/lab/load",
+        config: { renderingMode: "PARTIALLY_STATIC" },
+      },
+      // Concrete prerender already carries fallback.filePath — handled by staticManifest
+      {
+        id: "/en/lab/load",
+        type: "PRERENDER",
+        pathname: "/docs/en/lab/load",
+        parentOutputId: "/[locale]/lab/load",
+        fallback: { filePath: ".next/server/route-cache/APP_PAGE/HASH/$/en/lab/load.html" },
+        config: { renderingMode: "PARTIALLY_STATIC" },
+      },
+    ] as any,
+  };
+
+  it("emits only the route-cache .html/.meta pair when routeCacheKey resolves (Next 16.3.8+ / 16.5)", () => {
+    const routeCacheKey = (pathname: string, owner: { kind: string; sourceRoute: string }) =>
+      `/route-cache/${owner.kind}/HASH/$${pathname}`;
+    expect(
+      blockingFallbackShellFiles(sampleOutputs, ".next", { basePath: "/docs", routeCacheKey }),
+    ).toEqual([
+      ".next/server/route-cache/APP_PAGE/HASH/$/[locale]/lab/load.html",
+      ".next/server/route-cache/APP_PAGE/HASH/$/[locale]/lab/load.meta",
+    ]);
+  });
+
+  it("falls back to legacy server/app/.html/.meta when routeCacheKey is absent", () => {
+    expect(blockingFallbackShellFiles(sampleOutputs, ".next", { basePath: "/docs" })).toEqual([
+      ".next/server/app/[locale]/lab/load.html",
+      ".next/server/app/[locale]/lab/load.meta",
+    ]);
+  });
+});
+
+describe("appOutputCacheOwner", () => {
+  // Next's getResponseCacheOwner: App modules own their cache under the full module name, which
+  // the build output carries as sourcePage. The pool keys route-cache reads with it (review M3).
+  it("derives the owner of Node App Router outputs from sourcePage", () => {
+    expect(
+      appOutputCacheOwner({
+        type: "APP_PAGE",
+        runtime: "nodejs",
+        sourcePage: "/(shop)/posts/[id]/page",
+      }),
+    ).toEqual({ kind: "APP_PAGE", sourceRoute: "/(shop)/posts/[id]/page" });
+    expect(
+      appOutputCacheOwner({ type: "APP_ROUTE", runtime: "nodejs", sourcePage: "/feed/route" }),
+    ).toEqual({ kind: "APP_ROUTE", sourceRoute: "/feed/route" });
+  });
+
+  it("leaves Pages, edge and sourcePage-less outputs to the runtime lookup", () => {
+    // Pages own their cache under the route pathname, not sourcePage (`blog/[slug]`).
+    expect(
+      appOutputCacheOwner({ type: "PAGES", runtime: "nodejs", sourcePage: "blog/[slug]" }),
+    ).toBeUndefined();
+    expect(
+      appOutputCacheOwner({ type: "APP_PAGE", runtime: "edge", sourcePage: "/edge/page" }),
+    ).toBeUndefined();
+    expect(appOutputCacheOwner({ type: "APP_PAGE", runtime: "nodejs" })).toBeUndefined();
   });
 });
 

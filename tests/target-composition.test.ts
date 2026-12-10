@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { cacheInstanceName } from "../src/cli/provision-cache.js";
 import {
   compileTarget,
   defineClusterComponent,
@@ -915,6 +916,24 @@ describe("Kubernetes target composition", () => {
     ).toThrow(/cannot target HTTPRoute "edge-system\/custom-app-route".*namespace-local/i);
   });
 
+  it("leaves ClientTrafficPolicy to the owner of a same-namespace shared Gateway", () => {
+    const compiled = compileTarget(
+      defineTarget({
+        cluster: kubernetesCluster(),
+        exposure: httpRouteExposure({
+          className: "eg",
+          hosts,
+          parentRefs: [{ name: "shared-edge" }],
+        }),
+        routing: envoyNativeRouting(),
+      }),
+      context(),
+    );
+    expect(compiled.plan.operations.resources.objects.map((object) => object.kind)).not.toContain(
+      "ClientTrafficPolicy",
+    );
+  });
+
   it("attaches an HTTPRoute to existing shared Gateways via verbatim parentRefs", () => {
     const compiled = compileTarget(
       defineTarget({
@@ -1506,6 +1525,26 @@ describe("Kubernetes target composition", () => {
     ).not.toContainEqual(expect.objectContaining({ resource: "healthcheckpolicies" }));
   });
 
+  it("takes Artifact Registry coordinates from the registry host and repository", () => {
+    const compiled = compileTarget(
+      defineTarget({
+        cluster: gkeCluster({ projectId: "cluster-project", region: "us-central1" }),
+        exposure: manualExposure({ hosts }),
+      }),
+      context({ imageRegistry: "europe-docker.pkg.dev/registry-project/apps" }),
+    );
+    expect(compiled.plan.target.registry.digestLookup).toEqual({
+      kind: "gcp-artifact-registry",
+      projectId: "registry-project",
+    });
+    expect(compiled.plan.operations.diagnostics).toContainEqual({
+      kind: "gcp-artifact-registry",
+      projectId: "registry-project",
+      region: "europe",
+      repository: "apps",
+    });
+  });
+
   it("compiles an enabled cache without a URL into managed Memorystore on gkeCluster", () => {
     const compiled = compileTarget(
       defineTarget({
@@ -1528,7 +1567,7 @@ describe("Kubernetes target composition", () => {
       kind: "gcp-memorystore",
       projectId: "sample-project",
       region: "europe-west1",
-      name: "test-app-cache",
+      name: cacheInstanceName("test-app", context().namespace),
       network: "default",
       sizeGb: 5,
       tier: "STANDARD_HA",
@@ -1538,7 +1577,7 @@ describe("Kubernetes target composition", () => {
       kind: "gcp-memorystore",
       projectId: "sample-project",
       region: "europe-west1",
-      name: "test-app-cache",
+      name: cacheInstanceName("test-app", context().namespace),
     });
   });
 
@@ -2276,5 +2315,36 @@ describe("legacy provider translation", () => {
         provider: { traefik: {} },
       } as unknown as K8sAdapterConfig),
     ).toThrow(/unknown legacy provider/i);
+  });
+
+  it("merges partial kubernetesCluster({ network }) overrides with defaults", () => {
+    const target = defineTarget({
+      cluster: kubernetesCluster({
+        network: {
+          nodeCidrs: { kind: "static", cidrs: ["10.0.0.0/16"] },
+        },
+      }),
+      exposure: manualExposure({ hosts }),
+    });
+    const compiled = compileTarget(target, context());
+    expect(compiled.plan.operations.network).toEqual({
+      podCidrs: { kind: "kubernetes-node-pod-cidrs" },
+      nodeCidrs: { kind: "static", cidrs: ["10.0.0.0/16"] },
+      missingSourcePolicy: "fail",
+    });
+
+    const podOnly = defineTarget({
+      cluster: kubernetesCluster({
+        network: {
+          podCidrs: { kind: "static", cidrs: ["10.244.0.0/16"] },
+        },
+      }),
+      exposure: manualExposure({ hosts }),
+    });
+    expect(compileTarget(podOnly, context()).plan.operations.network).toEqual({
+      podCidrs: { kind: "static", cidrs: ["10.244.0.0/16"] },
+      nodeCidrs: { kind: "kubernetes-node-addresses", addressTypes: ["InternalIP"] },
+      missingSourcePolicy: "fail",
+    });
   });
 });

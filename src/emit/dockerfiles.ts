@@ -1,8 +1,25 @@
 // src/emit/dockerfiles.ts
 import { DEFAULT_TARGET_PLATFORM, targetNodeCpu, type TargetPlatform } from "../target-platform.js";
 
-// Node 24 is the tested runtime and required image: scoped regexp modifiers preserve Next's
-// split custom-route/filesystem-route case policy across @next/routing's single global flag.
+import {
+  assertSafeBaseImage,
+  assertSafeBuildId,
+  assertSafePoolName,
+  assertSafeSystemPackageName,
+} from "./templates/utils.js";
+
+// Node 24 (>= 24.12.0) is the tested and required serving runtime: generated custom-route regexes
+// use scoped `(?i:...)` modifiers (SyntaxError on Node <= 22) to preserve Next's split
+// custom/filesystem case policy across `@next/routing`'s single global flag, and Node 24 < 24.12.0
+// has a V8 regexp interpreter bug where the first interpreted run of `(?i:...)` can miss
+// case-insensitive matches.
+//
+// Deliberately track the floating `node:24-slim` tag instead of pinning an exact patch release:
+// every official Node 24 image published since Dec 2025 (>= 24.12.0) includes the V8 fix, while
+// an exact patch tag freezes Node security patches (e.g. 24.22.1 / 24.22.3). Both serving
+// runtimes enforce `assertSupportedNodeVersion` + `probeScopedCaseInsensitiveRegex` at boot so a
+// stale local cache, registry mirror, or old `ADAPTER_K8S_NODE_BASE_DIGEST` pin (< 24.12.0) fails
+// closed before readiness.
 export const DEFAULT_EMITTED_NODE_VERSION = "24";
 
 /**
@@ -12,15 +29,20 @@ export const DEFAULT_EMITTED_NODE_VERSION = "24";
  * moves on every upstream patch release, and compromise of that tag is code execution inside
  * every pool and the routing service.
  *
- * NOT defaulted to a pinned value on purpose: a digest baked into this repo would go stale the
- * moment upstream publishes a security patch, and an adapter that pins its users to an
+ * NOT defaulted to a pinned value on purpose: a digest or patch tag baked into this repo would go
+ * stale the moment upstream publishes a security patch, and an adapter that pins its users to an
  * unpatched base is worse than one that tracks the tag. This is the seam for a deployer who
- * wants reproducibility (set ADAPTER_K8S_NODE_BASE_DIGEST in CI and update it deliberately);
- * the honest default is to track the tag and rely on `imagePullPolicy` plus rebuilds.
+ * wants reproducibility (set ADAPTER_K8S_NODE_BASE_DIGEST in CI to a Node >= 24.12.0 digest and
+ * update it deliberately); the honest default is to track `node:24-slim` and rely on
+ * `imagePullPolicy`, rebuilds, and the boot-time `(?i:...)` self-test.
  */
 export const NODE_BASE_DIGEST_ENV = "ADAPTER_K8S_NODE_BASE_DIGEST";
 
-function baseImageRef(): string {
+export function resolveBaseImageRef(baseImage?: string): string {
+  if (baseImage !== undefined) {
+    assertSafeBaseImage(baseImage);
+    return baseImage;
+  }
   const digest = process.env[NODE_BASE_DIGEST_ENV];
   if (!digest) return `node:${DEFAULT_EMITTED_NODE_VERSION}-slim`;
   if (!/^sha256:[a-f0-9]{64}$/.test(digest)) {
@@ -30,6 +52,24 @@ function baseImageRef(): string {
     );
   }
   return `node:${DEFAULT_EMITTED_NODE_VERSION}-slim@${digest}`;
+}
+
+/**
+ * Cached OS-package install layer placed BEFORE `COPY` and BEFORE `USER node`, so BuildKit
+ * reuses the layer across application code rebuilds whenever the required package set is
+ * unchanged. Every package name is validated at the point of consumption (AGENTS.md).
+ */
+function systemPackagesInstallStep(systemPackages?: readonly string[]): string {
+  if (!systemPackages || systemPackages.length === 0) return "";
+  const unique = new Set<string>();
+  for (const pkg of systemPackages) {
+    assertSafeSystemPackageName(pkg);
+    unique.add(pkg);
+  }
+  const sorted = [...unique].sort();
+  return `RUN apt-get update && apt-get install -y --no-install-recommends ${sorted.join(" ")} \\
+ && rm -rf /var/lib/apt/lists/*
+`;
 }
 
 // installSharpVersion lands inside a Dockerfile RUN instruction — validate at the
@@ -83,6 +123,8 @@ export function generateDockerfile({
   buildId,
   installSharpVersion,
   middleCache = false,
+  baseImage,
+  systemPackages,
 }: {
   containerStrategy: "shared-image" | "traced-assets";
   targetPlatform?: TargetPlatform;
@@ -95,14 +137,18 @@ export function generateDockerfile({
    */
   installSharpVersion?: string;
   middleCache?: boolean;
+  baseImage?: string;
+  systemPackages?: readonly string[];
 }): string {
+  assertSafeBuildId(buildId);
   // `=== undefined` (not falsy): an EMPTY version string must reach the validator, which
   // rejects it, rather than silently skipping the install step.
   const sharpInstall =
     installSharpVersion === undefined ? "" : sharpInstallStep(installSharpVersion, targetPlatform);
-  return `${middleCacheBuild(".", middleCache)}FROM ${baseImageRef()}
+  const aptInstall = systemPackagesInstallStep(systemPackages);
+  return `${middleCacheBuild(".", middleCache)}FROM ${resolveBaseImageRef(baseImage)}
 ${middleCacheCopy(middleCache)}WORKDIR /app
-COPY --chown=node:node . .
+${aptInstall}COPY --chown=node:node . .
 ${sharpInstall}ENV NODE_ENV=production
 ENV NEXT_BUILD_ID=${buildId}
 ENV CONFIG_DIR=/app/config
@@ -118,6 +164,9 @@ export function generatePoolDockerfile({
   buildId,
   installSharpVersion,
   middleCache = false,
+  layered = false,
+  baseImage,
+  systemPackages,
 }: {
   poolName: string;
   targetPlatform?: TargetPlatform;
@@ -131,15 +180,41 @@ export function generatePoolDockerfile({
    */
   installSharpVersion?: string;
   middleCache?: boolean;
+  /**
+   * True when the standalone pool context was partitioned into `dependencies/`, `content/`,
+   * and `fetch-cache/` (single-pool `layered-pool-v1` builds) so code-only edits preserve
+   * the cached dependency layer and optional sharp install layer.
+   */
+  layered?: boolean;
+  baseImage?: string;
+  systemPackages?: readonly string[];
 }): string {
+  assertSafeBuildId(buildId);
+  assertSafePoolName(poolName);
   // `=== undefined` (not falsy): an EMPTY version string must reach the validator, which
   // rejects it, rather than silently skipping the install step.
   const sharpInstall =
     installSharpVersion === undefined ? "" : sharpInstallStep(installSharpVersion, targetPlatform);
-  // context/ is prepared by the adapter with exactly what's needed.
-  return `${middleCacheBuild("context", middleCache)}FROM ${baseImageRef()}
+  const aptInstall = systemPackagesInstallStep(systemPackages);
+  if (layered) {
+    return `${middleCacheBuild("content", middleCache)}FROM ${resolveBaseImageRef(baseImage)}
 ${middleCacheCopy(middleCache)}WORKDIR /app
-COPY --chown=node:node context/ .
+${aptInstall}COPY --chown=node:node dependencies/ .
+${sharpInstall}COPY --chown=node:node content/ .
+${/* keep fetch-cache last so rebuilds reuse dependency and content layers */ ""}COPY --chown=node:node fetch-cache/ .
+ENV NODE_ENV=production
+ENV POOL_NAME=${poolName}
+ENV NEXT_BUILD_ID=${buildId}
+ENV CONFIG_DIR=/app/config
+EXPOSE 3000
+USER node
+CMD ["node", "pool-server.cjs"]
+`;
+  }
+  // context/ is prepared by the adapter with exactly what's needed.
+  return `${middleCacheBuild("context", middleCache)}FROM ${resolveBaseImageRef(baseImage)}
+${middleCacheCopy(middleCache)}WORKDIR /app
+${aptInstall}COPY --chown=node:node context/ .
 ${sharpInstall}ENV NODE_ENV=production
 ENV POOL_NAME=${poolName}
 ENV NEXT_BUILD_ID=${buildId}
@@ -156,19 +231,25 @@ export function generatePoolBaseDockerfile({
   buildId,
   installSharpVersion,
   middleCache = false,
+  baseImage,
+  systemPackages,
 }: {
   targetPlatform?: TargetPlatform;
   buildId: string;
   installSharpVersion?: string;
   middleCache?: boolean;
+  baseImage?: string;
+  systemPackages?: readonly string[];
 }): string {
+  assertSafeBuildId(buildId);
   const sharpInstall =
     installSharpVersion === undefined ? "" : sharpInstallStep(installSharpVersion, targetPlatform);
-  return `${middleCacheBuild("content", middleCache)}FROM ${baseImageRef()}
+  const aptInstall = systemPackagesInstallStep(systemPackages);
+  return `${middleCacheBuild("content", middleCache)}FROM ${resolveBaseImageRef(baseImage)}
 ${middleCacheCopy(middleCache)}WORKDIR /app
-COPY --chown=node:node dependencies/ .
+${aptInstall}COPY --chown=node:node dependencies/ .
 ${sharpInstall}COPY --chown=node:node content/ .
-COPY --chown=node:node fetch-cache/ .
+${/* keep fetch-cache last so rebuilds reuse dependency and content layers */ ""}COPY --chown=node:node fetch-cache/ .
 ENV NODE_ENV=production
 ENV NEXT_BUILD_ID=${buildId}
 ENV CONFIG_DIR=/app/config
@@ -186,6 +267,8 @@ export function generateLayeredPoolDockerfile({
   poolName: string;
   buildId: string;
 }): string {
+  assertSafeBuildId(buildId);
+  assertSafePoolName(poolName);
   return `ARG POOL_BASE_IMAGE=localhost/adapter-k8s-pool-base-required--update-cli:latest
 FROM \${POOL_BASE_IMAGE}
 COPY --chown=node:node context/ .
@@ -198,7 +281,22 @@ CMD ["node", "pool-server.cjs"]
 `;
 }
 
-export function generateRoutingServiceDockerfile({ buildId }: { buildId: string }): string {
+export function generateRoutingServiceDockerfile({
+  buildId,
+  baseImage,
+  systemPackages,
+}: {
+  buildId: string;
+  baseImage?: string;
+  systemPackages?: readonly string[];
+}): string {
+  assertSafeBuildId(buildId);
+  const extras = new Set<string>();
+  for (const pkg of systemPackages ?? []) {
+    assertSafeSystemPackageName(pkg);
+    if (pkg !== "openssl") extras.add(pkg);
+  }
+  const pkgList = ["openssl", ...[...extras].sort()].join(" ");
   // GCP ext_proc callouts reach the routing service over HTTP/2 *with TLS* (a plaintext
   // gRPC health check still passes, which is why an h2c server looks healthy but the
   // callout silently fails). The cert is NOT baked into the image: the routing service
@@ -207,9 +305,9 @@ export function generateRoutingServiceDockerfile({ buildId }: { buildId: string 
   // spec backs with an emptyDir (the root filesystem is read-only). openssl is kept
   // installed for that runtime generation. The Deployment supplies the TLS file paths for
   // TLS transport; h2c deployments omit them.
-  return `FROM ${baseImageRef()}
+  return `FROM ${resolveBaseImageRef(baseImage)}
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends openssl \\
+RUN apt-get update && apt-get install -y --no-install-recommends ${pkgList} \\
  && rm -rf /var/lib/apt/lists/*
 COPY --chown=node:node context/ .
 ENV NODE_ENV=production

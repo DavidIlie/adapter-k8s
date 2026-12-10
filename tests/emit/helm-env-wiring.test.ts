@@ -64,7 +64,7 @@ describe("adapter config env reaches the rendered chart", () => {
   it("puts a shared env value into EVERY pool's deployment", () => {
     const files = render({ env: { API_URL: "https://api.example.com" } });
     for (const pool of ["ssr", "api"]) {
-      expect(files[`templates/${pool}-deployment.yaml`]).toContain("- name: API_URL");
+      expect(files[`templates/${pool}-deployment.yaml`]).toContain('- name: "API_URL"');
     }
   });
 

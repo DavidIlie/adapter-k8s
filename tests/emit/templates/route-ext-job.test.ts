@@ -31,6 +31,17 @@ const MINIMAL_CHAIN_JSON = JSON.stringify(
 );
 
 describe("renderRouteExtUpdateJob", () => {
+  it("rejects a malformed document digest before it reaches the Job script", () => {
+    expect(() =>
+      renderRouteExtUpdateJob({
+        releaseName: "my-app",
+        projectId: "my-project",
+        buildId: "abc123",
+        documentDigest: "not-a-digest",
+      }),
+    ).toThrow(/Invalid Traffic Extension document digest/);
+  });
+
   it("renders plan-selected extension and frontend address names", () => {
     const yaml = renderRouteExtUpdateJob({
       releaseName: "my-app",
@@ -128,14 +139,14 @@ describe("renderRouteExtUpdateJob", () => {
     expect(yaml).toMatch(/google-cloud-cli@sha256:[0-9a-f]{64}/);
   });
 
-  it("ships the hardened job/pod posture (ttl, non-root, read-only FS, gcloud config home)", () => {
+  it("ships the hardened job/pod posture (non-root, read-only FS, gcloud config home)", () => {
     const yaml = renderRouteExtUpdateJob({
       releaseName: "my-app",
       projectId: "my-project",
       buildId: "abc123",
     });
-    // Finished Jobs are swept after an hour.
-    expect(yaml).toContain("ttlSecondsAfterFinished: 3600");
+    // GitOps retains the completed Job so the reconciler cannot re-run it.
+    expect(yaml).not.toContain("ttlSecondsAfterFinished:");
     // Pod runs as nobody (65534) with seccomp.
     expect(yaml).toContain("runAsNonRoot: true");
     expect(yaml).toContain("runAsUser: 65534");

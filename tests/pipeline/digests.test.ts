@@ -39,7 +39,12 @@ describe("resolveRegistryDigestAny (S28: works on ECR/ACR/Harbor, not just Artif
       cmd === "skopeo"
         ? {
             exitCode: 0,
-            stdout: JSON.stringify({ Digest: SHA, Os: "linux", Architecture: "amd64" }),
+            stdout: JSON.stringify({
+              Digest: SHA,
+              Os: "linux",
+              Architecture: "amd64",
+              Variant: "",
+            }),
             stderr: "",
           }
         : { exitCode: 127, stdout: "", stderr: "not found" }) as never);
@@ -98,7 +103,12 @@ describe("resolveRegistryDigestAny (S28: works on ECR/ACR/Harbor, not just Artif
             exitCode: 0,
             stdout: JSON.stringify([
               { Descriptor: { digest: SHA, platform: { os: "linux", architecture: "amd64" } } },
-              { Descriptor: { digest: ARM, platform: { os: "linux", architecture: "arm64" } } },
+              {
+                Descriptor: {
+                  digest: ARM,
+                  platform: { os: "linux", architecture: "arm64", variant: "v8" },
+                },
+              },
             ]),
             stderr: "",
           }

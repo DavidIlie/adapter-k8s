@@ -1,8 +1,10 @@
 // src/emit/templates/network-policy.ts
 import {
+  ADAPTER_RELEASE_LABEL,
   assertSafeCidr,
   assertSafePoolName,
   assertSafeReleaseName,
+  renderKeepAtBirthAnnotations,
   sanitizeK8sName,
 } from "./utils.js";
 import { GKE_GFE_PROXY_CIDRS, GKE_HEALTH_CHECK_PROBE_CIDRS } from "../../target/ingress-sources.js";
@@ -131,7 +133,7 @@ import { GKE_GFE_PROXY_CIDRS, GKE_HEALTH_CHECK_PROBE_CIDRS } from "../../target/
 // subject to ingress policy, so an LB-only allowlist leaves every pod permanently
 // unready (Dataplane V2/Cilium exempts the local host, but we do not want the emitted
 // policy to depend on which dataplane is in play). Failing at render time is strictly
-// better than discovering it at rollout: blue/green only cuts over after /healthz
+// better than discovering it at rollout: blue/green only cuts over after /readyz
 // verification (invariant 3), so the mistake would cost a deploy rather than an outage,
 // but it should cost neither.
 //
@@ -190,6 +192,7 @@ export function renderNetworkPolicies({
   releaseName,
   poolNames,
   ingressSources,
+  emitRoutingPolicy = true,
 }: {
   releaseName: string;
   poolNames: string[];
@@ -214,6 +217,12 @@ export function renderNetworkPolicies({
     cidrs: readonly string[];
     podSelectors: ReadonlyArray<{ namespace?: string; labels: Record<string, string> }>;
   };
+  /**
+   * Emit the `<release>-routing-service` NetworkPolicy. Set to false when the chart has no
+   * ext_proc routing tier (for example `portableRouting()`), where no pod matches
+   * `app.kubernetes.io/component: routing-service`.
+   */
+  emitRoutingPolicy?: boolean;
 }): string {
   assertSafeReleaseName(releaseName);
   // N61. Pool names reach LABEL VALUES and label SELECTORS below; they are quoted at every
@@ -315,7 +324,7 @@ ${strictIngressFrom}
 kind: NetworkPolicy
 metadata:
   name: ${releaseName}-routing-service
-  labels:
+${renderKeepAtBirthAnnotations("  ")}  labels:
     app.kubernetes.io/name: "${releaseName}"
     app.kubernetes.io/component: routing-service
 spec:
@@ -355,6 +364,18 @@ ${broadFrom}
     )
     .join("\n");
 
+  // Older pool Deployments can remain live through cutover and rollback after a
+  // topology change. Their app/version labels survive removal from poolNames.
+  const retainedSiblingSelector = `        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: "${releaseName}"
+            matchExpressions:
+              - key: app.kubernetes.io/version
+                operator: Exists
+              - key: app.kubernetes.io/component
+                operator: NotIn
+                values: ["routing-service"]`;
+
   // Pools serve the data path and the kubelet probe on the SAME port (3000), so the
   // strict posture cannot separate them by port the way the routing tier can.
   const poolPolicies = poolNames.map(
@@ -365,7 +386,8 @@ metadata:
   # resource name built by bare concatenation, so a composed name past the 63-char cap (or
   # one needing a trailing-hyphen strip) produced a name the API server rejects.
   name: ${sanitizeK8sName(`${releaseName}-${poolName}`)}
-  labels:
+${renderKeepAtBirthAnnotations("  ")}  labels:
+    ${ADAPTER_RELEASE_LABEL}: "${releaseName}"
     app.kubernetes.io/name: "${releaseName}"
     # N61: QUOTED — see the label comment in deployment.ts.
     app.kubernetes.io/component: "${poolName}"
@@ -385,6 +407,7 @@ ${nodeFrom}
 ${broadFrom}
 {{- end }}
 ${siblingPoolSelectors}
+${retainedSiblingSelector}
       ports:
         - protocol: TCP
           port: 3000`,
@@ -393,11 +416,12 @@ ${siblingPoolSelectors}
   // The strict posture needs no pod CIDR at all (it never names the pod range), so it
   // also renders when discovery produced nothing — an operator who opted into strict
   // gets isolation even alongside --allow-no-network-policy.
+  const policies = emitRoutingPolicy ? [routingPolicy, ...poolPolicies] : poolPolicies;
   return `{{- if or .Values.global.networkPolicy.podCidrs .Values.global.networkPolicy.strict }}
 {{- if and .Values.global.networkPolicy.strict (not .Values.global.networkPolicy.nodeCidrs) }}
 {{- fail "global.networkPolicy.strict requires global.networkPolicy.nodeCidrs: kubelet liveness/readiness probes come from the NODE ip, which the Google load-balancer ranges do not cover, and with Calico a strict allowlist without it leaves every pod unready. Set it to the cluster subnet range(s), e.g. --set 'global.networkPolicy.nodeCidrs={10.128.0.0/20}' (gcloud compute networks subnets describe SUBNET --region REGION --format='value(ipCidrRange)')." }}
 {{- end }}
-${[routingPolicy, ...poolPolicies].join("\n---\n")}
+${policies.join("\n---\n")}
 {{- end }}
 `;
 }

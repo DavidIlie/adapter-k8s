@@ -6,16 +6,25 @@
 // never a cluster. Imperative deploy consumes them unchanged.
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, rmSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, realpathSync, rmSync } from "node:fs";
 import type { GcloudCommand } from "../cli/init.js";
 import type { RegistryAuthentication } from "../composition-plan/index.js";
-import { assertSafePoolName as assertSafePoolNameCharset } from "../emit/templates/utils.js";
+import {
+  assertSafeImageRepository,
+  assertSafePoolName as assertSafePoolNameCharset,
+} from "../emit/templates/utils.js";
 import { parseTargetPlatform, targetPlatform, type TargetPlatform } from "../target-platform.js";
 import {
+  LAYERED_POOL_IMAGE_LAYOUT,
   parsePoolImageLayout,
   SHARED_POOL_IMAGE_LAYOUT,
   type PoolImageLayout,
 } from "../pool-image-layout.js";
+import {
+  assertDisjointImageRepositories,
+  deriveImageRepositories,
+  type ImageRepositoriesMetadata,
+} from "../image-repositories.js";
 
 export interface DockerCommandOptions {
   pools: string[];
@@ -24,6 +33,14 @@ export interface DockerCommandOptions {
   outputDir: string;
   containerStrategy: "traced-assets" | "shared-image";
   poolImageLayout?: PoolImageLayout;
+  /** Release name used to derive default per-app image repositories (`<release>-<pool>`). */
+  releaseName?: string;
+  /** Explicit pre-resolved image repository names (typically from `build-metadata.json`). */
+  imageRepositories?: ImageRepositoriesMetadata;
+  /** Explicit repository prefix override (mirrors `config.image.repositoryPrefix`). */
+  repositoryPrefix?: string;
+  /** Explicit routing-service repository override (mirrors `config.image.routingServiceRepository`). */
+  routingServiceRepository?: string;
   /**
    * S24: which container CLI to shell out to. Defaults to docker for compatibility; the
    * deploy resolves the real one via resolveContainerCli(). Every verb used here — build,
@@ -62,6 +79,7 @@ export function refreshFetchCacheStaging(
   outputDir: string,
   metadata: {
     distDir?: unknown;
+    fetchCacheSource?: unknown;
     pools: string[];
     containerStrategy: string;
     poolImageLayout?: unknown;
@@ -79,10 +97,12 @@ export function refreshFetchCacheStaging(
     );
   }
   const poolImageLayout = parsePoolImageLayout(metadata.poolImageLayout);
-  if (poolImageLayout === SHARED_POOL_IMAGE_LAYOUT) {
-    // An older CLI does not understand the layout: it refreshes every pool delta, then the
-    // sentinel FROM fails. A retry with this CLI must remove those seeds because the child
-    // COPY overlays its parent and would otherwise shadow every later base refresh.
+  if (
+    poolImageLayout === SHARED_POOL_IMAGE_LAYOUT ||
+    poolImageLayout === LAYERED_POOL_IMAGE_LAYOUT
+  ) {
+    // An older CLI does not understand layered layouts and writes into `context/`. Remove any
+    // stale seed there so retries with this CLI never leave an unreferenced copy behind.
     for (const pool of metadata.pools) {
       rmSync(path.join(outputDir, "pools", pool, "context", ".k8s-adapter", "fetch-cache-seed"), {
         recursive: true,
@@ -90,7 +110,40 @@ export function refreshFetchCacheStaging(
       });
     }
   }
-  const src = path.join(projectDir, distDirRel, "cache", "fetch-cache");
+  let sourceDist = path.join(projectDir, distDirRel);
+  if (metadata.fetchCacheSource !== undefined) {
+    const source = metadata.fetchCacheSource as { workspace?: unknown; dist?: unknown } | null;
+    if (
+      typeof source?.workspace !== "string" ||
+      !/^\.\.(?:[\\/]\.\.)*$/.test(source.workspace) ||
+      typeof source.dist !== "string" ||
+      !source.dist ||
+      path.isAbsolute(source.dist) ||
+      path.normalize(source.dist) === "." ||
+      source.dist.split(/[\\/]/).includes("..")
+    ) {
+      throw new Error("Invalid workspace fetch-cache source in build metadata.");
+    }
+    const project = realpathSync.native(projectDir);
+    const workspace = path.resolve(project, source.workspace);
+    if (workspace === path.parse(workspace).root) {
+      throw new Error("Workspace fetch-cache source cannot use the filesystem root.");
+    }
+    sourceDist = path.join(workspace, source.dist);
+    if (existsSync(sourceDist)) {
+      sourceDist = realpathSync.native(sourceDist);
+      if (
+        !sourceDist.startsWith(workspace + path.sep) ||
+        project === sourceDist ||
+        project.startsWith(sourceDist + path.sep)
+      ) {
+        throw new Error(
+          "Workspace fetch-cache source must be inside the workspace and separate from the project.",
+        );
+      }
+    }
+  }
+  const src = path.join(sourceDist, "cache", "fetch-cache");
   // Observable either way (M1 spirit): the silent-return variant of this function cost a
   // debugging round — an image shipped without the files and nothing said which of the two
   // silent paths (no source vs no re-stage) was taken.
@@ -98,12 +151,17 @@ export function refreshFetchCacheStaging(
     console.log(`    (no build fetch-cache at ${src} — nothing to re-stage)`);
     return;
   }
+  if (metadata.fetchCacheSource && !realpathSync.native(src).startsWith(sourceDist + path.sep)) {
+    throw new Error("Workspace fetch-cache directory resolves outside its build directory.");
+  }
   const contexts =
     metadata.containerStrategy === "shared-image"
       ? [path.join(outputDir, "shared-context")]
       : poolImageLayout === SHARED_POOL_IMAGE_LAYOUT
         ? [path.join(outputDir, "pool-base", "fetch-cache")]
-        : metadata.pools.map((pool) => path.join(outputDir, "pools", pool, "context"));
+        : poolImageLayout === LAYERED_POOL_IMAGE_LAYOUT
+          ? metadata.pools.map((pool) => path.join(outputDir, "pools", pool, "fetch-cache"))
+          : metadata.pools.map((pool) => path.join(outputDir, "pools", pool, "context"));
   for (const context of contexts) {
     // A context can legitimately be absent (ADAPTER_K8S_SKIP_STAGING builds have no
     // contexts, and those deploys never reach the docker step anyway).
@@ -113,7 +171,7 @@ export function refreshFetchCacheStaging(
     // (pool-server/fetch-cache-seed.ts).
     const dest = path.join(context, ".k8s-adapter", "fetch-cache-seed");
     rmSync(dest, { recursive: true, force: true });
-    cpSync(src, dest, { recursive: true, dereference: true });
+    cpSync(src, dest, { recursive: true, filter: (file) => !lstatSync(file).isSymbolicLink() });
     console.log(`    Re-staged build fetch-cache into ${path.relative(projectDir, context)}`);
   }
 }
@@ -165,8 +223,37 @@ export function buildDockerCommands(options: DockerCommandOptions): GcloudComman
     });
   }
 
+  const imageRepos =
+    options.imageRepositories ??
+    deriveImageRepositories({
+      releaseName: options.releaseName,
+      pools,
+      containerStrategy,
+      repositoryPrefix: options.repositoryPrefix,
+      routingServiceRepository: options.routingServiceRepository,
+    });
+  // Validate explicit imageRepositories maps at the point of Docker argv composition too:
+  // a caller passing an explicit map directly must not inject unsafe names or collide repos.
+  if (options.imageRepositories !== undefined) {
+    if (containerStrategy === "shared-image") {
+      assertSafeImageRepository(imageRepos.shared, "imageRepositories.shared");
+    } else {
+      for (const pool of pools) {
+        assertSafeImageRepository(imageRepos.pools[pool], `imageRepositories.pools.${pool}`);
+      }
+    }
+    if (options.includeRoutingService !== false) {
+      assertSafeImageRepository(imageRepos.routingService, "imageRepositories.routingService");
+    }
+    assertDisjointImageRepositories(imageRepos, {
+      containerStrategy,
+      pools,
+      includeRoutingService: options.includeRoutingService !== false,
+    });
+  }
+
   if (containerStrategy === "shared-image") {
-    const tag = `${registry}/nextjs-app:${buildId}`;
+    const tag = `${registry}/${imageRepos.shared}:${buildId}`;
     commands.push({
       description: `Build shared image`,
       command: cli,
@@ -197,7 +284,7 @@ export function buildDockerCommands(options: DockerCommandOptions): GcloudComman
       });
     }
     for (const pool of pools) {
-      const tag = `${registry}/nextjs-app-${pool}:${buildId}`;
+      const tag = `${registry}/${imageRepos.pools[pool]!}:${buildId}`;
       commands.push({
         description: `Build ${pool} image`,
         command: cli,
@@ -219,7 +306,7 @@ export function buildDockerCommands(options: DockerCommandOptions): GcloudComman
   }
 
   if (options.includeRoutingService !== false) {
-    const routingTag = `${registry}/routing-service:${buildId}`;
+    const routingTag = `${registry}/${imageRepos.routingService}:${buildId}`;
     commands.push({
       description: "Build routing service image",
       command: cli,

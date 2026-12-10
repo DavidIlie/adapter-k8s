@@ -11,7 +11,15 @@ import {
   buildDockerCommands,
   refreshFetchCacheStaging,
 } from "../../src/pipeline/images.js";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  existsSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -32,6 +40,32 @@ describe("refreshFetchCacheStaging", () => {
     mkdirSync(path.dirname(abs), { recursive: true });
     writeFileSync(abs, content);
   };
+
+  it("refreshes from the sibling build after the relocated snapshot was taken", () => {
+    const workspace = projectDir;
+    try {
+      write("build/cache/fetch-cache/late", "late write");
+      projectDir = path.join(workspace, "App");
+      write(".k8s-adapter/relocated-next-dist/cache/fetch-cache/stale");
+      const alias = path.join(workspace, "app");
+      if (!existsSync(alias)) symlinkSync(projectDir, alias);
+      symlinkSync("build", path.join(workspace, "build-link"));
+      const output = path.join(projectDir, ".k8s-adapter/output");
+      const seed = "pools/ssr/context/.k8s-adapter/fetch-cache-seed";
+      write(`.k8s-adapter/output/${seed}/stale`);
+      refreshFetchCacheStaging(alias, output, {
+        distDir: ".k8s-adapter/relocated-next-dist",
+        fetchCacheSource: { workspace: "..", dist: "build-link" },
+        pools: ["ssr"],
+        containerStrategy: "traced-assets",
+      });
+      expect(readFileSync(path.join(output, seed, "late"), "utf8")).toBe("late write");
+      expect(existsSync(path.join(output, seed, "stale"))).toBe(false);
+    } finally {
+      projectDir = workspace;
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
 
   it("copies the build fetch-cache into every pool context (traced-assets)", () => {
     write(".next/cache/fetch-cache/abc123", "entry-bytes");
@@ -120,6 +154,42 @@ describe("refreshFetchCacheStaging", () => {
     }
   });
 
+  it("copies into each pool's fetch-cache layer for layered-pool-v1 and clears stale context seeds", () => {
+    write(".next/cache/fetch-cache/abc123", "entry-bytes");
+    mkdirSync(path.join(projectDir, ".k8s-adapter/output/pools/app/fetch-cache"), {
+      recursive: true,
+    });
+    write(
+      ".k8s-adapter/output/pools/app/context/.k8s-adapter/fetch-cache-seed/stale",
+      "old-cli seed",
+    );
+
+    refreshFetchCacheStaging(projectDir, path.join(projectDir, ".k8s-adapter/output"), {
+      distDir: ".next",
+      pools: ["app"],
+      containerStrategy: "traced-assets",
+      poolImageLayout: "layered-pool-v1",
+    });
+
+    expect(
+      readFileSync(
+        path.join(
+          projectDir,
+          ".k8s-adapter/output/pools/app/fetch-cache/.k8s-adapter/fetch-cache-seed/abc123",
+        ),
+        "utf8",
+      ),
+    ).toBe("entry-bytes");
+    expect(
+      existsSync(
+        path.join(
+          projectDir,
+          ".k8s-adapter/output/pools/app/context/.k8s-adapter/fetch-cache-seed",
+        ),
+      ),
+    ).toBe(false);
+  });
+
   it("no-ops when the build produced no fetch-cache, and skips absent contexts", () => {
     write(".k8s-adapter/output/pools/ssr/context/pool-server.cjs");
     refreshFetchCacheStaging(projectDir, path.join(projectDir, ".k8s-adapter/output"), {
@@ -185,9 +255,9 @@ describe("buildDockerCommands", () => {
     expect(commands[0]!.description).toContain("Docker authentication");
     expect(commands[1]!.args).toContain("build");
     expect(commands[1]!.args).toContain(".k8s-adapter/output/pools/ssr");
-    expect(commands[1]!.args).toContain(`${registry}/nextjs-app-ssr:abc123`);
+    expect(commands[1]!.args).toContain(`${registry}/nextjs-ssr:abc123`);
     expect(commands[2]!.args).toContain("push");
-    expect(commands[2]!.args).toContain(`${registry}/nextjs-app-ssr:abc123`);
+    expect(commands[2]!.args).toContain(`${registry}/nextjs-ssr:abc123`);
   });
 
   it("builds one local pool base and makes every thin pool image inherit it", () => {
@@ -311,7 +381,7 @@ describe("buildDockerCommands", () => {
     expect(commands[0]!.description).toContain("Docker authentication");
     expect(commands[1]!.args).toContain("build");
     expect(commands[1]!.args).toContain(".k8s-adapter/output/shared-context");
-    expect(commands[1]!.args).toContain(`${registry}/nextjs-app:abc123`);
+    expect(commands[1]!.args).toContain(`${registry}/nextjs:abc123`);
   });
 
   it("includes routing service image in docker commands", () => {
@@ -325,6 +395,38 @@ describe("buildDockerCommands", () => {
 
     const routingBuild = commands.find((c) => c.description.includes("routing service"));
     expect(routingBuild).toBeDefined();
+    expect(routingBuild!.args).toContain(
+      "us-central1-docker.pkg.dev/my-project/nextjs/nextjs-routing-service:abc123",
+    );
+  });
+
+  it("derives release-scoped repository names and honors explicit repositoryPrefix / routingServiceRepository overrides", () => {
+    const registry = "ghcr.io/my-org";
+    const byRelease = buildDockerCommands({
+      releaseName: "blog",
+      pools: ["ssr"],
+      buildId: "b1",
+      registry,
+      outputDir: "out",
+      containerStrategy: "traced-assets",
+    });
+    expect(byRelease.some((c) => c.args.includes(`${registry}/blog-ssr:b1`))).toBe(true);
+    expect(byRelease.some((c) => c.args.includes(`${registry}/blog-routing-service:b1`))).toBe(
+      true,
+    );
+
+    const legacy = buildDockerCommands({
+      releaseName: "blog",
+      pools: ["ssr"],
+      buildId: "b1",
+      registry,
+      outputDir: "out",
+      containerStrategy: "traced-assets",
+      repositoryPrefix: "nextjs-app",
+      routingServiceRepository: "routing-service",
+    });
+    expect(legacy.some((c) => c.args.includes(`${registry}/nextjs-app-ssr:b1`))).toBe(true);
+    expect(legacy.some((c) => c.args.includes(`${registry}/routing-service:b1`))).toBe(true);
   });
 
   it("uses the composed registry authentication operation instead of hostname inference", () => {
@@ -365,6 +467,38 @@ describe("buildDockerCommands", () => {
     });
     expect(commands).toHaveLength(2);
     expect(commands.some((command) => command.description.includes("routing service"))).toBe(false);
+  });
+
+  it("rejects colliding explicit imageRepositories maps when composing Docker commands", () => {
+    expect(() =>
+      buildDockerCommands({
+        pools: ["ssr"],
+        buildId: "abc123",
+        registry: "ghcr.io/example",
+        outputDir: "out",
+        containerStrategy: "traced-assets",
+        imageRepositories: {
+          shared: "blog",
+          pools: { ssr: "blog-ssr" },
+          routingService: "blog-ssr",
+        },
+      }),
+    ).toThrow(/Image repository collision/);
+
+    expect(() =>
+      buildDockerCommands({
+        pools: ["ssr"],
+        buildId: "abc123",
+        registry: "ghcr.io/example",
+        outputDir: "out",
+        containerStrategy: "shared-image",
+        imageRepositories: {
+          shared: "blog",
+          pools: { ssr: "blog" },
+          routingService: "blog",
+        },
+      }),
+    ).toThrow(/Image repository collision/);
   });
 });
 

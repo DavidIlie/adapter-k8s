@@ -16,9 +16,11 @@
 // applyDefaults (config.ts), and this file only serializes what it is given.
 import { parseTargetPlatform, type TargetPlatform } from "../target-platform.js";
 import type { PoolImageLayout } from "../pool-image-layout.js";
+import type { ImageRepositoriesMetadata } from "../image-repositories.js";
 
 export function generateBuildMetadata({
   buildId,
+  nextBuildId,
   nextVersion,
   adapterVersion,
   targetPlatform,
@@ -37,13 +39,23 @@ export function generateBuildMetadata({
   cacheEnabled,
   compressionEnabled,
   cacheManaged,
+  cacheExistingSecret,
   incrementalCacheHandler,
   cacheMemorystore,
   distDir,
+  fetchCacheSource,
   compositionPlan,
   imagePullSecrets,
+  imageRepositories,
 }: {
   buildId: string;
+  /**
+   * Raw build id Next wrote to `<distDir>/BUILD_ID` (`ctx.buildId`). Usually equals `buildId`,
+   * but under `deploymentId` mode Next writes its pinned constant while `buildId` carries the
+   * unique deployment id; `emit` matches `<distDir>/BUILD_ID` against this field to detect
+   * whether an existing build output belongs to the current `.next` build.
+   */
+  nextBuildId?: string | undefined;
   nextVersion: string;
   /**
    * The `@next-community/adapter-k8s` version that ran `onBuildComplete` — read from the
@@ -64,6 +76,7 @@ export function generateBuildMetadata({
    * refreshFetchCacheStaging in cli/deploy.ts).
    */
   distDir: string;
+  fetchCacheSource?: { workspace: string; dist: string };
   /**
    * Build timestamp. Must be STABLE for a given build (adapter.ts passes the routing
    * manifest's `builtAt`, which is anchored to SOURCE_DATE_EPOCH / the BUILD_ID mtime) —
@@ -79,8 +92,10 @@ export function generateBuildMetadata({
   failureModeAllow: boolean;
   cacheEnabled: boolean;
   compressionEnabled?: boolean;
-  /** cache enabled with no BYO url ⇒ the deploy step must provision managed Memorystore. */
+  /** cache enabled with no BYO url or existingSecret ⇒ the deploy step must provision managed Memorystore. */
   cacheManaged: boolean;
+  /** Operator-managed Secret name (`cache.existingSecret`) supplying Valkey url/auth/ca. */
+  cacheExistingSecret?: string | undefined;
   /**
    * Whether the adapter's Valkey-backed INCREMENTAL cache handler (ISR + PPR shells) is
    * registered in next.config for this build. False when the app defines EDGE middleware
@@ -122,11 +137,18 @@ export function generateBuildMetadata({
    * operator must make them exist in the target namespace; the adapter never creates them).
    */
   imagePullSecrets?: string[] | undefined;
+  /**
+   * Resolved OCI image repository names (relative to `containerRegistry`) for shared, pool,
+   * and routing-service images. Recorded so `deploy`, `emit`, and digest resolution always
+   * use the exact same derivation as the emitted chart.
+   */
+  imageRepositories?: ImageRepositoriesMetadata | undefined;
 }): string {
   const safeTargetPlatform = parseTargetPlatform(targetPlatform, "build metadata targetPlatform");
   return JSON.stringify(
     {
       buildId,
+      ...(nextBuildId ? { nextBuildId } : {}),
       nextVersion,
       ...(adapterVersion ? { adapterVersion } : {}),
       targetPlatform: safeTargetPlatform,
@@ -136,11 +158,13 @@ export function generateBuildMetadata({
       ...(nodeCidrs && nodeCidrs.length > 0 ? { nodeCidrs } : {}),
       ...(podCidrs && podCidrs.length > 0 ? { podCidrs } : {}),
       ...(imagePullSecrets && imagePullSecrets.length > 0 ? { imagePullSecrets } : {}),
+      ...(imageRepositories ? { imageRepositories } : {}),
       pools: poolNames,
       defaultPool,
       ...(compositionPlan ? { compositionPlan } : {}),
       generatedAt,
       distDir,
+      ...(fetchCacheSource ? { fetchCacheSource } : {}),
       containerStrategy,
       ...(poolImageLayout ? { poolImageLayout } : {}),
       hasMiddleware,
@@ -148,6 +172,7 @@ export function generateBuildMetadata({
       cacheEnabled,
       ...(compressionEnabled !== undefined ? { compressionEnabled } : {}),
       cacheManaged,
+      ...(cacheExistingSecret ? { cacheExistingSecret } : {}),
       incrementalCacheHandler,
       ...(cacheMemorystore ? { cacheMemorystore } : {}),
     },

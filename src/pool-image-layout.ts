@@ -4,18 +4,29 @@ import { lstat, mkdir, readdir, rename, rm, rmdir, unlink } from "node:fs/promis
 import path from "node:path";
 
 export const SHARED_POOL_IMAGE_LAYOUT = "shared-base-v1" as const;
-export type PoolImageLayout = typeof SHARED_POOL_IMAGE_LAYOUT;
+export const LAYERED_POOL_IMAGE_LAYOUT = "layered-pool-v1" as const;
+export type PoolImageLayout = typeof SHARED_POOL_IMAGE_LAYOUT | typeof LAYERED_POOL_IMAGE_LAYOUT;
+export type PoolImageLayer = "dependencies" | "content" | "fetch-cache";
 
 export function parsePoolImageLayout(
   value: unknown,
   source = "build-metadata.json poolImageLayout",
 ): PoolImageLayout | undefined {
   if (value === undefined) return undefined;
-  if (value === SHARED_POOL_IMAGE_LAYOUT) return value;
+  if (value === SHARED_POOL_IMAGE_LAYOUT || value === LAYERED_POOL_IMAGE_LAYOUT) return value;
   throw new Error(
     `Unsupported ${source} ${JSON.stringify(value)}. Upgrade @next-community/adapter-k8s ` +
       `to a version that understands this image layout, or rebuild the application.`,
   );
+}
+
+export interface PartitionPoolLayersResult {
+  dependencyFiles: number;
+  dependencyBytes: number;
+  contentFiles: number;
+  contentBytes: number;
+  fetchCacheFiles: number;
+  fetchCacheBytes: number;
 }
 
 export interface SharedPoolFilesResult {
@@ -79,12 +90,127 @@ function dependencyLayerPath(relative: string): boolean {
     parts.includes("node_modules") ||
     relative === "package.json" ||
     relative === "pool-server.cjs" ||
+    relative === "retention-cleanup.cjs" ||
     relative === path.join(".k8s-adapter", "cache-handler.cjs")
   );
 }
 
 function fetchCacheLayerPath(relative: string): boolean {
-  return relative.startsWith(path.join(".k8s-adapter", "fetch-cache-seed") + path.sep);
+  const seedRoot = path.join(".k8s-adapter", "fetch-cache-seed");
+  return relative === seedRoot || relative.startsWith(seedRoot + path.sep);
+}
+
+export function poolLayerForPath(relative: string): PoolImageLayer {
+  if (dependencyLayerPath(relative)) return "dependencies";
+  if (fetchCacheLayerPath(relative)) return "fetch-cache";
+  return "content";
+}
+
+interface PartitionIndex {
+  files: Map<string, IndexedFile>;
+  emptyDirectories: string[];
+}
+
+async function indexPartitionEntries(
+  root: string,
+  relative = "",
+  out: PartitionIndex = { files: new Map(), emptyDirectories: [] },
+): Promise<PartitionIndex> {
+  const dir = path.join(root, relative);
+  const entries = await readdir(dir, { withFileTypes: true });
+  if (relative !== "" && entries.length === 0) {
+    out.emptyDirectories.push(relative);
+    return out;
+  }
+  for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+    const child = path.join(relative, entry.name);
+    if (entry.isSymbolicLink()) {
+      throw new Error(
+        `Cannot partition staged pool context ${root}: unexpected symlink "${child}". ` +
+          `Staged single-pool contexts must contain dereferenced regular files and directories only.`,
+      );
+    }
+    if (entry.isDirectory()) {
+      await indexPartitionEntries(root, child, out);
+    } else if (entry.isFile()) {
+      const absolute = path.join(root, child);
+      const info = await lstat(absolute);
+      out.files.set(child, { absolute, size: info.size, mode: info.mode });
+    } else {
+      throw new Error(
+        `Cannot partition staged pool context ${root}: unsupported non-regular entry "${child}".`,
+      );
+    }
+  }
+  return out;
+}
+
+/**
+ * Partition a single standalone pool context (`pools/<pool>/context`) into the same three
+ * cache-friendly OCI layer directories (`dependencies/`, `content/`, `fetch-cache/`) that
+ * multi-pool `pool-base` builds use, so code-only changes keep `node_modules` and adapter
+ * bundles cached in the first layer. Preserves empty directories in their matching layer and
+ * fails closed if any symlink or non-regular entry is present (leaving `poolContext` intact).
+ */
+export async function partitionPoolContextLayers(
+  poolContext: string,
+  poolRoot: string,
+): Promise<PartitionPoolLayersResult> {
+  // Scan and validate every entry BEFORE mutating poolRoot or removing poolContext so a
+  // symlink or non-regular entry fails loudly without destroying the staged context.
+  const { files: indexed, emptyDirectories } = await indexPartitionEntries(poolContext);
+
+  const layers: readonly PoolImageLayer[] = ["dependencies", "content", "fetch-cache"];
+  await Promise.all(
+    layers.map((layer) => rm(path.join(poolRoot, layer), { recursive: true, force: true })),
+  );
+  await Promise.all(layers.map((layer) => mkdir(path.join(poolRoot, layer), { recursive: true })));
+
+  const ordered = [...indexed.entries()].sort(([left], [right]) => left.localeCompare(right));
+  const result: PartitionPoolLayersResult = {
+    dependencyFiles: 0,
+    dependencyBytes: 0,
+    contentFiles: 0,
+    contentBytes: 0,
+    fetchCacheFiles: 0,
+    fetchCacheBytes: 0,
+  };
+
+  const destinationDirectories = new Set<string>();
+  for (const emptyDir of emptyDirectories) {
+    const layer = poolLayerForPath(emptyDir);
+    destinationDirectories.add(path.join(poolRoot, layer, emptyDir));
+  }
+  const moves: Array<{ source: string; destination: string }> = [];
+  for (const [relative, info] of ordered) {
+    const layer = poolLayerForPath(relative);
+    const destination = path.join(poolRoot, layer, relative);
+    destinationDirectories.add(path.dirname(destination));
+    moves.push({ source: info.absolute, destination });
+    if (layer === "dependencies") {
+      result.dependencyFiles++;
+      result.dependencyBytes += info.size;
+    } else if (layer === "fetch-cache") {
+      result.fetchCacheFiles++;
+      result.fetchCacheBytes += info.size;
+    } else {
+      result.contentFiles++;
+      result.contentBytes += info.size;
+    }
+  }
+
+  await runBounded(
+    [...destinationDirectories].sort(),
+    MAX_CONCURRENT_MUTATIONS,
+    async (directory) => {
+      await mkdir(directory, { recursive: true });
+    },
+  );
+  await runBounded(moves, MAX_CONCURRENT_MUTATIONS, async ({ source, destination }) => {
+    await rename(source, destination);
+  });
+  await rm(poolContext, { recursive: true, force: true });
+  return result;
 }
 
 function parentDirectories(relativeFile: string): string[] {

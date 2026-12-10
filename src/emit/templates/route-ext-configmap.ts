@@ -4,6 +4,7 @@ import {
   assertSafeGcpResourceName,
   assertSafeReleaseName,
   assertSafeYamlScalar,
+  escapeHelmActions,
 } from "./utils.js";
 
 /**
@@ -154,8 +155,8 @@ metadata:
   name: ${releaseName}-route-ext-config
 data:
   route-extension.yaml: |
-${routeExtIndented}
+${escapeHelmActions(routeExtIndented)}
   extension-chains.json: |
-${chainJsonIndented}
+${escapeHelmActions(chainJsonIndented)}
 `;
 }

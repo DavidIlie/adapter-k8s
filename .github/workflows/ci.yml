@@ -29,6 +29,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Verify Node 24 serving runtime regex primitive
+        run: node --regexp-interpret-all -e 'if (!new RegExp("(?i:^/(fr|en)/x$)").test("/FR/x")) process.exit(1)'
+
       - name: Check formatting
         run: npm run fmt:check
 

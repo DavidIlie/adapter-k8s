@@ -55,6 +55,9 @@ export function renderRouteExtUpdateJob({
   assertSafeBuildId(buildId);
   assertSafeGcpResourceName(extensionName, "traffic extension name");
   assertSafeGcpResourceName(addressName, "global address name");
+  if (documentDigest !== undefined && !/^[a-f0-9]{64}$/.test(documentDigest)) {
+    throw new Error("Invalid Traffic Extension document digest: expected a SHA-256 hex string.");
+  }
   // Registry pull auth — "" when unconfigured, keeping existing charts byte-identical.
   const pullSecretsBlock = renderImagePullSecrets(pullSecrets, "      ");
   // Include buildId in the Job name so each deploy creates a fresh Job
@@ -71,8 +74,7 @@ metadata:
     # operators (an annotation, not a label: build ids may exceed the 63-char label cap).
     adapter-k8s.dev/build-id: "${buildId}"
 spec:
-  # Sweep finished Jobs so re-registrations don't accumulate in the namespace.
-  ttlSecondsAfterFinished: 3600
+  # Keep the completed Job while the reconciler declares it. Each build has a new name.
   template:
     spec:
       serviceAccountName: ${releaseName}-deploy-sa
@@ -146,11 +148,20 @@ ${pullSecretsBlock}      # This Job uses the same immutable multi-platform image
                 echo "back to name matching (could attach middleware to another app's LB)."
                 exit 1
               fi
+              # Validated, then quoted (forwardingRuleIpFilter in utils.ts is the TypeScript
+              # twin): in gcloud's filter grammar a bare IPv6 literal's ':' is the "has"
+              # operator, and anything other than an address has no business in the filter.
+              case "$GWIP" in
+                *[!0-9A-Fa-f.:]*)
+                  echo "ERROR: gateway address '$GWIP' is not an IP address."
+                  exit 1
+                  ;;
+              esac
               echo "Gateway IP: $GWIP — discovering only forwarding rules on this IP..."
               FRS=""
               for i in $(seq 1 40); do
                 FRS=$(gcloud compute forwarding-rules list --project=${projectId} \
-                  --filter="IPAddress=$GWIP" --format="value(selfLink)" 2>/dev/null)
+                  --filter="IPAddress = \\"$GWIP\\"" --format="value(selfLink)" 2>/dev/null)
                 [ -n "$FRS" ] && break
                 sleep 5
               done
