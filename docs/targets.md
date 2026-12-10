@@ -82,6 +82,40 @@ with no configuration. Two ways operator-supplied ingress can break it:
   regardless. Anything the app derives itself (absolute URLs, its own redirects) is then wrong even
   though adapter-level routing is right. Configure the inner hop to overwrite, not append.
 
+**`x-forwarded-host` is owned by the adapter's trust boundary by default.** Next's Server Action
+handler compares the request's `Origin` with `x-forwarded-host` (falling back to `Host`) and
+rejects a mismatch that `serverActions.allowedOrigins` does not list; the adapter also uses the
+public authority for middleware redirect `Location` relativization, `initURL`, `requestMeta.hostname`,
+and WebSocket same-origin checks. Neither GXLB nor Envoy Gateway sets or strips `x-forwarded-host`
+by default, and GKE Service Extensions traffic callouts prohibit manipulating headers starting with
+`X-Forwarded`, so both adapter tiers cooperate to enforce the boundary:
+
+- **In the ext_proc routing service**, the routing tier normalizes `x-forwarded-host` from
+  `:authority` (and `x-forwarded-proto` from the load balancer's witness) in-memory for edge
+  routing, middleware, and edge redirects without mutating `X-Forwarded-*` on egress. When
+  `trustForwardedHost: true` selects a public host differing from `:authority`, it carries that
+  single validated token inside the per-request dispatch proof in `x-adapter-k8s-forwarded-host`.
+- **In every pool server** (covering proof-verified requests, ext_proc hand-offs such as POST
+  bodies and edge middleware, fail-open fallbacks, and local pools), the pool's ingress trust
+  boundary owns the wire `x-forwarded-host` rewrite: it materializes any proof-authenticated
+  `x-adapter-k8s-forwarded-host` override (deleting the internal header before handlers see it) or
+  otherwise replaces `x-forwarded-host` with the validated `Host` header. Next's internal Server
+  Action self-forwards target a dedicated pod-local ephemeral loopback listener
+  (`__NEXT_PRIVATE_ORIGIN`) that no Kubernetes Service or emitted sidecar routes to (it trusts
+  by reachability inside the pod; see [docs/configuration.md](./configuration.md#forwarded-host-trust)).
+- **If an outer proxy or CDN in front of your ingress rewrites `Host`** (serving a different
+  public hostname while sending an internal origin `Host` to the Gateway/load balancer), set
+  `trustForwardedHost: true` in `adapter.config.mjs` (see
+  [docs/configuration.md](./configuration.md#forwarded-host-trust)). That outer proxy **must
+  unconditionally overwrite** (never append to) any client-supplied `x-forwarded-host` with the
+  public host: the adapter reads the leftmost element, and Cloud CDN keys on `Host` rather than
+  `x-forwarded-host`, so a client-controlled value under `trustForwardedHost: true` can poison
+  shared cache entries as well as steer derived URLs and redirects. Malformed values are still
+  rejected and fall back to `Host`.
+- Do not work around Origin failures by widening `allowedOrigins` or enabling
+  `trustForwardedHost` when clients can reach your Gateway directly without a stripping proxy in
+  front: list only the extra public hostnames the deployment actually answers on.
+
 ### TLS for dedicated exposures (cert-manager)
 
 A dedicated Gateway or Ingress terminates TLS from a Secret **in the app's namespace** — Gateway `certificateRefs` and Ingress `spec.tls` are namespace-local. Wildcard-cert fleets typically keep their certificate in the gateway owner's namespace (e.g. `network`), so no such Secret exists per app namespace. Both dedicated exposures accept `certManager` to emit a `cert-manager.io/v1` Certificate that issues it in place:
@@ -152,7 +186,8 @@ Notes on this journey:
 - **Readiness** gates on the emitted HTTPRoute reporting `Accepted=True` and `ResolvedRefs=True` from **every** named parent, and on every named parent having reported at all — a parentRef naming a nonexistent Gateway produces no status entry, which would otherwise pass silently. Failure output includes each parent Gateway's programmed address.
 - **`host.tls.enabled`** only informs post-deploy verification (which scheme to probe); it has no structural effect — termination is the parent's.
 - **No HTTP→HTTPS redirect route is emitted.** On a typical fleet the shared gateway's http listener already carries a fleet-wide redirect; a per-app redirect would require the owner to permit a second attach on the http listener and buys nothing there.
-- **Escaped slashes**: `gatewayApiExposure` + `envoyNativeRouting` normally emits a `ClientTrafficPolicy` (`escapedSlashesAction: KeepUnchanged`) for `next start` parity on paths like `/a%2Fb`. A ClientTrafficPolicy is Gateway-scoped and namespace-local, so it **cannot** reach a shared Gateway in another namespace — and Envoy Gateway rejects a second conflicting CTP per listener anyway. With a cross-namespace parent, the policy is suppressed automatically and an explicit `escapedSlashes: "policy"` is a build error. Escaped-slash parity becomes a documented requirement on the shared gateway's owner (a CTP or EnvoyPatchPolicy in the gateway's namespace).
+- **Escaped slashes**: `gatewayApiExposure` + `envoyNativeRouting` normally emits a `ClientTrafficPolicy` (`escapedSlashesAction: KeepUnchanged`) for `next start` parity on paths like `/a%2Fb`. A ClientTrafficPolicy is Gateway-scoped and namespace-local, so it **cannot** reach a shared Gateway in another namespace — and Envoy Gateway rejects a second conflicting CTP per listener anyway. With a cross-namespace parent, the policy is suppressed automatically and an explicit `escapedSlashes: "policy"` is a build error. Escaped-slash parity becomes a documented requirement on the shared gateway's owner (a CTP or EnvoyPatchPolicy in the gateway's namespace). `adapter-k8s doctor` verifies it: for each Envoy Gateway the route attaches to, it reads the ClientTrafficPolicy in effect for the listeners the route names and warns when none sets `escapedSlashesAction: KeepUnchanged` (an EnvoyPatchPolicy that sets `path_with_escaped_slashes_action: KEEP_UNCHANGED` counts when the controller reports it Accepted and Programmed and it targets this Gateway or its GatewayClass; it is reported as found but not verified per listener).
+- **Gateway-wide Zstd compression**: `doctor` also warns when a BackendTrafficPolicy in effect for the listener the route attaches to enables `Zstd`. Envoy's Zstd compressor (verified on Envoy 1.38) does not flush between chunks, so responses without a `Content-Length` — RSC payloads, streamed HTML, server-sent events — stall until they end for clients that accept `zstd`. Ask the gateway owner to drop Zstd, or attach your own BackendTrafficPolicy with only Brotli/Gzip to the app's HTTPRoute; a route-level policy overrides the Gateway-level one.
 - **Envoy Gateway version floor** for `envoyNativeRouting` on this exposure: the EnvoyExtensionPolicy attaches to the app's HTTPRoute by name (route-scoped ext_proc — the callout fires only for this app's route, not every app on the shared gateway). Route-targeted ext_proc requires **Envoy Gateway ≥ 1.1.0**; the adapter's live-verified range is **>=1.5.4 <1.9** (see [Envoy Gateway native routing](#envoy-gateway-native-routing)).
 
 ### Streaming and request timeouts

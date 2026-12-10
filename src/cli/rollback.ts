@@ -31,6 +31,7 @@ import {
 // (runRevert) — live in src/cutover/. Rollback stays the CLI CALLER: it validates argv and
 // infrastructure (S13), pins the kubectl context, reads and classifies state/topologies,
 // resolves the exact Deployment/HPA names, and hands the mutation sequence to runRevert.
+import type { PoolScalingSpec } from "../cutover/inputs.js";
 import { runRevert } from "../cutover/run.js";
 import { CutoverExitError } from "../cutover/inputs.js";
 
@@ -284,7 +285,9 @@ export async function runRollback(options: {
     if (prevNames.length > 0)
       console.log(`  [dry-run] Would scale up previous build: ${prevNames.join(", ")}`);
     console.log(`  [dry-run] Would wait for the previous build's rollout to complete`);
-    console.log(`  [dry-run] Would verify the previous build's pods are serving /healthz`);
+    console.log(
+      `  [dry-run] Would verify the previous build's pods are ready on their EndpointSlices (/readyz)`,
+    );
     console.log(
       `  [dry-run] Would revert the routing service to image routing-service:${previousBuildId} ` +
         `and manifest ConfigMap ${routingManifestSnapshotName(releaseName, previousBuildId)}`,
@@ -332,7 +335,7 @@ export async function runRollback(options: {
   // from build metadata above (the same source deploy's cutover uses); resolve each
   // pool's previous and current Deployment by exact name, and verify every previous pool
   // exists BEFORE touching traffic.
-  const scalingByPool = new Map<string, { min: number; max: number; targetCPU: number }>();
+  const scalingByPool = new Map<string, PoolScalingSpec>();
   const valuesPath = path.join(projectDir, ".k8s-adapter", outputDirName(), "chart", "values.yaml");
   if (existsSync(valuesPath)) {
     try {
@@ -412,6 +415,12 @@ export async function runRollback(options: {
       targetComposition,
       registry: infra?.containerRegistry,
       projectId: infra?.projectId,
+      hasRouteExtJob: existsSync(
+        path.join(rbOutputDir, "chart", "templates", "route-ext-update-job.yaml"),
+      ),
+      hasEnvoyExtensionPolicy: existsSync(
+        path.join(rbOutputDir, "chart", "templates", "envoy-extension-policy.yaml"),
+      ),
       outputDir: rbOutputDir,
       cdnEnabled: existsSync(path.join(rbOutputDir, "chart", "templates", "cdn-http-filter.yaml")),
     });

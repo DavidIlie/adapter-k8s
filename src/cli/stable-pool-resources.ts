@@ -12,7 +12,12 @@ const KEEP_ANNOTATION = "helm.sh/resource-policy";
 const KEEP_VALUE = "keep";
 const GKE_HCP_CRD = "healthcheckpolicies.networking.gke.io";
 
-type StableKind = "service" | "poddisruptionbudget" | "healthcheckpolicy" | "gcpbackendpolicy";
+type StableKind =
+  | "networkpolicy"
+  | "service"
+  | "poddisruptionbudget"
+  | "healthcheckpolicy"
+  | "gcpbackendpolicy";
 
 interface StableResource {
   kind: StableKind;
@@ -24,6 +29,7 @@ interface StableResource {
 
 const typeForKind: Record<StableKind, string> = {
   service: "service",
+  networkpolicy: "networkpolicy",
   poddisruptionbudget: "poddisruptionbudget",
   healthcheckpolicy: "healthcheckpolicy",
   gcpbackendpolicy: "gcpbackendpolicy",
@@ -31,7 +37,7 @@ const typeForKind: Record<StableKind, string> = {
 
 function expectedName(releaseName: string, pool: string, kind: StableKind): string {
   const names = stablePoolResourceNames(releaseName, pool);
-  if (kind === "service") return names.service;
+  if (kind === "service" || kind === "networkpolicy") return names.service;
   if (kind === "poddisruptionbudget") return names.pdb;
   return kind === "gcpbackendpolicy" ? names.bcp : names.hcp;
 }
@@ -68,7 +74,13 @@ function validateStableResource(
 
   const helmRelease = annotations?.["meta.helm.sh/release-name"];
   const helmNamespace = annotations?.["meta.helm.sh/release-namespace"];
-  if (helmRelease !== releaseName || helmNamespace !== namespace) {
+  const reconcilerOwnedPolicy =
+    kind === "networkpolicy" &&
+    helmRelease === undefined &&
+    helmNamespace === undefined &&
+    labels?.[ADAPTER_RELEASE_LABEL] === releaseName &&
+    annotations?.[KEEP_ANNOTATION] === KEEP_VALUE;
+  if (!reconcilerOwnedPolicy && (helmRelease !== releaseName || helmNamespace !== namespace)) {
     throw new Error(
       `Stable ${kind} ${wantedName} has foreign Helm ownership ` +
         `(release=${JSON.stringify(helmRelease ?? null)}, namespace=${JSON.stringify(helmNamespace ?? null)}).`,
@@ -107,13 +119,14 @@ function validateStableResource(
     ) {
       throw new Error(`Stable Service ${wantedName} does not select pool "${pool}".`);
     }
-  } else if (kind === "poddisruptionbudget") {
-    const selector = objectRecord(objectRecord(spec?.selector)?.matchLabels);
+  } else if (kind === "poddisruptionbudget" || kind === "networkpolicy") {
+    const field = kind === "networkpolicy" ? "podSelector" : "selector";
+    const selector = objectRecord(objectRecord(spec?.[field])?.matchLabels);
     if (
       selector?.["app.kubernetes.io/name"] !== releaseName ||
       selector?.["app.kubernetes.io/component"] !== pool
     ) {
-      throw new Error(`Stable PodDisruptionBudget ${wantedName} does not select pool "${pool}".`);
+      throw new Error(`Stable ${kind} ${wantedName} does not select pool "${pool}".`);
     }
   } else {
     const targetRef = objectRecord(spec?.targetRef);
@@ -187,6 +200,7 @@ export async function retainRemovedPoolResources(options: {
   // cache, and NetworkPolicies are release-scoped rather than pool-scoped.
   const candidates: Array<{ kind: StableKind; name: string; required: boolean }> = [
     { kind: "service", name: names.service, required: true },
+    { kind: "networkpolicy", name: names.service, required: false },
     { kind: "poddisruptionbudget", name: names.pdb, required: false },
     ...(healthCheckPolicyCrd
       ? [
@@ -273,6 +287,7 @@ export async function cleanupRetainedStablePoolResources(options: {
   for (const pool of keepPools) assertSafePoolName(pool);
   const kinds: StableKind[] = [
     "service",
+    "networkpolicy",
     "poddisruptionbudget",
     ...(healthCheckPolicyCrd ? (["healthcheckpolicy", "gcpbackendpolicy"] as const) : []),
   ];
@@ -287,7 +302,7 @@ export async function cleanupRetainedStablePoolResources(options: {
         "-n",
         namespace,
         "-l",
-        `app.kubernetes.io/name=${releaseName},${ADAPTER_RELEASE_LABEL}=${releaseName}`,
+        `app.kubernetes.io/name=${releaseName},${ADAPTER_RELEASE_LABEL}=${releaseName},!app.kubernetes.io/version`,
         "-o",
         "json",
       ],
@@ -365,6 +380,7 @@ export async function cleanupRetainedStablePoolResources(options: {
         gcpbackendpolicy: 0,
         healthcheckpolicy: 0,
         poddisruptionbudget: 1,
+        networkpolicy: 1,
         service: 2,
       };
       return order[a.kind] - order[b.kind];

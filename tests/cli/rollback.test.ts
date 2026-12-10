@@ -36,6 +36,10 @@ import {
   SNAPSHOT_BUILD_ID_ANNOTATION,
 } from "../../src/cutover/edge.js";
 import { planRollbackCapacity, ROLLBACK_MIN_REPLICAS } from "../../src/cutover/gc.js";
+import {
+  ROLLOUT_TIMEOUT_FLOOR_SECONDS,
+  waitPreviousBuildServing,
+} from "../../src/cutover/gates.js";
 import type { LoadedCompositionPlan } from "../../src/cli/composition-plan.js";
 import {
   canonicalCompositionPlanJson,
@@ -102,6 +106,72 @@ function serviceSelectorRead(
     }),
     stderr: "",
   };
+}
+
+function readyPoolServingRead(
+  args: string[],
+  pools: Array<{ pool: string; serviceName: string; podNames?: string[]; count?: number }>,
+) {
+  const expanded = pools.map((entry) => {
+    const names =
+      entry.podNames ??
+      Array.from(
+        { length: entry.count ?? ROLLBACK_MIN_REPLICAS },
+        (_, i) => `${entry.serviceName}-pod-${i + 1}`,
+      );
+    return { ...entry, podNames: names };
+  });
+  if (args[0] === "get" && args[1] === "pods") {
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify({
+        items: expanded.flatMap((entry, pIdx) =>
+          entry.podNames.map((name, idx) => ({
+            metadata: {
+              name,
+              uid: `uid-${name}`,
+              labels: { "app.kubernetes.io/component": entry.pool },
+            },
+            status: {
+              podIP: `10.0.${pIdx + 1}.${idx + 1}`,
+              podIPs: [{ ip: `10.0.${pIdx + 1}.${idx + 1}` }],
+              conditions: [{ type: "Ready", status: "True" }],
+            },
+          })),
+        ),
+      }),
+      stderr: "",
+    };
+  }
+  if (args[0] === "get" && args[1] === "endpointslices") {
+    const labelSel = args[args.indexOf("-l") + 1] ?? "";
+    const svcName = labelSel.replace(/^kubernetes\.io\/service-name=/, "");
+    const idx = expanded.findIndex((entry) => entry.serviceName === svcName);
+    const entry = idx === -1 ? undefined : expanded[idx];
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify({
+        items: entry
+          ? [
+              {
+                metadata: {
+                  name: `${entry.serviceName}-slice`,
+                  labels: { "kubernetes.io/service-name": entry.serviceName },
+                },
+                ports: [{ port: 3000, protocol: "TCP" }],
+                endpoints: entry.podNames.map((name, i) => ({
+                  addresses: [`10.0.${idx + 1}.${i + 1}`],
+                  conditions: { ready: true, serving: true, terminating: false },
+                  targetRef: { kind: "Pod", name, uid: `uid-${name}` },
+                })),
+              },
+            ]
+          : [],
+      }),
+      stderr: "",
+    };
+  }
+  return null;
 }
 
 function selectorPatchVersion(body: string): string | undefined {
@@ -220,9 +290,11 @@ function capture(patchFails: boolean) {
         stderr: "",
       };
     }
-    // Serving gate: one previous-build pool pod that answers /healthz.
-    if (args.includes("pods")) return { exitCode: 0, stdout: "rel-ssr-buildm-abc\n", stderr: "" };
-    if (args.includes("exec")) return { exitCode: 0, stdout: "", stderr: "" };
+    // Serving gate: previous-build pool pods Ready and published on the versioned Service EndpointSlices.
+    const servingRead = readyPoolServingRead(args, [
+      { pool: "ssr", serviceName: "rel-ssr-buildm" },
+    ]);
+    if (servingRead) return servingRead;
     // Routing deployment reads return empty stdout → treated as "no routing tier".
     return { exitCode: 0, stdout: "", stderr: "" };
   });
@@ -463,13 +535,10 @@ describe("runRollback — state and CDN invalidation", () => {
           stderr: "",
         };
       }
-      if (args.includes("pods")) {
-        return {
-          exitCode: 0,
-          stdout: `rel-ssr-${state.previousBuildId}-abc\n`,
-          stderr: "",
-        };
-      }
+      const servingRead = readyPoolServingRead(args, [
+        { pool: "ssr", serviceName: `rel-ssr-${state.previousBuildId}` },
+      ]);
+      if (servingRead) return servingRead;
       const selectorRead = serviceSelectorRead(args, { buildId: state.buildId });
       if (selectorRead) return selectorRead;
       return { exitCode: 0, stdout: "", stderr: "" };
@@ -579,6 +648,10 @@ describe("runRollback — state and CDN invalidation", () => {
       .join("\n");
     expect(printed).toContain("[dry-run] Would scale up previous build: rel-ssr-buildm");
     expect(printed).toContain(
+      "[dry-run] Would verify the previous build's pods are ready on their EndpointSlices (/readyz)",
+    );
+    expect(printed).not.toContain("/healthz");
+    expect(printed).toContain(
       "[dry-run] Would scale down current build: rel-ssr-buildn, rel-api-buildn",
     );
     expect(printed).not.toContain("rel-api-buildm");
@@ -669,6 +742,7 @@ describe("runRollback — HPA names past the 59-char truncation boundary", () =>
   const CURR = "buildn" + "x".repeat(24);
   const prevNames = poolResourceNames(LONG_RELEASE, "ssr", PREV);
   const currNames = poolResourceNames(LONG_RELEASE, "ssr", CURR);
+  const TRUNCATED_POD_NAME = `${`${prevNames.deployment}-5d9c7b6f4d-`.slice(0, 58)}x7k2p`;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -693,10 +767,20 @@ describe("runRollback — HPA names past the 59-char truncation boundary", () =>
           stdout: `${prevNames.deployment}|2\n${currNames.deployment}|2`,
           stderr: "",
         };
-      // Serving gate: one previous-build pool pod that answers /healthz.
-      if (args.includes("pods"))
-        return { exitCode: 0, stdout: `${prevNames.deployment}-abc\n`, stderr: "" };
-      if (args.includes("exec")) return { exitCode: 0, stdout: "", stderr: "" };
+      // Serving gate: previous-build pool pods Ready and published on the versioned Service
+      // EndpointSlices. Named the way the API server really names them: the ReplicaSet's
+      // generateName (`<deployment>-<hash>-`) is cut to 58 characters before the 5-character
+      // suffix, so with this 63-character Deployment name the pod name does NOT start with
+      // `<deployment>-`. The gate matches the pool label and versioned Service EndpointSlice
+      // instead of a pod-name prefix.
+      const servingRead = readyPoolServingRead(args, [
+        {
+          pool: "ssr",
+          serviceName: prevNames.deployment,
+          podNames: [TRUNCATED_POD_NAME, `${TRUNCATED_POD_NAME.slice(0, -1)}2`],
+        },
+      ]);
+      if (servingRead) return servingRead;
       const selectorRead = serviceSelectorRead(args, {
         releaseName: LONG_RELEASE,
         buildId: CURR,
@@ -802,10 +886,10 @@ describe("runRollback — N70: build-scoped pool topology", () => {
           stderr: "",
         };
       }
-      if (args.includes("pods")) {
-        return { exitCode: 0, stdout: "rel-legacy-buildm-abc\n", stderr: "" };
-      }
-      if (args.includes("exec")) return { exitCode: 0, stdout: "", stderr: "" };
+      const servingRead = readyPoolServingRead(args, [
+        { pool: "legacy", serviceName: "rel-legacy-buildm" },
+      ]);
+      if (servingRead) return servingRead;
       if (args[0] === "get" && args[1] === "service") {
         const service = args[2]!;
         const pool = service === "rel-legacy" ? "legacy" : "api";
@@ -882,10 +966,10 @@ describe("runRollback — N70: build-scoped pool topology", () => {
           stderr: "",
         };
       }
-      if (args.includes("pods")) {
-        return { exitCode: 0, stdout: "rel-legacy-buildm-abc\n", stderr: "" };
-      }
-      if (args.includes("exec")) return { exitCode: 0, stdout: "", stderr: "" };
+      const servingRead = readyPoolServingRead(args, [
+        { pool: "legacy", serviceName: "rel-legacy-buildm" },
+      ]);
+      if (servingRead) return servingRead;
       if (args[0] === "get" && args[1] === "service") {
         const service = args[2]!;
         const pool = service === "rel-legacy" ? "legacy" : "api";
@@ -1046,8 +1130,10 @@ describe("runRollback — routing service revert", () => {
           stderr: "",
         };
       }
-      if (args.includes("pods")) return { exitCode: 0, stdout: "rel-ssr-buildm-abc\n", stderr: "" };
-      if (args.includes("exec")) return { exitCode: 0, stdout: "", stderr: "" };
+      const servingRead = readyPoolServingRead(args, [
+        { pool: "ssr", serviceName: "rel-ssr-buildm" },
+      ]);
+      if (servingRead) return servingRead;
       const selectorRead = serviceSelectorRead(args);
       if (selectorRead) return selectorRead;
       return { exitCode: 0, stdout: "", stderr: "" };
@@ -1083,6 +1169,52 @@ describe("runRollback — routing service revert", () => {
   });
 
   afterEach(() => vi.restoreAllMocks());
+
+  it("waits the derived rollout budgets, not the hardcoded 120s / 300s", async () => {
+    // Pools: the rollback target was just scaled up from 0, so its pods boot from scratch —
+    // the shape deploy's D1 gate budgets at 600s. Rollback waited 120s, less than one pod's
+    // 150s startup budget, and aborted mid-incident on a slow pull or a node scale-up.
+    //
+    // Routing tier: the revert is the same in-place roll deploy's D2 gate derives a budget
+    // for. It waited a flat 300s, and when THAT expires the revert is undone, putting the edge
+    // back on the build being rolled away from.
+    const base = routingCapture({ targetSnapshotExists: true });
+    vi.mocked(execCapture).mockImplementation((async (cmd: string, args: string[]) => {
+      const j = args.join(" ");
+      // The revert's budget read: 6 replicas on the Envoy Gateway profile.
+      if (j.includes("get deployment rel-routing-service") && j.includes("{.spec.replicas}|")) {
+        return { exitCode: 0, stdout: "6|10|105", stderr: "" };
+      }
+      // Its pods: one still holds the previous render's 210s grace.
+      if (args.includes("pods") && j.includes("component=routing-service")) {
+        return { exitCode: 0, stdout: "105\n210\n105\n", stderr: "" };
+      }
+      return base(cmd, args);
+    }) as never);
+
+    await runRollback({ projectDir: PROJECT, releaseName: RELEASE });
+
+    const poolWaits = vi
+      .mocked(execOrThrow)
+      .mock.calls.filter(([, args]) => args[0] === "rollout" && args[1] === "status");
+    expect(poolWaits.length).toBeGreaterThan(0);
+    for (const [, args, options] of poolWaits) {
+      expect(args).toContain(`--timeout=${ROLLOUT_TIMEOUT_FLOOR_SECONDS}s`);
+      expect(args).not.toContain("--timeout=120s");
+      // The subprocess ceiling outlives the flag, so kubectl reports the timeout itself.
+      expect((options as { timeoutMs: number }).timeoutMs).toBeGreaterThan(
+        ROLLOUT_TIMEOUT_FLOOR_SECONDS * 1000,
+      );
+    }
+    const routingWait = vi
+      .mocked(execCapture)
+      .mock.calls.find(
+        ([, args]) => args[0] === "rollout" && args.includes("deployment/rel-routing-service"),
+      )!;
+    // 6 x (15 readiness + 30 slack + 10 minReady + 210 longest live grace) = 1590s.
+    expect(routingWait[1]).toContain("--timeout=1590s");
+    expect((routingWait[2] as { timeoutMs: number }).timeoutMs).toBeGreaterThan(1590 * 1000);
+  });
 
   it("retains the rolled-away-from build's manifest, then reverts image AND volume before flipping pool traffic", async () => {
     vi.mocked(execCapture).mockImplementation(
@@ -1122,8 +1254,13 @@ describe("runRollback — routing service revert", () => {
       rolloutArgs.some((a) => a.includes("rollout status deployment/rel-routing-service")),
     ).toBe(true);
     // The wait is long enough that a timeout means "stuck", not "busy" — a real Autopilot
-    // rollout logged several `1 of 2 updated` cycles before converging.
-    expect(rolloutArgs.some((a) => a.includes("--timeout=300s"))).toBe(true);
+    // rollout logged several `1 of 2 updated` cycles before converging. It is derived from the
+    // tier's live replica count and timings now (unreadable in this mock, so the floor), never
+    // the flat 300s that expired on larger tiers and undid the revert.
+    expect(rolloutArgs.some((a) => a.includes(`--timeout=${ROLLOUT_TIMEOUT_FLOOR_SECONDS}s`))).toBe(
+      true,
+    );
+    expect(rolloutArgs.some((a) => a.includes("--timeout=300s"))).toBe(false);
 
     // 4. The edge revert happens BEFORE any pool Service selector patch.
     const patchOrder = deployPatch![0]
@@ -1333,8 +1470,11 @@ describe("runRollback — partial selector-patch failure rolls the edge forward"
         }
         return ok();
       }
-      if (args.includes("pods")) return ok("rel-ssr-buildm-abc\nrel-api-buildm-def\n");
-      if (args.includes("exec")) return ok();
+      const servingRead = readyPoolServingRead(args, [
+        { pool: "ssr", serviceName: "rel-ssr-buildm" },
+        { pool: "api", serviceName: "rel-api-buildm" },
+      ]);
+      if (servingRead) return servingRead;
       return ok();
     });
   }
@@ -1863,25 +2003,65 @@ describe("runRollback — serving gate", () => {
     vi.restoreAllMocks();
   });
 
-  it("retries through failures and proceeds once the previous build serves /healthz", async () => {
+  it("retries through unready pods and incomplete EndpointSlices and proceeds once every expected pod is ready and serving (without pods/exec)", async () => {
     let podAttempts = 0;
-    let execAttempts = 0;
+    let sliceAttempts = 0;
     vi.mocked(execCapture).mockImplementation((async (_cmd: string, args: string[]) => {
       if (args.includes("deployments"))
         return { exitCode: 0, stdout: "rel-ssr-buildm|2\nrel-ssr-buildn|2", stderr: "" };
-      if (args.includes("pods")) {
+      if (args[0] === "get" && args[1] === "pods") {
         podAttempts++;
-        // Attempt 1: no pods yet. Later: the pod exists.
-        return podAttempts === 1
-          ? { exitCode: 0, stdout: "", stderr: "" }
-          : { exitCode: 0, stdout: "rel-ssr-buildm-abc\n", stderr: "" };
+        // Attempt 1: no pods yet. Later: both expected pods exist and are Ready.
+        if (podAttempts === 1) {
+          return { exitCode: 0, stdout: JSON.stringify({ items: [] }), stderr: "" };
+        }
+        return readyPoolServingRead(args, [
+          { pool: "ssr", serviceName: "rel-ssr-buildm", count: 2 },
+        ])!;
       }
-      if (args.includes("exec")) {
-        execAttempts++;
-        // First healthz probe fails, the next succeeds.
-        return execAttempts === 1
-          ? { exitCode: 1, stdout: "", stderr: "connection refused" }
-          : { exitCode: 0, stdout: "", stderr: "" };
+      if (args[0] === "get" && args[1] === "endpointslices") {
+        sliceAttempts++;
+        // First EndpointSlice poll: only 1 of 2 pods is ready; second poll: both ready.
+        if (sliceAttempts === 1) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              items: [
+                {
+                  metadata: {
+                    name: "rel-ssr-buildm-slice",
+                    labels: { "kubernetes.io/service-name": "rel-ssr-buildm" },
+                  },
+                  ports: [{ port: 3000, protocol: "TCP" }],
+                  endpoints: [
+                    {
+                      addresses: ["10.0.1.1"],
+                      conditions: { ready: true, serving: true, terminating: false },
+                      targetRef: {
+                        kind: "Pod",
+                        name: "rel-ssr-buildm-pod-1",
+                        uid: "uid-rel-ssr-buildm-pod-1",
+                      },
+                    },
+                    {
+                      addresses: ["10.0.1.2"],
+                      conditions: { ready: false, serving: false, terminating: false },
+                      targetRef: {
+                        kind: "Pod",
+                        name: "rel-ssr-buildm-pod-2",
+                        uid: "uid-rel-ssr-buildm-pod-2",
+                      },
+                    },
+                  ],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        return readyPoolServingRead(args, [
+          { pool: "ssr", serviceName: "rel-ssr-buildm", count: 2 },
+        ])!;
       }
       const selectorRead = serviceSelectorRead(args);
       if (selectorRead) return selectorRead;
@@ -1894,7 +2074,9 @@ describe("runRollback — serving gate", () => {
     await run;
 
     expect(podAttempts).toBeGreaterThanOrEqual(3);
-    expect(execAttempts).toBeGreaterThanOrEqual(2);
+    expect(sliceAttempts).toBeGreaterThanOrEqual(2);
+    // P3-A2: serving proof never shells out to `kubectl exec`.
+    expect(vi.mocked(execCapture).mock.calls.some(([, args]) => args[0] === "exec")).toBe(false);
     // Traffic did switch.
     expect(
       vi
@@ -1908,13 +2090,16 @@ describe("runRollback — serving gate", () => {
     vi.mocked(execCapture).mockImplementation((async (_cmd: string, args: string[]) => {
       if (args.includes("deployments"))
         return { exitCode: 0, stdout: "rel-ssr-buildm|2\nrel-ssr-buildn|2", stderr: "" };
-      if (args.includes("pods")) return { exitCode: 0, stdout: "", stderr: "" }; // never appears
+      if (args.includes("pods"))
+        return { exitCode: 0, stdout: JSON.stringify({ items: [] }), stderr: "" }; // never appears
       return { exitCode: 0, stdout: "", stderr: "" };
     }) as never);
 
     vi.useFakeTimers();
     const run = runRollback({ projectDir: PROJECT, releaseName: RELEASE });
-    const assertion = expect(run).rejects.toThrow(/did not pass \/healthz within 2 minutes/);
+    const assertion = expect(run).rejects.toThrow(
+      /did not become ready and serving on its versioned Service EndpointSlices within 2 minutes/,
+    );
     for (let i = 0; i < 30; i++) await vi.advanceTimersByTimeAsync(5000);
     await assertion;
 
@@ -1929,6 +2114,78 @@ describe("runRollback — serving gate", () => {
     ).toBe(true);
     expect(vi.mocked(writeState)).not.toHaveBeenCalled();
     expect(invalidateCdnBuildTag).not.toHaveBeenCalled();
+  });
+
+  it("rejects terminating or wrong-port EndpointSlice endpoints until durable ready endpoints appear", async () => {
+    let slicePolls = 0;
+    vi.mocked(execCapture).mockImplementation((async (_cmd: string, args: string[]) => {
+      if (args[0] === "get" && args[1] === "pods") {
+        return readyPoolServingRead(args, [
+          { pool: "ssr", serviceName: "rel-ssr-buildm", count: 2 },
+        ])!;
+      }
+      if (args[0] === "get" && args[1] === "endpointslices") {
+        slicePolls++;
+        if (slicePolls === 1) {
+          // Terminating endpoint + wrong-port slice must NOT satisfy Invariant 3.
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              items: [
+                {
+                  metadata: { labels: { "kubernetes.io/service-name": "rel-ssr-buildm" } },
+                  ports: [{ port: 3000, protocol: "TCP" }],
+                  endpoints: [
+                    {
+                      addresses: ["10.0.1.1"],
+                      conditions: { ready: true, serving: true, terminating: true },
+                      targetRef: {
+                        kind: "Pod",
+                        name: "rel-ssr-buildm-pod-1",
+                        uid: "uid-rel-ssr-buildm-pod-1",
+                      },
+                    },
+                  ],
+                },
+                {
+                  metadata: { labels: { "kubernetes.io/service-name": "rel-ssr-buildm" } },
+                  ports: [{ port: 9090, protocol: "TCP" }],
+                  endpoints: [
+                    {
+                      addresses: ["10.0.1.2"],
+                      conditions: { ready: true, serving: true, terminating: false },
+                      targetRef: {
+                        kind: "Pod",
+                        name: "rel-ssr-buildm-pod-2",
+                        uid: "uid-rel-ssr-buildm-pod-2",
+                      },
+                    },
+                  ],
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        }
+        return readyPoolServingRead(args, [
+          { pool: "ssr", serviceName: "rel-ssr-buildm", count: 2 },
+        ])!;
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    }) as never);
+
+    vi.useFakeTimers();
+    const wait = waitPreviousBuildServing({
+      releaseName: RELEASE,
+      namespace: "default",
+      previousBuildId: "buildm",
+      safePreviousBuild: "buildm",
+      previousDeploys: [{ name: "rel-ssr-buildm", pool: "ssr" }],
+      expectedReplicasByPool: new Map([["ssr", 2]]),
+    });
+    for (let i = 0; i < 5; i++) await vi.advanceTimersByTimeAsync(5000);
+    await wait;
+    expect(slicePolls).toBe(2);
   });
 });
 
@@ -1991,8 +2248,10 @@ describe("runRollback — N26: scales the target to the current build's live cap
       if (args[0] === "get" && args[1] === "hpa") {
         return ok(opts.hpaExists ? "horizontalpodautoscaler.autoscaling/rel-ssr-buildm-hpa\n" : "");
       }
-      if (args.includes("pods")) return ok("rel-ssr-buildm-abc\n");
-      if (args.includes("exec")) return ok();
+      const servingRead = readyPoolServingRead(args, [
+        { pool: "ssr", serviceName: "rel-ssr-buildm", count: opts.capacityReadFails ? 2 : 9 },
+      ]);
+      if (servingRead) return servingRead;
       const selectorRead = serviceSelectorRead(args);
       if (selectorRead) return selectorRead;
       return ok();
@@ -2034,6 +2293,16 @@ describe("runRollback — N26: scales the target to the current build's live cap
     const autoscale = vi.mocked(execOrThrow).mock.calls.find(([, a]) => a[0] === "autoscale");
     expect(autoscale?.[1]).toContain("--min=9");
     expect(autoscale?.[1]).toContain("--max=12");
+    // Immediately patches the recreated HPA with spec.behavior defaults so rollback never drops it.
+    const hpaRestorePatch = vi
+      .mocked(execCapture)
+      .mock.calls.find(
+        ([, a]) => a[0] === "patch" && a[1] === "hpa" && a[2] === "rel-ssr-buildm-hpa",
+      );
+    expect(hpaRestorePatch).toBeDefined();
+    const restoreBody = JSON.parse(hpaRestorePatch![1][hpaRestorePatch![1].length - 1]!);
+    expect(restoreBody.spec.behavior.scaleDown.stabilizationWindowSeconds).toBe(300);
+    expect(restoreBody.spec.behavior.scaleUp.policies[0].periodSeconds).toBe(15);
     // Capacity is restored before traffic arrives.
     const scaleOrder =
       vi.mocked(execOrThrow).mock.invocationCallOrder[
@@ -2070,6 +2339,62 @@ describe("runRollback — N26: scales the target to the current build's live cap
     expect(patch![1][patch![1].length - 1]).toContain('"maxReplicas":12');
     // No autoscale create when one already exists.
     expect(vi.mocked(execOrThrow).mock.calls.some(([, a]) => a[0] === "autoscale")).toBe(false);
+  });
+
+  it("restores custom behavior and targetMemory from values.yaml onto a recreated rollback HPA", async () => {
+    const valuesPath = path.join(PROJECT, ".k8s-adapter/output/chart/values.yaml");
+    const valuesJson = JSON.stringify({
+      pools: {
+        ssr: {
+          replicas: {
+            min: 2,
+            max: 12,
+            targetCPU: 65,
+            targetMemory: 80,
+            behavior: {
+              scaleDown: {
+                stabilizationWindowSeconds: 600,
+                policies: [{ type: "Pods", value: 1, periodSeconds: 120 }],
+              },
+            },
+          },
+        },
+      },
+    });
+    vi.mocked(existsSync).mockImplementation(
+      (p) => p === infraPath || p === metaPath || p === cdnFilter || p === valuesPath,
+    );
+    vi.mocked(readFileSync).mockImplementation((p) => {
+      if (p === infraPath) return '{"projectId":"proj-12345","region":"us-central1"}';
+      if (p === metaPath) return '{"pools":["ssr"]}';
+      if (p === valuesPath) return valuesJson;
+      return "";
+    });
+    vi.mocked(execCapture).mockImplementation(loadedCluster() as never);
+
+    await runRollback({ projectDir: PROJECT, releaseName: RELEASE });
+
+    const hpaRestorePatch = vi
+      .mocked(execCapture)
+      .mock.calls.find(
+        ([, a]) => a[0] === "patch" && a[1] === "hpa" && a[2] === "rel-ssr-buildm-hpa",
+      );
+    expect(hpaRestorePatch).toBeDefined();
+    const restoreBody = JSON.parse(hpaRestorePatch![1][hpaRestorePatch![1].length - 1]!);
+    expect(restoreBody.spec.behavior.scaleDown).toEqual({
+      stabilizationWindowSeconds: 600,
+      policies: [{ type: "Pods", value: 1, periodSeconds: 120 }],
+    });
+    expect(restoreBody.spec.metrics).toEqual([
+      {
+        type: "Resource",
+        resource: { name: "cpu", target: { type: "Utilization", averageUtilization: 65 } },
+      },
+      {
+        type: "Resource",
+        resource: { name: "memory", target: { type: "Utilization", averageUtilization: 80 } },
+      },
+    ]);
   });
 
   it("still rolls back (with a warning) when the live capacity cannot be read", async () => {
@@ -2109,8 +2434,10 @@ describe("runRollback — N69: the generation floor travels through rollback's s
         return { exitCode: 1, stdout: "", stderr: "Unable to connect to the server" };
       }
       if (args.includes("deployments")) return ok("rel-ssr-buildm|2\nrel-ssr-buildn|2");
-      if (args.includes("pods")) return ok("rel-ssr-buildm-abc\n");
-      if (args.includes("exec")) return ok();
+      const servingRead = readyPoolServingRead(args, [
+        { pool: "ssr", serviceName: "rel-ssr-buildm" },
+      ]);
+      if (servingRead) return servingRead;
       const selectorRead = serviceSelectorRead(args);
       if (selectorRead) return selectorRead;
       return ok();
@@ -2275,7 +2602,14 @@ describe("readRoutingServingConfig — build id source", () => {
 // The revert must move NEXT_BUILD_ID WITH the image, so the env never describes a build the
 // pod is not running. See the corruption chain in readRoutingServingConfig's tests above.
 describe("revertRoutingServiceToBuild — env stays truthful", () => {
-  it("patches NEXT_BUILD_ID alongside the image", async () => {
+  it("patches the build, deployment ID and failure mode alongside the image", async () => {
+    vi.mocked(readTrustedRoutingRevision).mockResolvedValueOnce({
+      image: "gcr.io/p/routing-service:target-build",
+      nodeArchitecture: null,
+      internalSecretRef: null,
+      failOpen: false,
+      deploymentId: "retained-deployment",
+    });
     const patches: string[] = [];
     vi.mocked(execCapture).mockImplementation((async (_cmd: string, args: string[]) => {
       if (args[0] === "patch") {
@@ -2321,6 +2655,8 @@ describe("revertRoutingServiceToBuild — env stays truthful", () => {
     expect(body).toContain("routing-service:target-build");
     expect(body).toContain("NEXT_BUILD_ID");
     expect(body).toContain("target-build");
+    expect(body).toContain('"name":"ROUTING_FAIL_OPEN","value":"false"');
+    expect(body).toContain('"name":"NEXT_DEPLOYMENT_ID","value":"retained-deployment"');
   });
 
   it("does not snapshot an uncertain edge during deploy recovery", async () => {

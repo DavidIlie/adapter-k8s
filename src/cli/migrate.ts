@@ -83,6 +83,7 @@ async function annotateByLabel(opts: {
   namespace: string;
   dryRun: boolean;
   failures: string[];
+  optionalApi?: boolean;
 }): Promise<string[]> {
   const { kind, labelSelector, namespace, dryRun, failures } = opts;
   if (dryRun) {
@@ -107,6 +108,12 @@ async function annotateByLabel(opts: {
     { timeoutMs: EXEC_TIMEOUTS.kubectl },
   );
   if (list.exitCode !== 0) {
+    if (
+      opts.optionalApi &&
+      list.stderr.includes(`the server doesn't have a resource type "${kind}"`)
+    ) {
+      return [];
+    }
     // Fail-closed accounting (N20 family): an unreadable list is NOT "nothing to
     // annotate" — record it so migrate exits nonzero and the operator never enables a
     // pruning reconciler over an unannotated set.
@@ -316,8 +323,23 @@ export async function runMigrate(options: MigrateOptions): Promise<void> {
     // Per-build ExternalSecrets (creationPolicy: Owner): pruning one garbage-collects
     // the dispatch Secret the parked build still mounts.
     ...(await annotateByLabel({
+      kind: "secrets",
+      labelSelector: `${releaseSelector},app.kubernetes.io/component=valkey-secret`,
+      namespace,
+      dryRun,
+      failures,
+    })),
+    ...(await annotateByLabel({
       kind: "externalsecrets",
+      optionalApi: true,
       labelSelector: `${releaseSelector},app.kubernetes.io/component=${EXTERNAL_SECRET_COMPONENT}`,
+      namespace,
+      dryRun,
+      failures,
+    })),
+    ...(await annotateByLabel({
+      kind: "configmaps",
+      labelSelector: `${releaseSelector},app.kubernetes.io/component=retained-build-inventory`,
       namespace,
       dryRun,
       failures,

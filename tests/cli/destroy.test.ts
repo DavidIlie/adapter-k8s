@@ -22,6 +22,7 @@ import {
   type CompositionPlan,
   type RetainedExternalResource,
 } from "../../src/composition-plan/index.js";
+import { cutoverCloudAccountEmail } from "../../src/emit/templates/cutover-job.js";
 import { compositionPlanConfigMapName } from "../../src/emit/templates/composition-plan-configmap.js";
 import { existsSync, mkdtempSync, rmSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -712,6 +713,51 @@ describe("runDestroy — confirmation gate (L12)", () => {
     ).toBe(true);
   });
 
+  it.each([
+    { label: "this release's routing policy", component: "routing-service", deleted: true },
+    { label: "a foreign policy with the same name", component: "something-else", deleted: false },
+  ])(
+    "deletes the kept routing NetworkPolicy only when it is $label (perf review r2 P2)",
+    async (c) => {
+      vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
+        if (
+          cmd === "kubectl" &&
+          args[0] === "get" &&
+          args[1] === "networkpolicy" &&
+          args[2] === "my-app-routing-service"
+        ) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              kind: "NetworkPolicy",
+              metadata: {
+                name: "my-app-routing-service",
+                labels: {
+                  "app.kubernetes.io/name": "my-app",
+                  "app.kubernetes.io/component": c.component,
+                },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        return successfulDestroyCommand(args);
+      });
+
+      await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
+      const deleted = vi
+        .mocked(exec.execCapture)
+        .mock.calls.some(
+          ([cmd, args]) =>
+            cmd === "kubectl" &&
+            args[0] === "delete" &&
+            args[1] === "networkpolicy" &&
+            args[2] === "my-app-routing-service",
+        );
+      expect(deleted).toBe(c.deleted);
+    },
+  );
+
   it("dry-run enumerates every planned deletion and executes nothing", async () => {
     await runDestroy({ projectDir: tmpDir, releaseName: "my-app", dryRun: true });
 
@@ -753,7 +799,7 @@ describe("runDestroy — confirmation gate (L12)", () => {
     expect(out).toContain("kubectl delete secret -n apps");
   });
 
-  it("deletes BOTH service accounts for real (not only the deploy one)", async () => {
+  it("deletes the deploy, CLI, and cutover service accounts", async () => {
     await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
     const deleted = vi
       .mocked(exec.execCapture)
@@ -768,6 +814,7 @@ describe("runDestroy — confirmation gate (L12)", () => {
     expect(deleted).toEqual([
       "my-app-deploy@deploy-project.iam.gserviceaccount.com",
       "my-app-cli@deploy-project.iam.gserviceaccount.com",
+      cutoverCloudAccountEmail("my-app", "default", "deploy-project"),
     ]);
   });
 
@@ -902,7 +949,11 @@ describe("runDestroy — adapter state ConfigMap cleanup", () => {
 
     const calls = vi.mocked(exec.execCapture).mock.calls;
     const cmDelete = calls.find(
-      ([cmd, args]) => cmd === "kubectl" && args.includes("delete") && args.includes("configmap"),
+      ([cmd, args]) =>
+        cmd === "kubectl" &&
+        args.includes("delete") &&
+        args.includes("configmap") &&
+        args.some((arg) => arg.includes("managed-by=adapter-k8s")),
     );
     expect(cmDelete).toBeDefined();
     expect(cmDelete![1].join(" ")).toContain(
@@ -1152,7 +1203,12 @@ describe("destroy: retained internal-dispatch Secrets", () => {
     const del = vi
       .mocked(exec.execCapture)
       .mock.calls.map(([, args]) => args)
-      .find((a) => a[0] === "delete" && a[1] === "secret");
+      .find(
+        (a) =>
+          a[0] === "delete" &&
+          a[1] === "secret" &&
+          a.some((arg) => arg.includes("component=internal-secret")),
+      );
     expect(del).toBeDefined();
     const joined = del!.join(" ");
     expect(joined).toContain("app.kubernetes.io/component=internal-secret");
@@ -1228,7 +1284,7 @@ describe("destroy: retained rollout resources", () => {
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  function rolloutDelete(kind: "deployment" | "hpa"): string[] | undefined {
+  function rolloutDelete(kind: "deployment" | "hpa" | "service"): string[] | undefined {
     return vi
       .mocked(exec.execCapture)
       .mock.calls.find(
@@ -1245,14 +1301,14 @@ describe("destroy: retained rollout resources", () => {
     expect(output).toContain("[dry-run] kubectl delete hpa -n apps -l");
   });
 
-  it("deletes retained Deployments and HPAs by dedicated release ownership and namespace", async () => {
+  it("deletes retained Deployments, Services and HPAs by dedicated release ownership and namespace", async () => {
     await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
 
     const expectedSelector =
       "adapter-k8s.dev/release=my-app," +
       "app.kubernetes.io/name=my-app," +
       "app.kubernetes.io/version";
-    for (const kind of ["deployment", "hpa"] as const) {
+    for (const kind of ["deployment", "hpa", "service"] as const) {
       const deletion = rolloutDelete(kind);
       expect(deletion).toEqual([
         "delete",
@@ -1618,7 +1674,7 @@ describe("destroy: retained rollout resources", () => {
           ["service", "poddisruptionbudget", "healthcheckpolicy"].includes(args[1]!),
       )
       .map(([, args]) => `${args[1]}/${args[2]}`);
-    expect(exactDeletes).toEqual([
+    expect(exactDeletes.filter((resource) => !resource.endsWith("/-n"))).toEqual([
       "service/my-app-legacy",
       "poddisruptionbudget/my-app-legacy-pdb",
       "healthcheckpolicy/my-app-legacy-hcp",
@@ -1634,7 +1690,9 @@ describe("destroy: retained rollout resources", () => {
       )
       .map(([, args]) => args[args.indexOf("-l") + 1]);
     expect(stableListSelectors).toEqual(
-      Array(3).fill("adapter-k8s.dev/release=my-app,app.kubernetes.io/name=my-app"),
+      Array(3).fill(
+        "adapter-k8s.dev/release=my-app,app.kubernetes.io/name=my-app,!app.kubernetes.io/version",
+      ),
     );
     expect(stableListSelectors.some((selector) => selector?.includes("managed-by"))).toBe(false);
   });

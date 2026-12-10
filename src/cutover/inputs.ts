@@ -8,6 +8,15 @@
 import type { AdapterState } from "../cli/state.js";
 import type { LoadedCompositionPlan } from "../cli/composition-plan.js";
 import type { TargetPlatform } from "../target-platform.js";
+import type { ScalingBehaviorConfig } from "../types.js";
+
+export interface PoolScalingSpec {
+  min: number;
+  max: number;
+  targetCPU: number;
+  targetMemory?: number;
+  behavior?: ScalingBehaviorConfig;
+}
 
 /**
  * Cutover/revert failure that the CLI must surface as a process exit code. The
@@ -25,6 +34,9 @@ export class CutoverExitError extends Error {
     this.code = code;
   }
 }
+
+/** E1 completed and the new build is serving, but E2 did not commit the state. */
+export class CutoverStateCommitError extends CutoverExitError {}
 
 /** Outcome of an edge-revert attempt (see createEdgeRecovery in edge.ts). */
 export interface EdgeRestoreResult {
@@ -81,12 +93,20 @@ export interface CutoverInputs {
   pools: string[];
   /** Outgoing build's pool topology (state CM `poolTopologies`, N70). */
   previousPools: string[];
+  /**
+   * Council R2: subset of `previousPools` whose stable Services the cutover Job's Role
+   * authorizes patching (the bundle's `previousPoolTopology`). Absent on CLI `deploy`
+   * (operator credentials); when set, E1 skips removed-pool Services outside this list
+   * instead of attempting a forbidden patch and reverting the cutover.
+   */
+  authorizedPreviousPools?: string[];
   defaultPool: string;
   hasPortableOrigin: boolean;
   /** Build chart declares the stable ext_proc routing Deployment. */
   hasRoutingTier: boolean;
   /** Build chart owns GKE HealthCheckPolicy objects in this namespace. */
   hasHealthCheckPolicy: boolean;
+  hasExternalSecrets?: boolean;
   /**
    * N64: the LIVE replica count of the build being replaced, per pool — read from the
    * cluster before `helm upgrade` (the keep-transfer loop's fail-closed `spec.replicas`
@@ -133,6 +153,8 @@ export interface PoolDeploy {
 export interface RevertInputs {
   /** Keep the rolled-away build and its autoscalers running after traffic reversal. */
   skipCleanup?: boolean;
+  /** Which store(s) state reads/writes use. Default "dual" (CLI); "cluster-only" for the Job. */
+  stateStore?: "dual" | "cluster-only";
   projectDir: string;
   releaseName: string;
   namespace: string;
@@ -145,7 +167,7 @@ export interface RevertInputs {
   previousDeploys: PoolDeploy[];
   currentDeploys: PoolDeploy[];
   /** Chart scaling config per pool (values.yaml `pools.<name>.replicas`). */
-  scalingByPool: Map<string, { min: number; max: number; targetCPU: number }>;
+  scalingByPool: Map<string, PoolScalingSpec>;
   state: AdapterState;
   targetComposition: LoadedCompositionPlan | null;
   /** infra.containerRegistry — forms the routing image reference for the edge revert. */
@@ -154,6 +176,8 @@ export interface RevertInputs {
   projectId: string | undefined;
   /** Local output dir; cdn-invalidate sidecar read only (see CutoverInputs.outputDir). */
   outputDir: string;
+  hasRouteExtJob?: boolean;
+  hasEnvoyExtensionPolicy?: boolean;
   /** Chart renders cdn-http-filter.yaml (post-swap invalidation applies). */
   cdnEnabled: boolean;
 }

@@ -7,6 +7,7 @@ import { sanitizeForTerminal } from "./terminal.js";
 interface ManagedCacheInfrastructureState {
   cacheProjectId?: string;
   cacheRegion?: string;
+  cacheInstanceName?: string;
   cacheProvisioningPending?: string;
 }
 
@@ -63,6 +64,7 @@ export async function cleanupManagedCache(options: {
   if (options.infrastructure && options.infrastructurePath) {
     delete options.infrastructure.cacheRegion;
     delete options.infrastructure.cacheProjectId;
+    delete options.infrastructure.cacheInstanceName;
     delete options.infrastructure.cacheProvisioningPending;
     writeFileSync(options.infrastructurePath, JSON.stringify(options.infrastructure, null, 2));
   }

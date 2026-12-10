@@ -1,5 +1,6 @@
 import type { CompositionPlan } from "../composition-plan/types.js";
 import {
+  hasSamePoolTopology,
   isNativePoolRoutingRoute,
   isNativePoolRule,
   nativePoolRoutingRules,
@@ -49,9 +50,8 @@ export async function inspectNativePoolRouting(options: {
   }
   const previousPools = state.poolTopologies?.[previousBuildId];
   if (
-    !previousPools ||
-    state.defaultPools?.[previousBuildId] !== defaultPool ||
-    [...previousPools].sort().join("\n") !== [...pools].sort().join("\n")
+    !hasSamePoolTopology(previousPools, pools) ||
+    state.defaultPools?.[previousBuildId] !== defaultPool
   ) {
     return fallback("pool topology/default changed or the predecessor topology is unknown");
   }

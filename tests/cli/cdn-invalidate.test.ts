@@ -141,6 +141,37 @@ describe("invalidateCdnBuildTag", () => {
   const invalidateCall = (calls: string[][]) =>
     calls.find((c) => c.includes("invalidate-cdn-cache"));
 
+  it("F3: reports a skipped (unreadable) proxy and never claims the purge is complete", async () => {
+    // The redirect proxy is readable, the serving proxy is not. Before, the serving map was
+    // skipped silently and the run printed "complete ✓ (1 url-map)": the N27 failure without
+    // the throw that used to expose it.
+    const run: Runner = async (_cmd, args) => {
+      const j = args.join(" ");
+      if (j.includes("addresses describe")) return ok("34.1.2.3");
+      if (j.includes("forwarding-rules list")) {
+        return ok(".../targetHttpProxies/rel-http\n.../targetHttpsProxies/rel-https\n");
+      }
+      if (j.includes("target-http-proxies describe")) return ok(".../urlMaps/rel-redirect-map");
+      if (j.includes("target-https-proxies describe")) return fail("HTTP 503 backendError");
+      if (j.includes("invalidate-cdn-cache")) return ok("Completed invalidation");
+      return fail("unexpected: " + j);
+    };
+    await invalidateCdnBuildTag({
+      projectId: "proj-12345",
+      releaseName: "rel",
+      outputDir: dir,
+      buildId: "old42",
+      run,
+      log,
+    });
+    const out = logs.join("\n");
+    expect(out).toMatch(
+      /INCOMPLETE: could not read 1 target proxy .*target-https-proxies\/rel-https \(HTTP 503 backendError\)/,
+    );
+    expect(out).toContain("PARTIAL: 1 url-map invalidated, 1 target proxy unreadable");
+    expect(out).not.toContain("complete ✓");
+  });
+
   it("M13: invalidates the RECORDED tag for the outgoing build, synchronously (no --async)", async () => {
     writeFileSync(
       path.join(dir, "cdn-invalidation.json"),

@@ -29,6 +29,8 @@ RUN apt-get update \
 # glibc base, NOT alpine: the dl.k8s.io kubectl release binaries are glibc-linked and
 # fail to exec on musl. The downloader's curl/apt state never reaches the runtime image.
 FROM node:22-slim
+LABEL dev.adapter-k8s.cutover.contract-version="2" \
+      dev.adapter-k8s.cutover.capabilities="rollback-v1"
 COPY --from=kubectl-download /usr/local/bin/kubectl /usr/local/bin/kubectl
 COPY dist/cutover-job.cjs /cutover-job.cjs
 # The Job template mounts an emptyDir at /tmp and runs readOnlyRootFilesystem; pointing

@@ -122,10 +122,13 @@ describe("renderEnvoyConfigForPort", () => {
 });
 
 describe("emulation security defaults", () => {
-  it("rejects host runtimes that cannot compile scoped regexp modifiers", () => {
-    expect(() => assertEmulateNodeVersion("20.16.0")).toThrow(/Node\.js 24/);
-    expect(() => assertEmulateNodeVersion("22.3.0")).toThrow(/Node\.js 24/);
-    expect(() => assertEmulateNodeVersion("24.0.0")).not.toThrow();
+  it("rejects host runtimes below Node 24.12.0 (missing (?i:...) or V8 interpreter bug)", () => {
+    expect(() => assertEmulateNodeVersion("20.16.0")).toThrow(/24\.12\.0/);
+    expect(() => assertEmulateNodeVersion("22.3.0")).toThrow(/24\.12\.0/);
+    expect(() => assertEmulateNodeVersion("24.0.0")).toThrow(/24\.12\.0/);
+    expect(() => assertEmulateNodeVersion("24.11.1")).toThrow(/24\.12\.0/);
+    expect(() => assertEmulateNodeVersion("24.12.0")).not.toThrow();
+    expect(() => assertEmulateNodeVersion("24.18.1")).not.toThrow();
     expect(() => assertEmulateNodeVersion("26.1.0")).not.toThrow();
   });
 

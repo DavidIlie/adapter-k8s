@@ -36,6 +36,7 @@ import {
 } from "../../src/cli/state.js";
 import { invalidateCdnBuildTag } from "../../src/cli/cdn-invalidate.js";
 import { retainLiveRoutingManifest, revertRoutingServiceToBuild } from "../../src/cutover/edge.js";
+import { READY_POLL_ATTEMPTS } from "../../src/cutover/gates.js";
 import { runDomainChecks } from "../../src/cli/doctor.js";
 import { provisionMemorystore } from "../../src/cli/provision-cache.js";
 import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -177,6 +178,7 @@ function setupFs({
   compositionPlan,
   cdn = true,
   routing = true,
+  httpRoute = false,
   outputName = "output",
   infrastructureName = "infrastructure.json",
 }: {
@@ -185,6 +187,7 @@ function setupFs({
   compositionPlan?: CompositionPlan;
   cdn?: boolean;
   routing?: boolean;
+  httpRoute?: boolean;
   outputName?: string;
   infrastructureName?: string;
 } = {}) {
@@ -205,6 +208,7 @@ function setupFs({
   const fixtureMetaPath = path.join(fixtureOutput, "build-metadata.json");
   const fixturePlanPath = path.join(fixtureOutput, "composition-plan.json");
   const fixtureCdnFilter = path.join(fixtureOutput, "chart", "templates", "cdn-http-filter.yaml");
+  const fixtureHttpRoute = path.join(fixtureOutput, "chart", "templates", "http-route.yaml");
   const fixtureRouteExtJobYaml = path.join(
     fixtureOutput,
     "chart",
@@ -223,6 +227,7 @@ function setupFs({
       p === fixtureMetaPath ||
       (compositionPlan !== undefined && p === fixturePlanPath) ||
       (cdn && p === fixtureCdnFilter) ||
+      (httpRoute && p === fixtureHttpRoute) ||
       (routing && p === fixtureRoutingDeployment) ||
       p === fixtureRouteExtJobYaml,
   );
@@ -382,6 +387,7 @@ function happyCluster(
     }
     // N87 (before the generic `secret` branch below, which answers the cache-Secret delete).
     if (args[0] === "get" && args[1] === "secret" && args.includes("--ignore-not-found")) {
+      if (args[2] === `${RELEASE}-valkey`) return ok();
       if (overrides.legacySecretProbeFails) {
         return { exitCode: 1, stdout: "", stderr: "Unable to connect to the server" };
       }
@@ -917,7 +923,8 @@ describe("runDeploy — orchestration", () => {
     expect(helmCall?.[1]).not.toContain("--take-ownership");
     expect(helmCall?.[1]).toContain("--server-side=true");
     expect(helmCall?.[1]).toContain("--force-conflicts");
-    // Docker push happened for the pool and the routing service.
+    // Docker push happened for the pool and the routing service (legacy fixture omits
+    // imageRepositories, so deploy agrees with the pre-upgrade staged chart's names).
     const dockerCalls = vi
       .mocked(execOrThrow)
       .mock.calls.filter(([cmd]) => cmd === "docker")
@@ -1107,7 +1114,7 @@ describe("runDeploy — orchestration", () => {
     vi.useFakeTimers();
     const run = runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
     const assertion = expect(run).rejects.toThrow(/process\.exit:1/);
-    for (let i = 0; i < 30; i++) await vi.advanceTimersByTimeAsync(5000);
+    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
     await assertion;
 
     expect(events.some((e) => e.startsWith("patch:"))).toBe(false);
@@ -1125,7 +1132,7 @@ describe("runDeploy — orchestration", () => {
       .mocked(console.error)
       .mock.calls.map((c) => String(c[0]))
       .join("\n");
-    expect(printed).toContain("did not become healthy within 2 minutes");
+    expect(printed).toContain("did not become healthy within 10 minutes");
     // N25: the claim is now scoped to the POOLS — the ext_proc edge went to the new build
     // at `helm upgrade` and is reported separately (see the N25 suite below).
     expect(printed).toContain("previous build's pools are still serving");
@@ -1272,9 +1279,54 @@ describe("runDeploy — orchestration", () => {
     expect(helmPlans[0]).toContain("Helm 3.2–3.x, client-side upgrade");
     expect(helmPlans[0]).not.toContain("--server-side=true");
     expect(helmPlans[0]).not.toContain("--force-conflicts");
+    expect(helmPlans[0]).not.toContain("global.networkPolicy.strict=false");
+    expect(helmPlans[0]).toContain("global.networkPolicy.nodeCidrs={<discovered at deploy time>}");
+    expect(helmPlans[0]).toContain("global.networkPolicy.podCidrs={<discovered at deploy time>}");
     expect(helmPlans[1]).toContain("Helm 4+, server-side upgrade");
     expect(helmPlans[1]).toContain("--server-side=true");
     expect(helmPlans[1]).toContain("--force-conflicts");
+    expect(helmPlans[1]).not.toContain("global.networkPolicy.strict=false");
+    expect(printed).toContain(
+      "NetworkPolicy strict mode stays enabled; cluster CIDRs are discovered at deploy time.",
+    );
+  });
+
+  it("dry-run: shows configured static CIDRs directly and only prints strict=false with --allow-no-network-policy", async () => {
+    vi.mocked(execCapture).mockImplementation(happyCluster(events) as never);
+    setupFs({
+      metadata: {
+        buildId: "buildn",
+        pools: ["ssr"],
+        cacheEnabled: false,
+        nodeCidrs: ["10.0.0.0/16"],
+        podCidrs: ["10.244.0.0/16"],
+      },
+    });
+
+    await runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true, dryRun: true });
+    const withStatic = vi
+      .mocked(console.log)
+      .mock.calls.map((c) => String(c[0]))
+      .join("\n");
+    expect(withStatic).toContain("global.networkPolicy.nodeCidrs={10.0.0.0/16}");
+    expect(withStatic).toContain("global.networkPolicy.podCidrs={10.244.0.0/16}");
+    expect(withStatic).not.toContain("global.networkPolicy.strict=false");
+    expect(withStatic).not.toContain("<discovered at deploy time>");
+
+    vi.mocked(console.log).mockClear();
+    setupFs();
+    await runDeploy({
+      projectDir: PROJECT,
+      releaseName: RELEASE,
+      skipBuild: true,
+      dryRun: true,
+      allowNoNetworkPolicy: true,
+    });
+    const withOptOut = vi
+      .mocked(console.log)
+      .mock.calls.map((c) => String(c[0]))
+      .join("\n");
+    expect(withOptOut).toContain("global.networkPolicy.strict=false");
   });
 });
 
@@ -1854,6 +1906,7 @@ describe("runDeploy — guards and teardown", () => {
       projectId: "my-project",
       region: "europe-west1",
       releaseName: RELEASE,
+      namespace: "default",
       network: "default",
       sizeGb: 5,
       tier: "STANDARD_HA",
@@ -2555,7 +2608,7 @@ describe("runDeploy — N25: every post-helm abort puts the ext_proc edge back",
     vi.useFakeTimers();
     const run = runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
     const assertion = expect(run).rejects.toThrow(/process\.exit:1/);
-    for (let i = 0; i < 30; i++) await vi.advanceTimersByTimeAsync(5000);
+    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
     await assertion;
 
     expect(vi.mocked(revertRoutingServiceToBuild)).toHaveBeenCalledWith({
@@ -2564,6 +2617,11 @@ describe("runDeploy — N25: every post-helm abort puts the ext_proc edge back",
       targetBuildId: "buildm",
       registry: REGISTRY,
       targetImageDigest: undefined,
+      failurePolicy: {
+        kind: "gke",
+        projectId: "my-project",
+        extensionName: "rel-traffic-ext",
+      },
       retainCurrentManifest: false,
     });
     expect(printedErrors()).toContain("reverted to build buildm");
@@ -2606,7 +2664,7 @@ describe("runDeploy — N25: every post-helm abort puts the ext_proc edge back",
     vi.useFakeTimers();
     const run = runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
     const assertion = expect(run).rejects.toThrow(/process\.exit:1/);
-    for (let i = 0; i < 30; i++) await vi.advanceTimersByTimeAsync(5000);
+    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
     await assertion;
 
     const out = printedErrors();
@@ -2670,7 +2728,7 @@ describe("runDeploy — N25: every post-helm abort puts the ext_proc edge back",
     vi.useFakeTimers();
     const run = runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
     const assertion = expect(run).rejects.toThrow(/process\.exit:1/);
-    for (let i = 0; i < 30; i++) await vi.advanceTimersByTimeAsync(5000);
+    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
     await assertion;
 
     expect(vi.mocked(revertRoutingServiceToBuild)).not.toHaveBeenCalled();
@@ -3292,7 +3350,14 @@ describe("runDeploy — N70: build-scoped pool topology", () => {
     expect(events).toContain("retain-stable:service:rel-legacy");
     expect(events).toContain("scale:deployment/rel-legacy-buildm");
     expect(events).toContain("patch:rel-api");
-    expect(events).not.toContain("patch:rel-legacy");
+    // Council B1: during a disjoint pool replacement (`legacy` -> `api`), the pre-cutover
+    // HTTPRoute catch-all falls back to `rel-legacy`. E1 redirects `rel-legacy` to `api/buildn`
+    // alongside `rel-api` so E5 scaling `rel-legacy-buildm` to 0 never drains it to zero pods.
+    expect(events).toContain("patch:rel-legacy");
+    const helmUpgradeCall = vi
+      .mocked(execOrThrow)
+      .mock.calls.find(([cmd, args]) => cmd === "helm" && args[0] === "upgrade");
+    expect(helmUpgradeCall![1]).toContain("retainedFallbackPool=legacy");
 
     const retainedPaths = vi
       .mocked(writeFileSync)
@@ -3397,6 +3462,7 @@ describe("runDeploy — N70: build-scoped pool topology", () => {
         args.includes("-l") &&
         args.join(" ").includes("adapter-k8s.dev/release=")
       ) {
+        if (args[1] === "networkpolicy") return { exitCode: 0, stdout: '{"items":[]}', stderr: "" };
         const kind = args[1] as
           | "service"
           | "poddisruptionbudget"
@@ -3486,7 +3552,7 @@ describe("runDeploy — N64: the cutover gate requires the outgoing build's capa
     vi.useFakeTimers();
     const run = runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
     const assertion = expect(run).rejects.toThrow(/process\.exit:1/);
-    for (let i = 0; i < 30; i++) await vi.advanceTimersByTimeAsync(5000);
+    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
     await assertion;
 
     expect(events.some((e) => e.startsWith("patch:"))).toBe(false);
@@ -3514,7 +3580,7 @@ describe("runDeploy — N64: the cutover gate requires the outgoing build's capa
     vi.useFakeTimers();
     const run = runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
     const assertion = expect(run).rejects.toThrow(/process\.exit:1/);
-    for (let i = 0; i < 30; i++) await vi.advanceTimersByTimeAsync(5000);
+    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
     await assertion;
 
     expect(printedErrors()).toContain("api: 1/3 ready");
@@ -3540,7 +3606,7 @@ describe("runDeploy — N64: the cutover gate requires the outgoing build's capa
     vi.useFakeTimers();
     const run = runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
     const assertion = expect(run).rejects.toThrow(/process\.exit:1/);
-    for (let i = 0; i < 30; i++) await vi.advanceTimersByTimeAsync(5000);
+    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
     await assertion;
 
     const probe = vi.mocked(execCapture).mock.calls.find(([, a]) => a.includes("exec"))!;
@@ -3583,7 +3649,7 @@ describe("runDeploy — N64: the cutover gate requires the outgoing build's capa
     vi.useFakeTimers();
     const run = runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
     const assertion = expect(run).rejects.toThrow(/process\.exit:1/);
-    for (let i = 0; i < 30; i++) await vi.advanceTimersByTimeAsync(5000);
+    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
     await assertion;
 
     expect(printedErrors()).toContain("api: 0/1 ready");
@@ -3682,7 +3748,7 @@ describe("runDeploy — N67: the new build's HPA must not undo the pre-cutover w
     vi.useFakeTimers();
     const run = runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
     const assertion = expect(run).rejects.toThrow(/process\.exit:1/);
-    for (let i = 0; i < 30; i++) await vi.advanceTimersByTimeAsync(5000);
+    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
     await assertion;
 
     expect(events.some((e) => e.startsWith("patch:rel-ssr"))).toBe(false);
@@ -4071,5 +4137,91 @@ describe("runDeploy — N61/N62: pool-name and emitted-name guards", () => {
     ).rejects.toThrow(/would be applied TWICE/);
     expect(events).not.toContain("helm");
     expect(vi.mocked(writeState)).not.toHaveBeenCalled();
+  });
+});
+
+describe("runDeploy — establishedPools and post-cutover HTTPRoute refresh", () => {
+  let events: string[];
+
+  beforeEach(() => {
+    events = [];
+    standardBeforeEach(events);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("withholds a newly added pool during helm upgrade and refreshes HTTPRoute after cutover", async () => {
+    setupFs({
+      metadata: { buildId: "buildn", pools: ["web", "api"], cacheEnabled: false },
+      httpRoute: true,
+    });
+    vi.mocked(readState).mockResolvedValue({
+      buildId: "buildm",
+      previousBuildId: null,
+      poolTopologies: { buildm: ["web"] },
+    } as never);
+    const cluster = happyCluster(events, { readyPerPool: { web: 3, api: 1 } });
+    vi.mocked(execCapture).mockImplementation((async (cmd: string, args: string[]) => {
+      if (cmd === "helm" && args[0] === "template") {
+        return {
+          exitCode: 0,
+          stdout:
+            "apiVersion: gateway.networking.k8s.io/v1\nkind: HTTPRoute\nmetadata:\n  name: rel-routes\n",
+          stderr: "",
+        };
+      }
+      return cluster(cmd, args);
+    }) as never);
+    vi.mocked(execCaptureStdin).mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" } as never);
+
+    await runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true });
+
+    // Pre-cutover helm upgrade passes only the outgoing build's pools as established, and keeps
+    // retainedFallbackPool empty because "web" overlaps both builds.
+    const helmUpgradeCall = vi
+      .mocked(execOrThrow)
+      .mock.calls.find(([cmd, args]) => cmd === "helm" && args[0] === "upgrade");
+    expect(helmUpgradeCall).toBeDefined();
+    expect(helmUpgradeCall![1]).toContain('establishedPools=["web"]');
+    expect(helmUpgradeCall![1]).toContain("retainedFallbackPool=");
+
+    // Post-cutover helm template renders templates/http-route.yaml with all incoming pools established.
+    const helmTemplateCall = vi
+      .mocked(execCapture)
+      .mock.calls.find(([cmd, args]) => cmd === "helm" && args[0] === "template");
+    expect(helmTemplateCall).toBeDefined();
+    expect(helmTemplateCall![1]).toContain("templates/http-route.yaml");
+    expect(helmTemplateCall![1]).toContain('establishedPools=["web","api"]');
+
+    // Rendered HTTPRoute is applied via kubectl apply after cutover + state commit.
+    expect(vi.mocked(execCaptureStdin)).toHaveBeenCalledWith(
+      "kubectl",
+      expect.arrayContaining(["apply", "-n", "default", "-f", "-"]),
+      expect.stringContaining("kind: HTTPRoute"),
+      expect.any(Object),
+    );
+  });
+
+  it("treats a post-cutover HTTPRoute refresh failure as non-fatal because traffic is already serving", async () => {
+    setupFs({
+      metadata: { buildId: "buildn", pools: ["web", "api"], cacheEnabled: false },
+      httpRoute: true,
+    });
+    vi.mocked(readState).mockResolvedValue({
+      buildId: "buildm",
+      previousBuildId: null,
+      poolTopologies: { buildm: ["web"] },
+    } as never);
+    const cluster = happyCluster(events, { readyPerPool: { web: 3, api: 1 } });
+    vi.mocked(execCapture).mockImplementation((async (cmd: string, args: string[]) => {
+      if (cmd === "helm" && args[0] === "template") {
+        return { exitCode: 1, stdout: "", stderr: "transient helm error" };
+      }
+      return cluster(cmd, args);
+    }) as never);
+
+    await expect(
+      runDeploy({ projectDir: PROJECT, releaseName: RELEASE, skipBuild: true }),
+    ).resolves.toBeUndefined();
+    expect(vi.mocked(writeState)).toHaveBeenCalledOnce();
   });
 });

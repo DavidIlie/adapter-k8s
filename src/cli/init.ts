@@ -1,11 +1,18 @@
 // src/cli/init.ts
-import { existsSync, writeFileSync, appendFileSync, readFileSync, mkdirSync } from "node:fs";
+import { existsSync, writeFileSync, readFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
+import {
+  cutoverCloudAccountEmail,
+  cutoverCloudAccountId,
+  cutoverServiceAccountName,
+} from "../emit/templates/cutover-job.js";
 import { execCapture, EXEC_TIMEOUTS } from "./exec.js";
 import { generateAdapterConfig, generateInfrastructureJson } from "./scaffold.js";
 import { gkeVersionAtLeast, MIN_GKE_VERSION_FOR_CDN } from "./gke-version.js";
 import { sanitizeForTerminal } from "./terminal.js";
 import { infrastructureWritePath } from "./infrastructure-validation.js";
+import { ensureStateDirGitignored } from "../state-gitignore.js";
 import {
   assertSafeBucketName,
   assertSafeHostname,
@@ -40,9 +47,32 @@ export interface GcloudCommand {
   args: string[];
 }
 
-// M9: least-privilege stand-in for the project-level roles/networkservices.admin and
-// roles/compute.loadBalancerAdmin grants. Covers exactly the gcloud calls made by the
-// traffic-extension update Job (src/emit/templates/route-ext-update-job.ts).
+// Least-privilege custom role for the GitOps cutover Job's own Workload Identity. Covers
+// exactly the Compute / Network Services REST calls the Job makes in-cluster
+// (src/cutover/gke-backends.ts and edge-policy.ts): backend-health and traffic-extension
+// readiness reads, the forwarding-rule → proxy → url-map walk for CDN invalidation, and the
+// traffic-extension restore on revert. Deliberately separate from DEPLOY_EXT_ROLE_PERMISSIONS
+// below, which covers the route-extension update Job (route-ext-update-job.ts) — each
+// Workload-Identity-bound Job holds only what its own calls need (S6).
+export const CUTOVER_CLOUD_PERMISSIONS = [
+  "compute.backendServices.get",
+  "compute.backendServices.list",
+  "compute.regionBackendServices.get",
+  "compute.globalAddresses.get",
+  "compute.globalForwardingRules.list",
+  "compute.targetHttpsProxies.get",
+  "compute.targetHttpProxies.get",
+  "compute.globalOperations.get",
+  "compute.urlMaps.invalidateCache",
+  "networkservices.lbTrafficExtensions.get",
+  "networkservices.lbTrafficExtensions.update",
+  "networkservices.operations.get",
+] as const;
+
+export function cutoverCloudRoleId(releaseName: string, namespace: string): string {
+  return cutoverCloudAccountId(releaseName, namespace).replaceAll("-", "_");
+}
+
 export const DEPLOY_EXT_ROLE_PERMISSIONS = [
   "compute.addresses.get",
   "compute.forwardingRules.list",
@@ -94,6 +124,21 @@ export function deployServiceAccountEmail(releaseName: string, projectId: string
 /** The CLI-only identity (bucket + registry writes). Never Workload-Identity-bound. */
 export function cliServiceAccountEmail(releaseName: string, projectId: string): string {
   return `${releaseName}-cli@${projectId}.iam.gserviceaccount.com`;
+}
+
+function certificateResourceName(release: string, resource: string, host: string): string {
+  const wildcard = host.startsWith("*.");
+  const label = host.replace(/^\*\./, "").replaceAll(".", "-");
+  const name = `${release}-${resource}-${label}`;
+  // Preserve existing short apex identifiers. Wildcard map entries need separate
+  // names even for a short domain, and the hash must survive truncation.
+  if (!wildcard && name.length <= 63) return name;
+  const digest = createHash("sha256").update(host).digest("hex").slice(0, 12);
+  return `${name.slice(0, 50).replace(/-+$/, "")}-${digest}`;
+}
+
+function certificateDnsDomains(hosts: string[]): string[] {
+  return [...new Set(hosts.map((host) => host.replace(/^\*\./, "")))];
 }
 
 export function buildInitGcloudCommands(options: {
@@ -163,6 +208,8 @@ export function buildInitGcloudCommands(options: {
         "--project",
         projectId,
         "--enable-network-policy",
+        "--workload-pool",
+        `${projectId}.svc.id.goog`,
         "--quiet",
       ],
     });
@@ -407,6 +454,56 @@ export function buildInitGcloudCommands(options: {
     ],
   });
 
+  const cutoverAccount = cutoverCloudAccountEmail(releaseName, namespace, projectId);
+  commands.push(
+    {
+      description: "Create GitOps cutover service account",
+      command: "gcloud",
+      args: [
+        "iam",
+        "service-accounts",
+        "create",
+        cutoverCloudAccountId(releaseName, namespace),
+        "--project",
+        projectId,
+        "--quiet",
+      ],
+    },
+    {
+      description: "Grant the GitOps cutover role",
+      command: "gcloud",
+      args: [
+        "projects",
+        "add-iam-policy-binding",
+        projectId,
+        "--member",
+        `serviceAccount:${cutoverAccount}`,
+        "--role",
+        `projects/${projectId}/roles/${cutoverCloudRoleId(releaseName, namespace)}`,
+        "--condition=None",
+        "--quiet",
+      ],
+    },
+    {
+      description: "Bind the cutover Job's Kubernetes ServiceAccount via Workload Identity",
+      command: "gcloud",
+      args: [
+        "iam",
+        "service-accounts",
+        "add-iam-policy-binding",
+        cutoverAccount,
+        "--role",
+        "roles/iam.workloadIdentityUser",
+        "--member",
+        `serviceAccount:${projectId}.svc.id.goog[${namespace}/${cutoverServiceAccountName(releaseName)}]`,
+        "--condition=None",
+        "--project",
+        projectId,
+        "--quiet",
+      ],
+    },
+  );
+
   // --- Route Extension Service (ext_proc) ---
   // Readiness must turn unhealthy while the TLS listener continues serving callouts.
   // A distinct name migrates existing TCP checks without deleting an attached resource.
@@ -466,8 +563,8 @@ export function buildInitGcloudCommands(options: {
   // Instead, use Certificate Manager with a certmap annotation on the Gateway.
   if (hosts.length > 0) {
     // Create DNS authorization per host (needed for Google-managed certs)
-    for (const host of hosts) {
-      const safeName = host.replace(/[^a-z0-9]/g, "-").replace(/^-+|-+$/g, "");
+    const domains = certificateDnsDomains(hosts);
+    for (const host of domains) {
       commands.push({
         description: `Create DNS authorization for ${host}`,
         command: "gcloud",
@@ -475,10 +572,10 @@ export function buildInitGcloudCommands(options: {
           "certificate-manager",
           "dns-authorizations",
           "create",
-          `${releaseName}-dns-auth-${safeName}`,
+          certificateResourceName(releaseName, "dns-auth", host),
           // For wildcard domains (*.example.com), DNS auth must be for the base domain
           "--domain",
-          host.replace(/^\*\./, ""),
+          host,
           "--project",
           projectId,
           "--quiet",
@@ -487,10 +584,9 @@ export function buildInitGcloudCommands(options: {
     }
 
     // Create Google-managed certificate covering all hosts
-    const dnsAuthRefs = hosts.map((host) => {
-      const safeName = host.replace(/[^a-z0-9]/g, "-").replace(/^-+|-+$/g, "");
-      return `${releaseName}-dns-auth-${safeName}`;
-    });
+    const dnsAuthRefs = domains.map((host) =>
+      certificateResourceName(releaseName, "dns-auth", host),
+    );
     commands.push({
       description: "Create Google-managed certificate",
       command: "gcloud",
@@ -526,7 +622,6 @@ export function buildInitGcloudCommands(options: {
 
     // Create certificate map entry per host
     for (const host of hosts) {
-      const safeName = host.replace(/[^a-z0-9]/g, "-").replace(/^-+|-+$/g, "");
       commands.push({
         description: `Create certificate map entry for ${host}`,
         command: "gcloud",
@@ -535,7 +630,7 @@ export function buildInitGcloudCommands(options: {
           "maps",
           "entries",
           "create",
-          `${releaseName}-certmap-entry-${safeName}`,
+          certificateResourceName(releaseName, "certmap-entry", host),
           "--map",
           `${releaseName}-certmap`,
           "--certificates",
@@ -622,6 +717,53 @@ async function checkRoutingResourceCompatibility(
   );
 }
 
+async function ensureCustomRole(
+  projectId: string,
+  roleId: string,
+  title: string,
+  permissions: readonly string[],
+  dryRun: boolean | undefined,
+): Promise<void> {
+  const roleArgs = [
+    "--project",
+    projectId,
+    "--title",
+    title,
+    "--permissions",
+    permissions.join(","),
+    "--quiet",
+  ];
+  console.log(`  → Ensuring custom IAM role ${roleId}`);
+  if (dryRun) {
+    console.log(`    [dry-run] gcloud iam roles create ${roleId} ${roleArgs.join(" ")}`);
+    console.log(
+      `    [dry-run]   (on "already exists": gcloud iam roles update ${roleId} with the same permissions)`,
+    );
+  } else {
+    const created = await execCapture("gcloud", ["iam", "roles", "create", roleId, ...roleArgs], {
+      timeoutMs: EXEC_TIMEOUTS.kubectl,
+    });
+    if (created.exitCode !== 0) {
+      if (/already exists|ALREADY_EXISTS/.test(created.stderr)) {
+        const updated = await execCapture(
+          "gcloud",
+          ["iam", "roles", "update", roleId, ...roleArgs],
+          { timeoutMs: EXEC_TIMEOUTS.kubectl },
+        );
+        if (updated.exitCode !== 0) {
+          throw new Error(
+            `Updating custom IAM role ${roleId} failed:\n${sanitizeForTerminal(updated.stderr)}`,
+          );
+        }
+      } else {
+        throw new Error(
+          `Creating custom IAM role ${roleId} failed:\n${sanitizeForTerminal(created.stderr)}`,
+        );
+      }
+    }
+  }
+}
+
 export async function runInit(options: InitOptions): Promise<void> {
   const {
     projectId,
@@ -668,53 +810,56 @@ export async function runInit(options: InitOptions): Promise<void> {
   assertSafeImageRegistry(registry);
   for (const host of hosts) assertSafeHostname(host);
 
+  if (!dryRun) {
+    let gcloudProbe: Awaited<ReturnType<typeof execCapture>> | null = null;
+    try {
+      gcloudProbe = await execCapture("gcloud", ["--version"], {
+        timeoutMs: EXEC_TIMEOUTS.kubectl,
+      });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        gcloudProbe = null;
+      } else {
+        throw err;
+      }
+    }
+    if (!gcloudProbe) {
+      throw new Error(
+        `\`gcloud\` CLI not found on PATH. \`adapter-k8s init\` provisions GKE/GCP ` +
+          `infrastructure using the Google Cloud CLI. Install it ` +
+          `(https://cloud.google.com/sdk/docs/install) and run \`gcloud auth login\`, ` +
+          `or for an existing non-GKE Kubernetes cluster skip \`init\` and write ` +
+          `adapter.config.mjs and .k8s-adapter/infrastructure.json directly (see docs/targets.md).`,
+      );
+    }
+    if (gcloudProbe.exitCode !== 0) {
+      throw new Error(
+        `\`gcloud --version\` failed (exit ${gcloudProbe.exitCode}): ` +
+          `${sanitizeForTerminal(gcloudProbe.stderr.trim() || gcloudProbe.stdout.trim())}. ` +
+          `Verify your Google Cloud CLI installation before running \`adapter-k8s init\`.`,
+      );
+    }
+  }
+
   console.log(`\nInitializing @next-community/adapter-k8s for project: ${projectId}\n`);
 
   // 0. Ensure the least-privilege custom IAM role for the traffic-extension Job exists
   // BEFORE the command loop binds it. Fail loudly — never fall back to broad admin
   // roles. Idempotent: create, and on "already exists" update with the same set.
-  const extRoleId = deployExtRoleId(releaseName);
-  const extRoleTitle = `Next.js deploy traffic-extension (${releaseName})`;
-  const extRoleArgs = [
-    "--project",
+  await ensureCustomRole(
     projectId,
-    "--title",
-    extRoleTitle,
-    "--permissions",
-    DEPLOY_EXT_ROLE_PERMISSIONS.join(","),
-    "--quiet",
-  ];
-  console.log(`  → Ensuring custom IAM role ${extRoleId} (traffic-extension Job)`);
-  if (dryRun) {
-    console.log(`    [dry-run] gcloud iam roles create ${extRoleId} ${extRoleArgs.join(" ")}`);
-    console.log(
-      `    [dry-run]   (on "already exists": gcloud iam roles update ${extRoleId} with the same permissions)`,
-    );
-  } else {
-    const created = await execCapture(
-      "gcloud",
-      ["iam", "roles", "create", extRoleId, ...extRoleArgs],
-      { timeoutMs: EXEC_TIMEOUTS.kubectl },
-    );
-    if (created.exitCode !== 0) {
-      if (/already exists|ALREADY_EXISTS/.test(created.stderr)) {
-        const updated = await execCapture(
-          "gcloud",
-          ["iam", "roles", "update", extRoleId, ...extRoleArgs],
-          { timeoutMs: EXEC_TIMEOUTS.kubectl },
-        );
-        if (updated.exitCode !== 0) {
-          throw new Error(
-            `Updating custom IAM role ${extRoleId} failed:\n${sanitizeForTerminal(updated.stderr)}`,
-          );
-        }
-      } else {
-        throw new Error(
-          `Creating custom IAM role ${extRoleId} failed:\n${sanitizeForTerminal(created.stderr)}`,
-        );
-      }
-    }
-  }
+    deployExtRoleId(releaseName),
+    `Next.js deploy traffic-extension (${releaseName})`,
+    DEPLOY_EXT_ROLE_PERMISSIONS,
+    dryRun,
+  );
+  await ensureCustomRole(
+    projectId,
+    cutoverCloudRoleId(releaseName, namespace),
+    `Next.js GitOps cutover (${namespace}/${releaseName})`,
+    CUTOVER_CLOUD_PERMISSIONS,
+    dryRun,
+  );
 
   // 1. Generate gcloud commands
   const commands = buildInitGcloudCommands({
@@ -993,9 +1138,8 @@ export async function runInit(options: InitOptions): Promise<void> {
   if (!dryRun && hosts.length > 0) {
     console.log("\n  → Certificate Manager DNS Authorization");
     console.log("    Add these CNAME records to your DNS provider:\n");
-    for (const host of hosts) {
-      const safeName = host.replace(/[^a-z0-9]/g, "-").replace(/^-+|-+$/g, "");
-      const authName = `${releaseName}-dns-auth-${safeName}`;
+    for (const host of certificateDnsDomains(hosts)) {
+      const authName = certificateResourceName(releaseName, "dns-auth", host);
       const dnsAuthResult = await execCapture(
         "gcloud",
         [
@@ -1021,24 +1165,15 @@ export async function runInit(options: InitOptions): Promise<void> {
   }
 
   // 6. M4b: .k8s-adapter/ holds generated secrets (cache connection Secret, deploy
-  // state) — make sure it can never be committed.
+  // state) — make sure it can never be committed, while leaving .k8s-adapter/gitops/
+  // committable for GitOps bundles.
   if (!dryRun) {
-    const gitignorePath = path.join(projectDir, ".gitignore");
-    const ignoreLine = ".k8s-adapter/";
-    const existing = existsSync(gitignorePath) ? readFileSync(gitignorePath, "utf-8") : null;
-    const alreadyIgnored =
-      existing !== null && existing.split("\n").some((l) => l.trim() === ignoreLine);
-    if (!alreadyIgnored) {
-      if (existing === null) {
-        writeFileSync(gitignorePath, `${ignoreLine}\n`);
-      } else {
-        const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
-        appendFileSync(gitignorePath, `${prefix}${ignoreLine}\n`);
-      }
-      console.log(`  → Added "${ignoreLine}" to .gitignore`);
+    const added = ensureStateDirGitignored(projectDir, { quiet: true });
+    if (added) {
+      console.log('  → Added ".k8s-adapter/*" (allowing ".k8s-adapter/gitops/") to .gitignore');
     }
     console.log(
-      "  ℹ .k8s-adapter/ contains generated secrets and state — it must not be committed.",
+      "  ℹ .k8s-adapter/ contains generated secrets and state — only .k8s-adapter/gitops/ should be committed.",
     );
   }
 

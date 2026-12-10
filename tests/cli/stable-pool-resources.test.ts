@@ -13,7 +13,12 @@ const RELEASE = "rel";
 const NAMESPACE = "apps";
 
 function stableObject(
-  kind: "service" | "poddisruptionbudget" | "healthcheckpolicy" | "gcpbackendpolicy",
+  kind:
+    | "networkpolicy"
+    | "service"
+    | "poddisruptionbudget"
+    | "healthcheckpolicy"
+    | "gcpbackendpolicy",
   pool: string,
   opts: {
     legacyHcpLabels?: boolean;
@@ -24,7 +29,7 @@ function stableObject(
 ) {
   const base = `${RELEASE}-${pool}`;
   const name =
-    kind === "service"
+    kind === "service" || kind === "networkpolicy"
       ? base
       : kind === "poddisruptionbudget"
         ? `${base}-pdb`
@@ -69,9 +74,9 @@ function stableObject(
               "app.kubernetes.io/version": "buildm",
             },
           }
-        : kind === "poddisruptionbudget"
+        : kind === "poddisruptionbudget" || kind === "networkpolicy"
           ? {
-              selector: {
+              [kind === "networkpolicy" ? "podSelector" : "selector"]: {
                 matchLabels: {
                   "app.kubernetes.io/name": RELEASE,
                   "app.kubernetes.io/component": pool,
@@ -104,6 +109,7 @@ describe("retainRemovedPoolResources", () => {
   it("atomically transfers Service, PDB, and legacy-unlabelled HCP identity", async () => {
     vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
       const kind = args[1] as
+        | "networkpolicy"
         | "service"
         | "poddisruptionbudget"
         | "healthcheckpolicy"
@@ -130,7 +136,13 @@ describe("retainRemovedPoolResources", () => {
         namespace: NAMESPACE,
         healthCheckPolicyCrd: true,
       }),
-    ).resolves.toEqual(["service", "poddisruptionbudget", "healthcheckpolicy", "gcpbackendpolicy"]);
+    ).resolves.toEqual([
+      "service",
+      "networkpolicy",
+      "poddisruptionbudget",
+      "healthcheckpolicy",
+      "gcpbackendpolicy",
+    ]);
 
     const patches = vi
       .mocked(execCapture)
@@ -138,6 +150,7 @@ describe("retainRemovedPoolResources", () => {
       .map(([, args]) => ({ kind: args[1], body: JSON.parse(args[args.length - 1]!) }));
     expect(patches.map((patch) => patch.kind)).toEqual([
       "service",
+      "networkpolicy",
       "poddisruptionbudget",
       "healthcheckpolicy",
       "gcpbackendpolicy",
@@ -238,7 +251,9 @@ describe("cleanupRetainedStablePoolResources", () => {
     const deleted: string[] = [];
     vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
       if (args[0] === "get") {
+        expect(args[args.indexOf("-l") + 1]).toContain(",!app.kubernetes.io/version");
         const kind = args[1] as
+          | "networkpolicy"
           | "service"
           | "poddisruptionbudget"
           | "healthcheckpolicy"
@@ -269,6 +284,7 @@ describe("cleanupRetainedStablePoolResources", () => {
       deleted: [
         "healthcheckpolicy/rel-obsolete-hcp",
         "gcpbackendpolicy/rel-obsolete-bcp",
+        "networkpolicy/rel-obsolete",
         "poddisruptionbudget/rel-obsolete-pdb",
         "service/rel-obsolete",
       ],
@@ -277,6 +293,7 @@ describe("cleanupRetainedStablePoolResources", () => {
     expect(deleted).toEqual([
       "healthcheckpolicy/rel-obsolete-hcp",
       "gcpbackendpolicy/rel-obsolete-bcp",
+      "networkpolicy/rel-obsolete",
       "poddisruptionbudget/rel-obsolete-pdb",
       "service/rel-obsolete",
     ]);
@@ -410,7 +427,7 @@ describe("cleanupRetainedStablePoolResources", () => {
       keepPools: [],
       healthCheckPolicyCrd: false,
     });
-    expect(result.deleted).toEqual([]);
+    expect(result.deleted).toEqual(["networkpolicy/rel-obsolete"]);
     expect(result.failures.join("\n")).toContain("deletion denied");
     expect(
       vi

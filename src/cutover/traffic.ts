@@ -2,6 +2,7 @@
 // GitOps PR2: Phase E1 — the selector cutover, moved verbatim from src/cli/deploy.ts step 7c
 // and src/cli/rollback.ts step 4 (snapshot-first, full-`/spec/selector` replace where a
 // snapshot exists, by-NAME addressing because Helm rewrites the `managed-by` label).
+import type { EdgeFailurePolicy } from "./edge-policy.js";
 import { replaceServiceSelector } from "./service-selector.js";
 import { execCapture, EXEC_TIMEOUTS } from "../cli/exec.js";
 import { sanitizeForTerminal } from "../cli/terminal.js";
@@ -25,7 +26,16 @@ export async function switchTrafficToNewBuild(opts: {
   safeBuildId: string;
   projectId?: string | undefined;
   expectedCurrentBuildId: string | null;
+  allowCommittedSelectors?: boolean;
   pools: string[];
+  /** Outgoing build's pool topology; removed pools' retained Services redirect to defaultPool at E1. */
+  previousPools?: readonly string[];
+  /**
+   * Council R2: when set (cutover Job mode), restricts removed-pool Service redirects to
+   * pools authorized in the Job Role's `resourceNames` and skips RBAC-forbidden patches on
+   * removed-pool Services with a log line instead of reverting the entire cutover.
+   */
+  authorizedPreviousPools?: readonly string[];
   hasPortableOrigin: boolean;
   defaultPool: string;
   deps: CutoverDeps;
@@ -37,6 +47,8 @@ export async function switchTrafficToNewBuild(opts: {
     safeBuildId,
     expectedCurrentBuildId,
     pools,
+    previousPools,
+    authorizedPreviousPools,
     hasPortableOrigin,
     defaultPool,
     deps,
@@ -51,12 +63,74 @@ export async function switchTrafficToNewBuild(opts: {
   // A topology-changing rollback may have redirected a stable Service to a fallback pool.
   // Read every selector before changing any of them so cutover restores both component and
   // version, and a partial failure can put the exact live selectors back.
+  const incomingPoolSet = new Set(pools);
+  const previousOnlyPools = (previousPools ?? []).filter((pool) => !incomingPoolSet.has(pool));
+  const previousOnlyPoolSet = new Set(previousOnlyPools);
+  const authorizedPreviousSet =
+    authorizedPreviousPools !== undefined ? new Set(authorizedPreviousPools) : undefined;
   const serviceDestinations = [
     ...pools.map((pool) => ({ servicePool: pool, targetPool: pool })),
     ...(hasPortableOrigin ? [{ servicePool: "origin", targetPool: defaultPool }] : []),
   ];
+  // Council B1 / R2: when a pool rename/removal leaves a removed pool's retained stable
+  // Service in the cluster (notably CLI `deploy`'s `retainedFallbackPool` on disjoint
+  // renames), redirect it to `defaultPool` / `safeBuildId` at E1 so E5's scale-down never
+  // drains it to zero endpoints. Under the cutover Job (`authorizedPreviousSet !== undefined`),
+  // skip pools outside the bundle's Role-authorized `previousPoolTopology` so state/bundle
+  // skew (e.g. `emit --previous-build` or an intervening promotion) never fails cutover on a
+  // forbidden patch (and with R1, GitOps HTTPRoutes never point at unrendered Services anyway).
+  for (const pool of previousOnlyPools) {
+    const activeServiceName = sanitizeK8sName(`${releaseName}-${pool}`);
+    if (authorizedPreviousSet && !authorizedPreviousSet.has(pool)) {
+      console.log(
+        `  → Skipping selector redirect for removed pool "${pool}" ` +
+          `(service ${activeServiceName}): not in this bundle's authorized previousPoolTopology`,
+      );
+      continue;
+    }
+    const probe = await execCapture(
+      "kubectl",
+      ["get", "service", activeServiceName, "-n", namespace, "--ignore-not-found", "-o", "json"],
+      { timeoutMs: EXEC_TIMEOUTS.kubectl },
+    );
+    if (probe.exitCode !== 0) {
+      patchFailures.push({
+        pool,
+        service: activeServiceName,
+        stderr:
+          sanitizeForTerminal(probe.stderr.trim()) ||
+          `could not read an exact Service selector (kubectl exited ${probe.exitCode})`,
+      });
+      continue;
+    }
+    if (!probe.stdout.trim()) continue;
+    let selector: unknown;
+    try {
+      const object = JSON.parse(probe.stdout);
+      selector = object?.spec?.selector;
+      serviceAnnotations.set(activeServiceName, object?.metadata?.annotations ?? {});
+    } catch {
+      selector = undefined;
+    }
+    if (
+      !selector ||
+      typeof selector !== "object" ||
+      Array.isArray(selector) ||
+      Object.values(selector).some((value) => typeof value !== "string")
+    ) {
+      patchFailures.push({
+        pool,
+        service: activeServiceName,
+        stderr: `could not read an exact Service selector for retained Service ${activeServiceName}`,
+      });
+      continue;
+    }
+    serviceDestinations.push({ servicePool: pool, targetPool: defaultPool });
+    originalServiceSelectors.set(activeServiceName, selector as Record<string, string>);
+  }
   for (const { servicePool } of serviceDestinations) {
     const activeServiceName = sanitizeK8sName(`${releaseName}-${servicePool}`);
+    if (originalServiceSelectors.has(activeServiceName)) continue;
     const read = await execCapture(
       "kubectl",
       ["get", "service", activeServiceName, "-n", namespace, "-o", "json"],
@@ -88,18 +162,39 @@ export async function switchTrafficToNewBuild(opts: {
       continue;
     }
     originalServiceSelectors.set(activeServiceName, selector as Record<string, string>);
+  }
+
+  // An earlier Job can complete all of E1 and lose its state write. Keep the
+  // exact promoted selectors in place so the retry can finish E2.
+  if (
+    opts.allowCommittedSelectors &&
+    patchFailures.length === 0 &&
+    serviceDestinations.every(({ servicePool, targetPool }) => {
+      const selector = originalServiceSelectors.get(
+        sanitizeK8sName(`${releaseName}-${servicePool}`),
+      );
+      return (
+        selector?.["app.kubernetes.io/version"] === safeBuildId &&
+        selector["app.kubernetes.io/component"] === targetPool
+      );
+    })
+  )
+    return;
+
+  for (const { servicePool } of serviceDestinations) {
+    const activeServiceName = sanitizeK8sName(`${releaseName}-${servicePool}`);
+    const selector = originalServiceSelectors.get(activeServiceName);
     if (
+      selector &&
       expectedCurrentBuildId &&
-      (selector as Record<string, string>)["app.kubernetes.io/version"] !==
-        sanitizeK8sName(expectedCurrentBuildId)
+      selector["app.kubernetes.io/version"] !== sanitizeK8sName(expectedCurrentBuildId)
     ) {
       patchFailures.push({
         pool: servicePool,
         service: activeServiceName,
         stderr:
-          `selector changed concurrently: expected version ` +
-          `${sanitizeK8sName(expectedCurrentBuildId)}, found ` +
-          `${JSON.stringify((selector as Record<string, string>)["app.kubernetes.io/version"])}`,
+          `selector changed concurrently: expected version ${sanitizeK8sName(expectedCurrentBuildId)}, ` +
+          `found ${JSON.stringify(selector["app.kubernetes.io/version"])}`,
       });
     }
   }
@@ -122,10 +217,25 @@ export async function switchTrafficToNewBuild(opts: {
         projectId: opts.projectId,
       });
       if (patchResult.exitCode !== 0) {
+        const stderr = sanitizeForTerminal(patchResult.stderr.trim());
+        // Council R2: under the scoped cutover Job, a removed pool's Service is never
+        // referenced by the bundle's HTTPRoute (R1). If a custom/narrowed Role forbids
+        // patching it, log and skip instead of reverting an otherwise healthy cutover.
+        if (
+          authorizedPreviousSet &&
+          previousOnlyPoolSet.has(servicePool) &&
+          /\bforbidden\b/i.test(stderr)
+        ) {
+          console.warn(
+            `  ! Skipping selector redirect for removed pool "${servicePool}" ` +
+              `(service ${activeServiceName}): patch forbidden by RBAC (${stderr})`,
+          );
+          continue;
+        }
         patchFailures.push({
           pool: servicePool,
           service: activeServiceName,
-          stderr: sanitizeForTerminal(patchResult.stderr.trim()),
+          stderr,
         });
       } else {
         patchedServices.push(activeServiceName);
@@ -300,6 +410,7 @@ export async function flipSelectorsToPreviousBuild(opts: {
   previousBuildId: string;
   safePreviousBuild: string;
   projectId?: string | undefined;
+  failurePolicy?: EdgeFailurePolicy;
   plan: RevertSelectorPlan;
   state: AdapterState;
   registry: string | undefined;
@@ -369,6 +480,7 @@ export async function flipSelectorsToPreviousBuild(opts: {
         namespace,
         targetBuildId: currentBuildId,
         registry: opts.registry,
+        ...(opts.failurePolicy ? { failurePolicy: opts.failurePolicy } : {}),
         targetImageDigest: state.routingImageDigests?.[currentBuildId],
         targetPlatform: state.targetPlatforms?.[currentBuildId],
       });

@@ -5,6 +5,8 @@ export interface RoutingRevision {
   image: string;
   internalSecretRef: string | null;
   nodeArchitecture: string | null;
+  failOpen?: boolean;
+  deploymentId?: string | null;
 }
 
 type KubernetesWorkload = {
@@ -41,7 +43,7 @@ export async function readTrustedRoutingRevision(options: {
   deploymentUid: string | undefined;
   namespace: string;
   targetBuildId: string;
-  live: RoutingRevision & { imageTag: string };
+  live: Omit<RoutingRevision, "failOpen"> & { imageTag: string; failOpen?: boolean | null };
 }): Promise<RoutingRevision> {
   const { deploymentName, deploymentUid, namespace, targetBuildId, live } = options;
   const refuse = (reason: string): never => {
@@ -72,6 +74,8 @@ export async function readTrustedRoutingRevision(options: {
       image: live.image,
       internalSecretRef: live.internalSecretRef,
       nodeArchitecture: live.nodeArchitecture,
+      failOpen: live.failOpen ?? false,
+      deploymentId: live.deploymentId ?? null,
     });
   }
   for (const item of items) {
@@ -118,12 +122,16 @@ export async function readTrustedRoutingRevision(options: {
       image: routing.image,
       internalSecretRef: secretRef?.name ?? null,
       nodeArchitecture,
+      failOpen: env.some((entry) => entry?.name === "ROUTING_FAIL_OPEN" && entry.value === "true"),
+      deploymentId: env.find((entry) => entry?.name === "NEXT_DEPLOYMENT_ID")?.value ?? null,
     });
   }
   const target = candidates[0];
   if (!target) return refuse("no retained workload revision matches the requested build");
   if (candidates.some((candidate) => JSON.stringify(candidate) !== JSON.stringify(target))) {
-    return refuse("retained workload revisions disagree on the image, Secret, or architecture");
+    return refuse(
+      "retained workload revisions disagree on the image, Secret, architecture, or runtime configuration",
+    );
   }
   return target;
 }

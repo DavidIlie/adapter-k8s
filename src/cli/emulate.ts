@@ -11,10 +11,21 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { outputDirName } from "./infrastructure-validation.js";
-import { execCapture, execOrThrow } from "./exec.js";
+import { execCapture, execOrThrow, EXEC_TIMEOUTS } from "./exec.js";
+import {
+  EMIT_BUILD_NONCE_ENV,
+  generateEmitBuildNonce,
+  invalidateBuildHandoffSync,
+  verifyEmitBuildHandoff,
+} from "../build-handoff.js";
 import { sanitizeForTerminal } from "./terminal.js";
 import { resolveContainerCli, CONTAINER_CLI_CANDIDATES } from "./container-runtime.js";
 import { COMPRESSION_ENVOY_IMAGE } from "../emit/envoy-compression.js";
+import {
+  checkSupportedNodeVersion,
+  MINIMUM_RUNTIME_NODE_VERSION,
+  probeScopedCaseInsensitiveRegex,
+} from "../next-runtime/version.js";
 
 const DIM = "\x1b[2m";
 const BOLD = "\x1b[1m";
@@ -30,13 +41,21 @@ export const EMULATE_ENVOY_IMAGE = COMPRESSION_ENVOY_IMAGE;
 export const EMULATE_VALKEY_IMAGE =
   "valkey/valkey@sha256:f0ba225266310efba5fb33383e21c64fbd07907304224786c780606e7ebd7327";
 
-export function assertEmulateNodeVersion(version = process.versions.node): void {
-  const major = Number.parseInt(version.split(".")[0] ?? "", 10);
-  if (!Number.isInteger(major) || major < 24) {
+export function assertEmulateNodeVersion(version?: string): void {
+  const actual = version ?? process.versions.node;
+  const support = checkSupportedNodeVersion(actual);
+  if (!support.supported) {
     throw new Error(
-      `adapter-k8s emulate requires Node.js 24 or newer because generated route regexps use ` +
-        `scoped modifiers; current host is ${version}. Other CLI commands follow the package's ` +
-        `broader Node.js engines range.`,
+      `adapter-k8s emulate requires Node.js >= ${MINIMUM_RUNTIME_NODE_VERSION} because generated ` +
+        `route regexps use scoped \`(?i:...)\` modifiers and earlier Node 24 releases have a V8 ` +
+        `regexp interpreter bug; current host is ${actual} (${support.reason}). Other CLI ` +
+        `commands follow the package's broader Node.js engines range.`,
+    );
+  }
+  if (version === undefined && !probeScopedCaseInsensitiveRegex()) {
+    throw new Error(
+      `adapter-k8s emulate detected a broken V8 scoped case-insensitive regexp (\`(?i:...)\`) ` +
+        `evaluation on Node.js ${actual}. Use Node.js >= ${MINIMUM_RUNTIME_NODE_VERSION}.`,
     );
   }
 }
@@ -136,13 +155,27 @@ ${DIM}Local Envoy → routing service → pool request path${RESET}
   ${CYAN}Pool Server${RESET}       :3000 ${DIM}(handler invocation)${RESET}
 `);
 
-  // --- 1. Build if needed ---
+  const outputDir = path.join(projectDir, ".k8s-adapter", outputDirName());
+
+  // --- 1. Build if needed (with nonce + BUILD_ID handoff verification so a `next build` whose
+  // conditional `adapterPath` was disabled can never silently emulate stale adapter output) ---
   if (!skipBuild) {
     console.log(`${DIM}[build]${RESET} Running next build...`);
-    await execOrThrow("npx", ["next", "build"], { cwd: projectDir });
+    invalidateBuildHandoffSync(outputDir);
+    const buildNonce = generateEmitBuildNonce();
+    await execOrThrow("npx", ["next", "build"], {
+      cwd: projectDir,
+      timeoutMs: EXEC_TIMEOUTS.build,
+      env: { [EMIT_BUILD_NONCE_ENV]: buildNonce },
+    });
+    verifyEmitBuildHandoff({
+      projectDir,
+      outputDir,
+      expectedNonce: buildNonce,
+      command: "emulate",
+    });
   }
 
-  const outputDir = path.join(projectDir, ".k8s-adapter", outputDirName());
   if (!existsSync(outputDir)) {
     console.error(`${RED}No build output found at ${outputDir}${RESET}`);
     console.error(`Run ${BOLD}npx next build${RESET} with NEXT_ADAPTER_PATH set first.`);
@@ -244,14 +277,16 @@ ${DIM}Local Envoy → routing service → pool request path${RESET}
     const poolsDir = path.join(outputDir, "pools");
     if (existsSync(poolsDir)) {
       for (const pool of readdirSync(poolsDir)) {
-        const ctxConfig = path.join(poolsDir, pool, "context", "config");
-        if (existsSync(ctxConfig)) {
-          for (const f of readdirSync(ctxConfig)) {
-            const dest = path.join(configDir, f);
-            // Always overwrite: a stale copy from a previous build made the emulated
-            // pool 404 routes that exist in the fresh manifest (config/ kept a Jul-13
-            // pool-manifest while the context had the current one).
-            copyFileSync(path.join(ctxConfig, f), dest);
+        for (const sub of ["content", "context"]) {
+          const ctxConfig = path.join(poolsDir, pool, sub, "config");
+          if (existsSync(ctxConfig)) {
+            for (const f of readdirSync(ctxConfig)) {
+              const dest = path.join(configDir, f);
+              // Always overwrite: a stale copy from a previous build made the emulated
+              // pool 404 routes that exist in the fresh manifest (config/ kept a Jul-13
+              // pool-manifest while the context had the current one).
+              copyFileSync(path.join(ctxConfig, f), dest);
+            }
           }
         }
       }

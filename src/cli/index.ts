@@ -30,6 +30,7 @@ const BOOLEAN_FLAGS = new Set([
   "allow-no-network-policy",
   "allow-mutable-tags",
   "allow-unretained-manifest",
+  "allow-unverified-cutover-image",
   "standard",
   // GitOps PR1 (emit): render the committable bundle instead of deploying, and the
   // explicit first-deploy assertion (never inferred — see resolvePreviousBuildId).
@@ -61,17 +62,50 @@ const VALUE_FLAGS = new Set([
   "cutover",
   // Digest-pinned image the in-cluster cutover Job pulls (`--cutover job`).
   "cutover-image",
+  // Forward GitOps rollback bundle target build id (`emit --rollback-to <buildId>`).
+  "rollback-to",
   // emit: render (default) or skip the pre-rendered manifests/all.yaml.
   "manifests",
 ]);
 
+/** Classic edit distance, bounded use: flag names are short and there are a few dozen. */
+function editDistance(a: string, b: string): number {
+  const row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let previous = row[0]!;
+    row[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const current = row[j]!;
+      row[j] = Math.min(row[j]! + 1, row[j - 1]! + 1, previous + (a[i - 1] === b[j - 1] ? 0 : 1));
+      previous = current;
+    }
+  }
+  return row[b.length]!;
+}
+
+/** The known flag an unknown one most plausibly meant, as ` Did you mean --x?`, or "". */
+function suggestFlag(unknown: string): string {
+  const squash = (flag: string) => flag.replaceAll("-", "").toLowerCase();
+  let best: { flag: string; distance: number } | undefined;
+  for (const flag of [...BOOLEAN_FLAGS, ...VALUE_FLAGS]) {
+    if (flag.length === 1) continue;
+    // `--dryrun`, `--dry_run`, `--DryRun` are the same flag to the person typing.
+    const distance =
+      squash(flag) === squash(unknown.replaceAll("_", "-")) ? 0 : editDistance(flag, unknown);
+    if (distance <= 2 && (!best || distance < best.distance)) best = { flag, distance };
+  }
+  return best ? ` Did you mean --${best.flag}?` : "";
+}
+// Repeatable value flags collect every occurrence into a string[] in flag order.
+const REPEATABLE_VALUE_FLAGS = new Set(["sops-age-recipient"]);
+
 export function parseArgs(argv: string[]): {
   command: string;
-  flags: Record<string, string | boolean>;
+  flags: Record<string, string | boolean | string[]>;
 } {
   const args = argv.slice(2);
   const command = args[0] ?? "help";
-  const flags: Record<string, string | boolean> = {};
+  const flags: Record<string, string | boolean | string[]> = {};
 
   for (let i = 1; i < args.length; i++) {
     const arg = args[i]!;
@@ -87,26 +121,46 @@ export function parseArgs(argv: string[]): {
       }
       if (BOOLEAN_FLAGS.has(key)) {
         if (inlineValue !== undefined) {
-          console.warn(`Warning: --${key} is a boolean flag; ignoring "=${inlineValue}"`);
+          // A boolean flag has no "off" spelling. `--yes=false` used to be a warning followed
+          // by the flag being SET, i.e. the opposite of what was typed, and the command ran:
+          // an unpinned-context confirmation granted by someone who wrote "false". Same
+          // posture as an unknown flag: nothing runs until every argument is understood.
+          throw new Error(
+            `Flag --${key} is a boolean and takes no value (got "=${inlineValue}"). Pass ` +
+              `--${key} to turn it on, or leave it out. Nothing was run.`,
+          );
         }
         flags[key] = true;
-      } else if (VALUE_FLAGS.has(key)) {
+      } else if (VALUE_FLAGS.has(key) || REPEATABLE_VALUE_FLAGS.has(key)) {
+        let value: string;
         if (inlineValue !== undefined) {
           if (!inlineValue) throw new Error(`Flag --${key} requires a non-empty value`);
-          flags[key] = inlineValue;
+          value = inlineValue;
         } else {
           const nextArg = args[i + 1];
           if (!nextArg || nextArg.startsWith("-")) {
             throw new Error(`Flag --${key} requires a value (e.g. --${key}=VALUE)`);
           }
-          flags[key] = nextArg;
+          value = nextArg;
           i++;
         }
+        if (REPEATABLE_VALUE_FLAGS.has(key)) {
+          const existing = flags[key];
+          if (Array.isArray(existing)) existing.push(value);
+          else flags[key] = [value];
+        } else {
+          flags[key] = value;
+        }
       } else {
-        // Unknown flag — warn so a typo (e.g. `--dryrun`) is visible instead of silently
-        // registering a flag nobody reads. Never consume the next arg: we cannot know
-        // whether it was meant as this flag's value or as a positional.
-        console.warn(`Warning: unknown flag --${key} (ignored)`);
+        // An unknown flag is an ERROR, not a warning. This used to print a warning and carry
+        // on, which is the dangerous direction for exactly the flags people mistype:
+        // `deploy --dryrun` ran a real deploy and `destroy --dryrun` a real teardown, with
+        // one easily missed line of output saying the safety flag had been ignored. Nothing
+        // runs until every argument is understood.
+        throw new Error(
+          `Unknown flag --${key}.${suggestFlag(key)} Nothing was run. ` +
+            `See \`adapter-k8s help\` for the supported flags.`,
+        );
       }
     } else if (arg.startsWith("-") && arg.length > 1) {
       // Short flags (e.g. -y) are always booleans.
@@ -114,10 +168,19 @@ export function parseArgs(argv: string[]): {
       if (BOOLEAN_FLAGS.has(key)) {
         flags[key] = true;
       } else {
-        console.warn(`Warning: unknown flag -${key} (ignored)`);
+        throw new Error(
+          `Unknown flag -${key}. Nothing was run. See \`adapter-k8s help\` for the ` +
+            `supported flags.`,
+        );
       }
-    } else {
-      console.warn(`Warning: unexpected argument "${arg}" (ignored)`);
+    } else if (command !== "help") {
+      // No command takes a positional argument, so a stray one is a mistake too — most often
+      // a value typed after a boolean flag (`--dry-run false`) or a forgotten `--`. `help` is
+      // exempt so `adapter-k8s help deploy` still prints the help.
+      throw new Error(
+        `Unexpected argument ${JSON.stringify(arg)}: commands take flags only. Nothing was ` +
+          `run. See \`adapter-k8s help\`.`,
+      );
     }
   }
 
@@ -139,7 +202,35 @@ export function parseArgs(argv: string[]): {
     }
   }
 
+  // Enforce --port integer range when provided.
+
   return { command, flags };
+}
+
+/**
+ * What `init` prints when it is run without --project-id / --host.
+ *
+ * The old message only named the two flags. `init` is the GKE provisioning command, but the
+ * README's quick start is an EXISTING cluster, so the people who hit this message most are
+ * the ones it gave nothing to: it read as "you forgot a flag" when the answer is "you do
+ * not need this command". Say what init is for, and what to do instead.
+ */
+export function initRequirementsMessage(): string[] {
+  return [
+    "Error: `init` provisions Google Cloud infrastructure (a GKE cluster, an Artifact Registry",
+    "repository, a static IP, a bucket) and needs --project-id and --host.",
+    "  Example:  npx adapter-k8s init --project-id my-project --host app.example.com",
+    "  Multiple: npx adapter-k8s init --project-id my-project --host app.example.com,api.example.com",
+    "",
+    "Deploying to a cluster that already exists (k3s, Talos, EKS, AKS, or a GKE cluster you",
+    "manage yourself)? You do not need `init`. Instead:",
+    "  1. Write adapter.config.mjs with `target: defineTarget({ cluster: kubernetesCluster(), ... })`.",
+    "     The target components and a complete example are in the package's docs/targets.md.",
+    "  2. Create .k8s-adapter/infrastructure.json with the registry and release identity:",
+    '       { "containerRegistry": "ghcr.io/you/app", "releaseName": "my-app", "namespace": "my-app" }',
+    "     and ignore .k8s-adapter/* in .gitignore (keeping !.k8s-adapter/gitops/ and !.k8s-adapter/gitops.*/ for GitOps bundles).",
+    "  3. Check it without touching the cluster: npx next build && npx adapter-k8s deploy --dry-run",
+  ];
 }
 
 export function resolveCliReleaseName(options: {
@@ -183,7 +274,8 @@ Options:
   --release-name <name>    Helm release name (default: verified build/infra metadata, then directory)
   --namespace <name>       Kubernetes namespace (init; default: persisted value or default)
   --standard               Provision a GKE Standard cluster instead of Autopilot (init)
-  --skip-build             Skip next build (deploy, emulate)
+  --skip-build             Skip next build and reuse the existing adapter output (deploy,
+                              emit, emulate)
   --skip-push              Skip docker build + push (deploy)
   --skip-cleanup           Keep outgoing capacity and superseded resources after cutover
                           (deploy, rollback); retained resources continue to incur costs
@@ -216,6 +308,10 @@ Options:
                               inline: verbatim chart with a loud warning (emit)
   --sops-config <path>     Explicit sops config file (emit --secrets sops; default: walk
                               up from the bundle directory for .sops.yaml)
+  --sops-age-recipient <age1...>
+                           Encrypt directly to this public age recipient without a
+                              .sops.yaml config (emit --secrets sops; repeatable;
+                              cannot be combined with --sops-config)
   --cutover <mode>         none (default): the sync never repoints traffic; cut over per
                               docs/ci-cd.md. job: the bundle chart renders the in-cluster
                               cutover Job (plain versioned Job + RBAC + emit-metadata CM);
@@ -223,13 +319,23 @@ Options:
                               after its gate battery passes (emit)
   --cutover-image <ref>    Digest-pinned image the cutover Job pulls (emit --cutover job).
                               Required; name@sha256:<64 hex>. :latest is refused.
+  --rollback-to <buildId>  Emit a FORWARD GitOps rollback bundle re-promoting a retained
+                              previous build through a fresh cutover Job (emit; never
+                              \`git revert\` a bundle PR). Refuses if that build is not the
+                              retained previous build or its resources are gone.
+  --allow-unverified-cutover-image
+                           Air-gapped opt-in for \`emit --rollback-to\`: allow an explicit
+                              --cutover-image with a distinct digest when OCI labels cannot
+                              be inspected offline (still refuses verified-legacy images and
+                              repository aliases of an unverified prior digest).
   --manifests <mode>       render (default): also write manifests/all.yaml (helm template)
                               for raw-YAML appliers. skip: chart/ + values/ only, for
                               Flux HelmRelease / Argo CD Helm consumers (emit)
   --dry-run                Show what would be done without executing
 
 Flags may be given as --flag value or --flag=value. Boolean flags (e.g. --dry-run)
-never take a value.
+never take a value. An unknown flag, a stray argument, or a value on a boolean flag
+(--yes=false) is an error and nothing runs.
   `);
 }
 
@@ -323,13 +429,7 @@ async function main(): Promise<void> {
       const initNamespace = (flags["namespace"] as string | undefined) ?? persistedNamespace;
 
       if (!projectId || hosts.length === 0) {
-        console.error("Error: --project-id and --host are required for init");
-        console.error(
-          "  Example: npx adapter-k8s init --project-id my-project --host app.example.com",
-        );
-        console.error(
-          "  Multiple: npx adapter-k8s init --project-id my-project --host app.example.com,api.example.com",
-        );
+        for (const line of initRequirementsMessage()) console.error(line);
         process.exit(1);
       }
 
@@ -370,6 +470,17 @@ async function main(): Promise<void> {
         if (sopsConfig !== undefined && secrets !== "sops") {
           throw new Error(`Flag --sops-config only applies with --secrets sops`);
         }
+        const sopsAgeRecipients = flags["sops-age-recipient"] as string[] | undefined;
+        if (sopsAgeRecipients !== undefined && secrets !== "sops") {
+          throw new Error(`Flag --sops-age-recipient only applies with --secrets sops`);
+        }
+        if (sopsConfig !== undefined && sopsAgeRecipients !== undefined) {
+          throw new Error(
+            `Flags --sops-config and --sops-age-recipient cannot be combined: pass either a ` +
+              `.sops.yaml config or explicit age recipients.`,
+          );
+        }
+        const rollbackTo = flags["rollback-to"] as string | undefined;
         const cutover = flags["cutover"] as string | undefined;
         if (cutover !== undefined && cutover !== "none" && cutover !== "job") {
           throw new Error(
@@ -377,8 +488,12 @@ async function main(): Promise<void> {
           );
         }
         const cutoverImage = flags["cutover-image"] as string | undefined;
-        if (cutoverImage !== undefined && cutover !== "job") {
-          throw new Error(`Flag --cutover-image only applies with --cutover job`);
+        if (cutoverImage !== undefined && cutover !== "job" && rollbackTo === undefined) {
+          throw new Error(`Flag --cutover-image only applies with --cutover job or --rollback-to`);
+        }
+        const allowUnverifiedCutoverImage = flags["allow-unverified-cutover-image"] === true;
+        if (allowUnverifiedCutoverImage && rollbackTo === undefined) {
+          throw new Error(`Flag --allow-unverified-cutover-image only applies with --rollback-to`);
         }
         const manifests = flags["manifests"] as string | undefined;
         if (manifests !== undefined && manifests !== "render" && manifests !== "skip") {
@@ -386,10 +501,11 @@ async function main(): Promise<void> {
             `Flag --manifests must be "render" or "skip" (got ${JSON.stringify(manifests)})`,
           );
         }
+        const skipBuildFlag = flags["skip-build"] === true;
         await runEmit({
           projectDir,
           releaseName,
-          skipBuild: flags["skip-build"] === true,
+          skipBuild: skipBuildFlag,
           skipPush: flags["skip-push"] === true,
           allowMutableTags: flags["allow-mutable-tags"] === true,
           allowNoNetworkPolicy: flags["allow-no-network-policy"] === true,
@@ -400,8 +516,11 @@ async function main(): Promise<void> {
             : {}),
           ...(secrets ? { secrets } : {}),
           ...(sopsConfig !== undefined ? { sopsConfig } : {}),
+          ...(sopsAgeRecipients !== undefined ? { sopsAgeRecipients } : {}),
           ...(cutover !== undefined ? { cutover } : {}),
           ...(cutoverImage !== undefined ? { cutoverImage } : {}),
+          ...(rollbackTo !== undefined ? { rollbackTo } : {}),
+          ...(allowUnverifiedCutoverImage ? { allowUnverifiedCutoverImage: true } : {}),
           ...(manifests !== undefined ? { manifests } : {}),
         });
         break;

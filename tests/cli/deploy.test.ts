@@ -8,6 +8,7 @@ import * as exec from "../../src/cli/exec.js";
 // guard) moved to src/pipeline/ in GitOps PR1; their unit tests live in tests/pipeline/ now.
 import {
   buildHelmUpgradeArgs,
+  buildHelmRouteRefreshTemplateArgs,
   discoverClusterPodCidr,
   discoverClusterNodeCidrs,
   discoverNodeCidrsFromCluster,
@@ -88,7 +89,23 @@ describe("buildHelmUpgradeArgs", () => {
       previousBuildId: "123old",
     });
 
-    expect(args.join(" ")).toContain("activeBuildId=b-123old");
+    expect(args.join(" ")).toContain("--set-string activeBuildId=b-123old");
+    expect(args.join(" ")).toContain("--set-string previousBuildId=b-123old");
+  });
+
+  it("passes null-like build IDs and boolean-like pool names as Helm strings", () => {
+    const args = buildHelmUpgradeArgs({
+      releaseName: "my-app",
+      chartPath: ".k8s-adapter/output/chart",
+      buildId: "null",
+      registry: "us-central1-docker.pkg.dev/my-project/nextjs",
+      previousBuildId: null,
+      defaultPool: "true",
+    });
+    expect(args.join(" ")).toContain("--set-string global.image.tag=null");
+    expect(args.join(" ")).toContain("--set-string build.id=null");
+    expect(args.join(" ")).toContain("--set-string activeBuildId=null");
+    expect(args.join(" ")).toContain("--set-string activeDefaultPool=true");
   });
 
   it("keeps the origin on the outgoing default pool until cutover", () => {
@@ -104,6 +121,80 @@ describe("buildHelmUpgradeArgs", () => {
 
     expect(args.join(" ")).toContain("activeDefaultPool=ssr");
     expect(args.join(" ")).not.toContain("activeDefaultPool=api");
+  });
+
+  it("passes establishedPools via --set-json and rejects unsafe pool names", () => {
+    const args = buildHelmUpgradeArgs({
+      releaseName: "my-app",
+      chartPath: ".k8s-adapter/output/chart",
+      buildId: "new-build",
+      registry: "ghcr.io/example/app",
+      previousBuildId: "old-build",
+      defaultPool: "web",
+      previousDefaultPool: "web",
+      establishedPools: ["web", "true", "123"],
+    });
+
+    const jsonIdx = args.indexOf("--set-json");
+    expect(jsonIdx).toBeGreaterThan(-1);
+    expect(args[jsonIdx + 1]).toBe('establishedPools=["web","true","123"]');
+    expect(args.join(" ")).toContain("--set-string retainedFallbackPool=");
+
+    const withRetained = buildHelmUpgradeArgs({
+      releaseName: "my-app",
+      chartPath: ".k8s-adapter/output/chart",
+      buildId: "new-build",
+      registry: "ghcr.io/example/app",
+      previousBuildId: "old-build",
+      establishedPools: ["oldpool"],
+      retainedFallbackPool: "oldpool",
+    });
+    expect(withRetained.join(" ")).toContain("--set-string retainedFallbackPool=oldpool");
+
+    expect(() =>
+      buildHelmUpgradeArgs({
+        releaseName: "my-app",
+        chartPath: ".k8s-adapter/output/chart",
+        buildId: "new-build",
+        registry: "ghcr.io/example/app",
+        previousBuildId: "old-build",
+        establishedPools: ["web", "bad,pool"],
+      }),
+    ).toThrow(/Invalid pool name/);
+
+    expect(() =>
+      buildHelmUpgradeArgs({
+        releaseName: "my-app",
+        chartPath: ".k8s-adapter/output/chart",
+        buildId: "new-build",
+        registry: "ghcr.io/example/app",
+        previousBuildId: "old-build",
+        establishedPools: ["oldpool"],
+        retainedFallbackPool: "bad,pool",
+      }),
+    ).toThrow(/Invalid pool name/);
+  });
+
+  it("builds post-cutover HTTPRoute refresh helm template args with all pools established", () => {
+    const args = buildHelmRouteRefreshTemplateArgs({
+      releaseName: "my-app",
+      chartPath: ".k8s-adapter/output/chart",
+      buildId: "123new",
+      defaultPool: "api",
+      establishedPools: ["web", "api"],
+      namespace: "apps",
+    });
+
+    expect(args).toContain("template");
+    expect(args).toContain("--show-only");
+    expect(args).toContain("templates/http-route.yaml");
+    expect(args).toContain("--namespace");
+    expect(args).toContain("apps");
+    expect(args.join(" ")).toContain("--set-string activeBuildId=b-123new");
+    expect(args.join(" ")).toContain("--set-string activeDefaultPool=api");
+    expect(args.join(" ")).toContain('--set-json establishedPools=["web","api"]');
+    expect(args.join(" ")).toContain("--set-string retainedFallbackPool=");
+    expect(args.join(" ")).toContain("--set global.networkPolicy.strict=false");
   });
 });
 

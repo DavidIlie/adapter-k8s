@@ -353,7 +353,7 @@ ${b}Request Flow${x}
     ...(poolDeploys.length > 0 ? poolDeploys.map(fmtDeploy) : [`  ${y}●${x} no pools deployed`]),
     ``,
     `${d}Config: routing-manifest.json, pool-manifest.json${x}`,
-    `${d}Health: /healthz on :3000${x}`,
+    `${d}Health: /healthz (liveness), /readyz (readiness) on :3000${x}`,
   ].join("\n");
 
   const gkeContent = [

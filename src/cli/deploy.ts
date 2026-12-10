@@ -1,5 +1,6 @@
 // src/cli/deploy.ts
 import path from "node:path";
+import { edgeFailurePolicy } from "../cutover/edge-policy.js";
 import { isIP } from "node:net";
 import { infrastructurePath, outputDirName } from "./infrastructure-validation.js";
 import {
@@ -11,7 +12,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import readline from "node:readline";
-import { execOrThrow, execCapture, EXEC_TIMEOUTS } from "./exec.js";
+import { execOrThrow, execCapture, execCaptureStdin, EXEC_TIMEOUTS } from "./exec.js";
+import {
+  EMIT_BUILD_NONCE_ENV,
+  generateEmitBuildNonce,
+  invalidateBuildHandoffSync,
+  verifyEmitBuildHandoff,
+} from "../build-handoff.js";
 import { readState, StateUnavailableError, type AdapterState } from "./state.js";
 import { discoverBuildPools, recordedBuildPools } from "./pool-topology.js";
 import { retainRemovedPoolResources } from "./stable-pool-resources.js";
@@ -22,7 +29,12 @@ import { retainRemovedPoolResources } from "./stable-pool-resources.js";
 // boundary the orchestration tests mock stays authoritative for "revert the edge".
 import { runCutover } from "../cutover/run.js";
 import { inspectNativePoolRouting } from "./native-pool-routing.js";
-import { isNativePoolRoutingRoute } from "../emit/native-pool-routing.js";
+import {
+  findUnestablishedPools,
+  isNativePoolRoutingRoute,
+  resolveEstablishedPools,
+} from "../emit/native-pool-routing.js";
+import { httpRouteName } from "../emit/templates/gateway.js";
 import { createEdgeRecovery } from "../cutover/edge.js";
 import { CutoverExitError } from "../cutover/inputs.js";
 import { retainLiveRoutingManifest, revertRoutingServiceToBuild } from "../cutover/edge.js";
@@ -70,6 +82,7 @@ import {
 import { sanitizeForTerminal } from "./terminal.js";
 import { resolveContainerCli } from "./container-runtime.js";
 import { parsePoolImageLayout } from "../pool-image-layout.js";
+import { resolveImageRepositoriesFromMetadata } from "../image-repositories.js";
 // GitOps PR1: the pipeline-safe steps (A2 fingerprints, A6/A7 image build/push, A8 digest
 // resolution, B2 collision guards) live in src/pipeline/ so `emit` can run them in CI.
 // Deploy re-exports the moved functions below so existing importers keep working.
@@ -530,6 +543,21 @@ export function buildHelmUpgradeArgs(options: {
   helmUpgradeMode?: HelmUpgradeMode;
   /** Explicit on every invocation so --reuse-values cannot retain an earlier enablement. */
   nativePoolRouting?: boolean;
+  /** Dry-run preview only: show placeholders instead of `strict=false` for deploy-time CIDRs. */
+  dryRunNetworkPolicyPlaceholders?: { podCidrs?: boolean; nodeCidrs?: boolean };
+  /**
+   * Pools whose stable `<release>-<pool>` Services already select ready endpoints before
+   * E1 cutover. When omitted, the chart's values.yaml default (all incoming
+   * pools) applies; `runDeploy` always passes this explicitly so newly added pools stay
+   * out of HTTPRoute rules until cutover establishes them.
+   */
+  establishedPools?: readonly string[];
+  /**
+   * Council R1: removed pool whose stable Service CLI `deploy` retained via
+   * `retainRemovedPoolResources` for a disjoint pool rename (no overlap between incoming
+   * pools and `establishedPools`). Omitted/empty everywhere else (including GitOps `emit`).
+   */
+  retainedFallbackPool?: string;
 }): string[] {
   const {
     releaseName,
@@ -546,16 +574,26 @@ export function buildHelmUpgradeArgs(options: {
     imageDigests,
     poolHealthCheckPath,
     helmUpgradeMode = "server-side",
+    dryRunNetworkPolicyPlaceholders,
+    establishedPools,
+    retainedFallbackPool,
   } = options;
   const namespace = resolveK8sNamespace(configuredNamespace);
   // H2: these values land in `helm --set` assignments — reject helm metacharacters
   // (","  "\"  quotes) before they can split one assignment into several. The buildId
   // comes from generateBuildId()/git refs and the registry from infrastructure.json.
+  assertSafeReleaseName(releaseName);
   assertSafeBuildId(buildId);
   assertSafeImageRegistry(registry);
   if (previousBuildId) assertSafeBuildId(previousBuildId);
   if (defaultPool !== undefined) assertSafePoolName(defaultPool);
   if (previousDefaultPool !== undefined) assertSafePoolName(previousDefaultPool);
+  if (establishedPools !== undefined) {
+    for (const pool of establishedPools) assertSafePoolName(pool);
+  }
+  if (retainedFallbackPool !== undefined && retainedFallbackPool !== "") {
+    assertSafePoolName(retainedFallbackPool);
+  }
   const args = [
     "upgrade",
     "--install",
@@ -567,27 +605,36 @@ export function buildHelmUpgradeArgs(options: {
     "--namespace",
     namespace,
     "--create-namespace",
-    "--set",
+    "--set-string",
     `global.image.tag=${buildId}`,
-    "--set",
+    "--set-string",
     `global.image.registry=${registry}`,
-    "--set",
+    "--set-string",
     `build.id=${buildId}`,
-    "--set",
+    "--set-string",
     `activeBuildId=${sanitizeK8sName(previousBuildId ?? buildId)}`,
     "--set",
     `nativePoolRouting=${options.nativePoolRouting === true}`,
   ];
 
   if (defaultPool !== undefined) {
-    args.push("--set", `activeDefaultPool=${previousDefaultPool ?? defaultPool}`);
+    args.push("--set-string", `activeDefaultPool=${previousDefaultPool ?? defaultPool}`);
+  }
+
+  if (establishedPools !== undefined) {
+    // --set-json keeps boolean/numeric pool names ("true", "123") as strings (N61) and
+    // represents an empty list as `[]` rather than a 1-element `[""]` slice.
+    args.push("--set-json", `establishedPools=${JSON.stringify(establishedPools)}`);
+    args.push("--set-string", `retainedFallbackPool=${retainedFallbackPool ?? ""}`);
+  } else if (retainedFallbackPool !== undefined && retainedFallbackPool !== "") {
+    args.push("--set-string", `retainedFallbackPool=${retainedFallbackPool}`);
   }
 
   if (poolHealthCheckPath !== undefined) {
     // Validated at the consumption point like every other --set value; it also lands in a bare
     // YAML scalar inside the rendered HealthCheckPolicy.
     assertSafeProbePath(poolHealthCheckPath, "poolHealthCheckPath");
-    args.push("--set", `poolHealthCheckPath=${poolHealthCheckPath}`);
+    args.push("--set-string", `poolHealthCheckPath=${poolHealthCheckPath}`);
   }
 
   // S7: pin every image this deploy pushed to its immutable digest. Validated here for the
@@ -600,25 +647,29 @@ export function buildHelmUpgradeArgs(options: {
       );
     }
     if (key === "routingService") {
-      args.push("--set", `routingService.image.digest=${digest}`);
+      args.push("--set-string", `routingService.image.digest=${digest}`);
     } else {
       assertSafePoolName(key);
-      args.push("--set", `pools.${key}.image.digest=${digest}`);
+      args.push("--set-string", `pools.${key}.image.digest=${digest}`);
     }
   }
 
   if (previousBuildId) {
-    args.push("--set", `previousBuildId=${previousBuildId}`);
+    args.push("--set-string", `previousBuildId=${sanitizeK8sName(previousBuildId)}`);
   }
 
   // NetworkPolicy interface with the chart: discovered cluster pod CIDR(s), passed as a
   // helm brace list (CIDRs contain no commas, so no escaping needed).
   if (podCidrs) {
     args.push("--set", `global.networkPolicy.podCidrs={${podCidrs}}`);
+  } else if (dryRunNetworkPolicyPlaceholders?.podCidrs) {
+    args.push("--set", "global.networkPolicy.podCidrs={<discovered at deploy time>}");
   }
   // S22: the strict posture's kubelet allowance. Same brace-list shape.
   if (nodeCidrs) {
     args.push("--set", `global.networkPolicy.nodeCidrs={${nodeCidrs}}`);
+  } else if (dryRunNetworkPolicyPlaceholders?.nodeCidrs) {
+    args.push("--set", "global.networkPolicy.nodeCidrs={<discovered at deploy time>}");
   } else {
     // values.yaml defaults `strict: true`, and the chart `fail`s at RENDER time when strict
     // is on without nodeCidrs (VERIFIED against real helm: an empty list is falsy, so
@@ -633,6 +684,66 @@ export function buildHelmUpgradeArgs(options: {
     args.push("-f", overridesFile);
   }
 
+  return args;
+}
+
+/**
+ * Build `helm template` argv to re-render ONLY `templates/http-route.yaml` after cutover E1
+ * establishes newly added pools. Re-applying only the HTTPRoute adds the new
+ * pool's direct path/header/catch-all rules without re-running `helm upgrade` (which would
+ * touch immutable Jobs or create a redundant release revision).
+ */
+export function buildHelmRouteRefreshTemplateArgs(options: {
+  releaseName: string;
+  chartPath: string;
+  buildId: string;
+  defaultPool: string;
+  establishedPools: readonly string[];
+  namespace?: string;
+  overridesFile?: string;
+}): string[] {
+  const {
+    releaseName,
+    chartPath,
+    buildId,
+    defaultPool,
+    establishedPools,
+    namespace: configuredNamespace,
+    overridesFile,
+  } = options;
+  const namespace = resolveK8sNamespace(configuredNamespace);
+  assertSafeReleaseName(releaseName);
+  assertSafeBuildId(buildId);
+  assertSafePoolName(defaultPool);
+  for (const pool of establishedPools) assertSafePoolName(pool);
+  const safeBuildId = sanitizeK8sName(buildId);
+  const args = [
+    "template",
+    releaseName,
+    chartPath,
+    "--namespace",
+    namespace,
+    "--show-only",
+    "templates/http-route.yaml",
+    "--set-string",
+    `activeBuildId=${safeBuildId}`,
+    "--set-string",
+    `previousBuildId=${safeBuildId}`,
+    "--set-string",
+    `activeDefaultPool=${defaultPool}`,
+    "--set-string",
+    `previousDefaultPool=${defaultPool}`,
+    "--set-json",
+    `establishedPools=${JSON.stringify(establishedPools)}`,
+    "--set-string",
+    "retainedFallbackPool=",
+    // Avoid tripping network-policy.yaml's strict nodeCidrs guard when rendering only the route.
+    "--set",
+    "global.networkPolicy.strict=false",
+  ];
+  if (overridesFile && existsSync(overridesFile)) {
+    args.push("-f", overridesFile);
+  }
   return args;
 }
 
@@ -988,13 +1099,27 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
   // run performs no subprocess reads by contract and prints both capability-dependent forms.
   const helmUpgradeMode = dryRun ? null : await detectHelmUpgradeMode();
 
-  // 1. Run next build (adapter's onBuildComplete generates artifacts)
+  const outputDirRelative = path.join(".k8s-adapter", outputDirName());
+  const outputDir = path.join(projectDir, outputDirRelative);
+
+  // 1. Run next build (adapter's onBuildComplete generates artifacts) with nonce + BUILD_ID
+  // handoff verification so a `next build` whose conditional `adapterPath` was disabled can
+  // never ship a previous build's stale `.k8s-adapter/output/`.
   if (!skipBuild) {
     console.log("\n  → Running next build...");
     if (!dryRun) {
+      invalidateBuildHandoffSync(outputDir);
+      const buildNonce = generateEmitBuildNonce();
       await execOrThrow("npx", ["next", "build"], {
         cwd: projectDir,
         timeoutMs: EXEC_TIMEOUTS.build,
+        env: { [EMIT_BUILD_NONCE_ENV]: buildNonce },
+      });
+      verifyEmitBuildHandoff({
+        projectDir,
+        outputDir,
+        expectedNonce: buildNonce,
+        command: "deploy",
       });
     } else {
       console.log("    [dry-run] npx next build");
@@ -1002,8 +1127,6 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
   }
 
   // 2. Read build metadata to get buildId and pool names
-  const outputDirRelative = path.join(".k8s-adapter", outputDirName());
-  const outputDir = path.join(projectDir, outputDirRelative);
   const metadataPath = path.join(outputDir, "build-metadata.json");
   if (!existsSync(metadataPath)) {
     throw new Error(`Build metadata not found at ${metadataPath}. Did next build run?`);
@@ -1366,6 +1489,33 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
         `infrastructure.json, or pass --allow-no-network-policy to deploy without isolation ` +
         `deliberately.`,
     );
+  } else if (dryRun) {
+    // Dry-run performs no cluster discovery, but static CIDRs already present in the
+    // composition plan or build metadata can be shown accurately in the preview.
+    const staticPlanPodCidrs =
+      compositionSnapshot?.plan.operations.network.podCidrs.kind === "static"
+        ? compositionSnapshot.plan.operations.network.podCidrs.cidrs
+        : undefined;
+    const staticPlanNodeCidrs =
+      compositionSnapshot?.plan.operations.network.nodeCidrs.kind === "static"
+        ? compositionSnapshot.plan.operations.network.nodeCidrs.cidrs
+        : undefined;
+    const metaPodCidrs: string[] | undefined = Array.isArray(metadata.podCidrs)
+      ? metadata.podCidrs.filter((c: unknown): c is string => typeof c === "string")
+      : undefined;
+    const metaNodeCidrs: string[] | undefined = Array.isArray(metadata.nodeCidrs)
+      ? metadata.nodeCidrs.filter((c: unknown): c is string => typeof c === "string")
+      : undefined;
+    const staticPod: string[] | undefined =
+      staticPlanPodCidrs && staticPlanPodCidrs.length > 0 ? staticPlanPodCidrs : metaPodCidrs;
+    const staticNode: string[] | undefined =
+      staticPlanNodeCidrs && staticPlanNodeCidrs.length > 0 ? staticPlanNodeCidrs : metaNodeCidrs;
+    if (staticPod && staticPod.length > 0 && staticPod.every((c) => CIDR_LIST_RE.test(c))) {
+      podCidr = staticPod.join(",");
+    }
+    if (staticNode && staticNode.length > 0 && staticNode.every((c) => CIDR_LIST_RE.test(c))) {
+      nodeCidr = staticNode.join(",");
+    }
   }
 
   console.log(`  Pools: ${pools.join(", ")}`);
@@ -1529,12 +1679,22 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     const network = plannedMemorystore?.network;
     assertSafeProjectId(projectId);
     assertSafeRegion(cacheRegion);
+    const expectedName = cacheInstanceName(releaseName, namespace);
+    if (
+      infra.cacheRegion &&
+      ((infra.cacheInstanceName === undefined && namespace !== "default") ||
+        (infra.cacheInstanceName !== undefined && infra.cacheInstanceName !== expectedName))
+    ) {
+      throw new Error(
+        `Recorded managed cache does not match namespace-scoped instance "${expectedName}". ` +
+          `Move the release to BYO Valkey or remove the legacy instance before rebuilding and deploying.`,
+      );
+    }
     if (plannedMemorystore?.name !== undefined) {
-      const expectedName = cacheInstanceName(releaseName);
       if (plannedMemorystore.name !== expectedName) {
         throw new Error(
           `Composition plan Memorystore name ${JSON.stringify(plannedMemorystore.name)} does ` +
-            `not match the release-scoped name ${JSON.stringify(expectedName)}`,
+            `not match the namespace-scoped name ${JSON.stringify(expectedName)}`,
         );
       }
     }
@@ -1572,6 +1732,7 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
       // the only coordinates this deploy was authorized to create.
       infra.cacheRegion = cacheRegion;
       infra.cacheProjectId = projectId;
+      infra.cacheInstanceName = expectedName;
       infra.cacheProvisioningPending = "true";
       writeFileSync(infraPath, JSON.stringify(infra, null, 2));
     }
@@ -1579,6 +1740,7 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
       projectId,
       region: cacheRegion,
       releaseName,
+      namespace,
       ...(network ? { network } : {}),
       ...(sizeGb ? { sizeGb } : {}),
       ...(tier ? { tier } : {}),
@@ -1619,6 +1781,12 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
   // Default to traced-assets if not specified
   const containerStrategy = metadata.containerStrategy ?? "traced-assets";
   const poolImageLayout = parsePoolImageLayout(metadata.poolImageLayout);
+  const imageRepositories = resolveImageRepositoriesFromMetadata({
+    metadata,
+    releaseName,
+    pools,
+    containerStrategy,
+  });
 
   // 4. Docker build + push
   // S7/S23: filled in below by resolveDeployImageDigests, for BOTH the push and --skip-push
@@ -1631,6 +1799,7 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     if (!dryRun) {
       refreshFetchCacheStaging(projectDir, outputDir, {
         distDir: metadata.distDir,
+        fetchCacheSource: metadata.fetchCacheSource,
         pools,
         containerStrategy,
         poolImageLayout,
@@ -1642,6 +1811,8 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
       registry: infra.containerRegistry,
       outputDir: outputDirRelative,
       containerStrategy,
+      releaseName,
+      imageRepositories,
       ...(poolImageLayout ? { poolImageLayout } : {}),
       containerCli,
       targetPlatform: builtTargetPlatform,
@@ -1678,15 +1849,15 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
   // registry PROBE is provider-specific (and no-ops without a project); the REQUIREMENT is not.
   if (!dryRun) {
     const registry = infra.containerRegistry;
-    const refs: Array<[string, string]> =
-      containerStrategy === "shared-image"
-        ? pools.map((p) => [p, `${registry}/nextjs-app:${buildId}`])
-        : pools.map((p) => [p, `${registry}/nextjs-app-${p}:${buildId}`]);
+    const refs: Array<[string, string]> = pools.map((p) => [
+      p,
+      `${registry}/${imageRepositories.pools[p]!}:${buildId}`,
+    ]);
     if (
       !compositionSnapshot ||
       compositionSnapshot.plan.operations.routing.protocol !== "pool-local-v1"
     ) {
-      refs.push(["routingService", `${registry}/routing-service:${buildId}`]);
+      refs.push(["routingService", `${registry}/${imageRepositories.routingService}:${buildId}`]);
     }
     Object.assign(
       imageDigests,
@@ -1863,6 +2034,45 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
   // more specific "collides with the currently-serving build" diagnosis.
   assertNoSelfNameCollision(releaseName, pools, buildId);
 
+  const dryRunNetworkPolicyPlaceholders =
+    dryRun && !allowNoNetworkPolicy
+      ? {
+          podCidrs:
+            !podCidr &&
+            (compositionSnapshot
+              ? compositionSnapshot.plan.operations.network.podCidrs.kind !== "not-required"
+              : buildProvider === "gke"),
+          nodeCidrs:
+            !nodeCidr &&
+            (compositionSnapshot
+              ? compositionSnapshot.plan.operations.network.nodeCidrs.kind !== "not-required"
+              : true),
+        }
+      : undefined;
+
+  const establishedPools = resolveEstablishedPools({
+    previousBuildId,
+    previousPools,
+    pools,
+    emptyPreviousMeansFirstDeploy: true,
+  });
+  const unestablishedPools = findUnestablishedPools(pools, establishedPools);
+  const resolvedPreviousDefaultPool = previousBuildId
+    ? (state?.defaultPools?.[previousBuildId] ?? previousPools[0] ?? defaultPool)
+    : defaultPool;
+  // Council R1: only CLI `deploy` preserves removed pools' stable Services via
+  // `retainRemovedPoolResources`. When NO incoming pool overlaps the outgoing topology
+  // (disjoint pool rename), pass the retained outgoing pool explicitly so the pre-cutover
+  // catch-all routes to it instead of a zero-endpoint new Service.
+  const retainedFallbackPool =
+    previousBuildId &&
+    previousPools.length > 0 &&
+    !pools.some((pool) => establishedPools.includes(pool))
+      ? previousPools.includes(resolvedPreviousDefaultPool)
+        ? resolvedPreviousDefaultPool
+        : previousPools[0]
+      : undefined;
+
   const overridesFile = path.join(projectDir, ".k8s-adapter", "helm", "values.override.yaml");
   const helmArgsBase = {
     releaseName,
@@ -1874,11 +2084,12 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     overridesFile,
     podCidrs: podCidr,
     nodeCidrs: nodeCidr,
+    ...(dryRunNetworkPolicyPlaceholders ? { dryRunNetworkPolicyPlaceholders } : {}),
     imageDigests,
     defaultPool,
-    previousDefaultPool: previousBuildId
-      ? (state?.defaultPools?.[previousBuildId] ?? previousPools[0] ?? defaultPool)
-      : defaultPool,
+    previousDefaultPool: resolvedPreviousDefaultPool,
+    establishedPools,
+    ...(retainedFallbackPool ? { retainedFallbackPool } : {}),
     // First-upgrade probe migration. `helm upgrade` rewrites the stable HealthCheckPolicy
     // BEFORE the cutover, while the ACTIVE pods are still the OUTGOING build's — and a build
     // produced by an adapter from before /readyz existed answers only /healthz. Flipping the
@@ -1951,7 +2162,7 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     const incomingPoolSet = new Set(pools);
     // Provider capability, not a cluster-wide CRD permission probe: generic operators need no
     // CRD-list RBAC and legitimately have no GKE HealthCheckPolicy object.
-    const healthCheckPolicyCrd = buildProvider === "gke";
+    const healthCheckPolicyCrd = hasHealthCheckPolicy;
     for (const poolName of previousPools) {
       const poolPrevName = sanitizeK8sName(`${releaseName}-${poolName}-${previousBuildId}`);
       if (!dryRun) {
@@ -2175,6 +2386,41 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     }
   }
 
+  if (!dryRun && previousBuildId && !metadata.cacheEnabled) {
+    const name = `${releaseName}-${VALKEY_SECRET_NAME}`;
+    const found = await execCapture(
+      "kubectl",
+      [
+        "get",
+        "secret",
+        name,
+        "-n",
+        namespace,
+        "--ignore-not-found",
+        "-o",
+        "jsonpath={.metadata.annotations.meta\\.helm\\.sh/release-name}|{.metadata.annotations.meta\\.helm\\.sh/release-namespace}|{.metadata.labels.app\\.kubernetes\\.io/component}",
+      ],
+      { timeoutMs: EXEC_TIMEOUTS.kubectl },
+    );
+    if (found.exitCode !== 0) throw new Error(`Could not inspect outgoing cache Secret ${name}`);
+    if (found.stdout.trim() === `${releaseName}|${namespace}|valkey-secret`) {
+      const kept = await execCapture(
+        "kubectl",
+        [
+          "annotate",
+          "secret",
+          name,
+          "-n",
+          namespace,
+          "helm.sh/resource-policy=keep",
+          "--overwrite",
+        ],
+        { timeoutMs: EXEC_TIMEOUTS.kubectl },
+      );
+      if (kept.exitCode !== 0) throw new Error(`Could not retain outgoing cache Secret ${name}`);
+    }
+  }
+
   // 6-pre-bis. Retain the OUTGOING build's routing manifest as a build-named snapshot
   // ConfigMap BEFORE helm overwrites the stable `<release>-routing-manifest` one — the
   // routing tier is updated in place per build, and rollback re-points it at the
@@ -2188,6 +2434,9 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
   // overwrites the stable ConfigMap), so a rollback to the outgoing build could only
   // revert the edge IMAGE — silently, with the degradation recorded nowhere.
   let unretainedManifestBuild: string | null = null;
+  const incomingHasRoutingTier = existsSync(
+    path.join(outputDir, "chart", "templates", "routing-service-deployment.yaml"),
+  );
   if (!dryRun) {
     const retention = await retainLiveRoutingManifest(releaseName, namespace);
     if (retention.status === "failed") {
@@ -2209,6 +2458,70 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
           `the edge keeps this build's routing manifest and mismatched routes fall back to ` +
           `pool-local re-resolution (invariant 1).`,
       );
+    }
+
+    // When transitioning from ext_proc to portableRouting(), the incoming chart drops both the
+    // routing-service Deployment and its NetworkPolicy. Keep the existing routing NetworkPolicy
+    // across `helm upgrade` so terminating routing pods remain behind their :8443 allowlist for
+    // their full terminationGracePeriodSeconds; gcSupersededResources deletes it once zero
+    // routing-service pods remain.
+    if (!incomingHasRoutingTier && retention.status !== "no-routing-tier") {
+      const routingPolicyName = `${releaseName}-routing-service`;
+      const policyRead = await execCapture(
+        "kubectl",
+        [
+          "get",
+          "networkpolicy",
+          routingPolicyName,
+          "-n",
+          namespace,
+          "--ignore-not-found",
+          "-o",
+          "json",
+        ],
+        { timeoutMs: EXEC_TIMEOUTS.kubectl },
+      );
+      if (policyRead.exitCode === 0 && policyRead.stdout.trim()) {
+        try {
+          const policyObj = JSON.parse(policyRead.stdout) as {
+            metadata?: { name?: string; labels?: Record<string, string> };
+            spec?: { podSelector?: { matchLabels?: Record<string, string> } };
+          };
+          const matchesRoutingPolicy =
+            policyObj.metadata?.name === routingPolicyName &&
+            policyObj.metadata?.labels?.["app.kubernetes.io/name"] === releaseName &&
+            policyObj.metadata?.labels?.["app.kubernetes.io/component"] === "routing-service" &&
+            policyObj.spec?.podSelector?.matchLabels?.["app.kubernetes.io/name"] === releaseName &&
+            policyObj.spec?.podSelector?.matchLabels?.["app.kubernetes.io/component"] ===
+              "routing-service";
+          if (matchesRoutingPolicy) {
+            const kept = await execCapture(
+              "kubectl",
+              [
+                "annotate",
+                "networkpolicy",
+                routingPolicyName,
+                "-n",
+                namespace,
+                "helm.sh/resource-policy=keep",
+                "--overwrite",
+              ],
+              { timeoutMs: EXEC_TIMEOUTS.kubectl },
+            );
+            if (kept.exitCode !== 0) {
+              console.warn(
+                `  ! Could not retain routing NetworkPolicy ${routingPolicyName} across ` +
+                  `ext_proc -> portableRouting() transition: ` +
+                  `${sanitizeForTerminal(kept.stderr.trim()) || `kubectl exited ${kept.exitCode}`}`,
+              );
+            }
+          }
+        } catch {
+          console.warn(
+            `  ! Could not parse routing NetworkPolicy ${routingPolicyName}; skipping retention annotation.`,
+          );
+        }
+      }
     }
   }
 
@@ -2287,6 +2600,13 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     registry: infra.containerRegistry,
     targetImageDigest: previousBuildId ? state?.routingImageDigests?.[previousBuildId] : undefined,
     targetPlatform: previousBuildId ? state?.targetPlatforms?.[previousBuildId] : undefined,
+    failurePolicy: edgeFailurePolicy(
+      compositionSnapshot?.plan,
+      releaseName,
+      infra.projectId,
+      existsSync(path.join(chartTemplatesDir, "route-ext-update-job.yaml")),
+      existsSync(path.join(chartTemplatesDir, "envoy-extension-policy.yaml")),
+    ),
     revertRoutingService: revertRoutingServiceToBuild,
   });
   const { restoreEdgeToPreviousBuild, edgeStatusLines } = edgeRecovery;
@@ -2350,6 +2670,11 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     const helm4Args = buildHelmUpgradeArgs({ ...helmArgsBase, helmUpgradeMode: "server-side" });
     console.log(`    [dry-run] helm ${helmArgs.join(" ")}  # Helm 3.2–3.x, client-side upgrade`);
     console.log(`    [dry-run] helm ${helm4Args.join(" ")}  # Helm 4+, server-side upgrade`);
+    if (dryRunNetworkPolicyPlaceholders?.podCidrs || dryRunNetworkPolicyPlaceholders?.nodeCidrs) {
+      console.log(
+        "    [dry-run] NetworkPolicy strict mode stays enabled; cluster CIDRs are discovered at deploy time.",
+      );
+    }
   }
 
   // 6b. Best-effort CDN verification: confirm the applied HTTPRoute carries the CDN filter.
@@ -2434,23 +2759,77 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
     }
   }
 
+  // Council B1: newly added pools were withheld from the legacy HTTPRoute during step 6 so
+  // their zero-endpoint Services could not 503 traffic before cutover. Now that E1 has
+  // flipped selectors and E2 committed state, every incoming pool is established — re-apply
+  // only templates/http-route.yaml so the new pool's path/header/catch-all rules take effect
+  // immediately. Strictly non-fatal: traffic is already serving via the fallback pool +
+  // cross-pool proxy, and the next deploy will also render the full established topology.
+  if (
+    unestablishedPools.length > 0 &&
+    existsSync(path.join(outputDir, "chart", "templates", "http-route.yaml"))
+  ) {
+    if (dryRun) {
+      console.log(
+        `    [dry-run] would refresh HTTPRoute ${httpRouteName(releaseName)} with newly ` +
+          `established pool(s): ${unestablishedPools.join(", ")}`,
+      );
+    } else {
+      try {
+        const refreshTemplateArgs = buildHelmRouteRefreshTemplateArgs({
+          releaseName,
+          chartPath: path.join(outputDir, "chart"),
+          buildId,
+          defaultPool,
+          establishedPools: pools,
+          namespace,
+          overridesFile,
+        });
+        const rendered = await execCapture("helm", refreshTemplateArgs, {
+          timeoutMs: EXEC_TIMEOUTS.kubectl,
+        });
+        if (rendered.exitCode !== 0 || !rendered.stdout.trim()) {
+          throw new Error(
+            sanitizeForTerminal(rendered.stderr.trim()) ||
+              `helm template exited ${rendered.exitCode}`,
+          );
+        }
+        const applyArgs = [
+          "apply",
+          ...(helmUpgradeMode === "server-side" ? ["--server-side", "--force-conflicts"] : []),
+          "-n",
+          namespace,
+          "-f",
+          "-",
+        ];
+        const applied = await execCaptureStdin("kubectl", applyArgs, rendered.stdout, {
+          timeoutMs: EXEC_TIMEOUTS.kubectl,
+        });
+        if (applied.exitCode !== 0) {
+          throw new Error(
+            sanitizeForTerminal(applied.stderr.trim()) ||
+              `kubectl apply exited ${applied.exitCode}`,
+          );
+        }
+        console.log(
+          `  → Refreshed HTTPRoute ${httpRouteName(releaseName)} with newly established pool(s): ${unestablishedPools.join(", ")} ✓`,
+        );
+      } catch (err) {
+        console.warn(
+          `  ! Could not refresh HTTPRoute ${httpRouteName(releaseName)} with newly established ` +
+            `pool rules (non-fatal): ${sanitizeForTerminal(err instanceof Error ? err.message : String(err))}. ` +
+            `Requests continue serving via cross-pool proxy until the next deploy.`,
+        );
+      }
+    }
+  }
+
   // A managed→BYO/disabled transition is cleanup, not rollout preparation. Deleting the
   // outgoing build's cache before Helm/readiness/cutover made a failed deploy disrupt the
   // build still serving 100% of traffic. Only its retained, state-authenticated composition
   // plan can authorize the cloud mutation, and it happens after runCutover commits the new build.
   // Legacy builds were rejected before Helm because their markers cannot prove ownership.
   if (!dryRun && !cacheManaged && !skipCleanup) {
-    if (!metadata.cacheEnabled) {
-      const secretDelete = await execCapture(
-        "kubectl",
-        ["delete", "secret", `${releaseName}-valkey`, "-n", namespace, "--ignore-not-found"],
-        { timeoutMs: EXEC_TIMEOUTS.kubectl },
-      );
-      if (secretDelete.stdout.trim()) {
-        console.log(`\n  → Removed cache Secret ${releaseName}-valkey`);
-      }
-    }
-
     let cleanup: { projectId: string; region: string } | undefined;
     if (previousBuildId && previousPlanAnchor) {
       try {
@@ -2465,7 +2844,18 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
         }
         const previousCache = previousPlan.plan.operations.cache;
         if (previousCache?.kind === "gcp-memorystore") {
-          const expectedName = cacheInstanceName(releaseName);
+          if (namespace !== "default" && !infra.cacheInstanceName) {
+            throw new Error(
+              "A legacy release-only Memorystore instance may be shared with another namespace",
+            );
+          }
+          const expectedName = cacheInstanceName(
+            releaseName,
+            infra.cacheInstanceName ? namespace : undefined,
+          );
+          if (infra.cacheInstanceName && infra.cacheInstanceName !== expectedName) {
+            throw new Error("Recorded Memorystore identity does not match the release namespace");
+          }
           if (previousCache.name !== expectedName) {
             throw new Error(
               `previous composition plan names ${JSON.stringify(previousCache.name)} instead of ` +
@@ -2507,7 +2897,12 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
         `  → Deleting managed cache (Memorystore) after cutover — ` +
           `${metadata.cacheEnabled ? "switched to bring-your-own cache" : "cache is disabled"}...`,
       );
-      const del = buildDeleteMemorystoreCommand(releaseName, cleanup.region, cleanup.projectId);
+      const del = buildDeleteMemorystoreCommand(
+        releaseName,
+        cleanup.region,
+        cleanup.projectId,
+        infra.cacheInstanceName ? namespace : undefined,
+      );
       const result = await cleanupManagedCache({
         releaseName,
         namespace,
