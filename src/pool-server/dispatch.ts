@@ -18,6 +18,7 @@ import {
   INTERNAL_SECRET_HEADER,
   PRERENDER_REVALIDATE_REQUEST_HEADERS,
   computeDispatchProof,
+  isForwardableMiddlewareResponseHeader,
   dispatchProofInputsFromRequest,
   encodeNodeOutgoingDispatchHeaders,
   timingSafeStringEqual,
@@ -47,6 +48,8 @@ import { createStaticAssetIndex, type StaticAssetIndex } from "./static-asset-in
 
 const NEXT_REQUEST_META = Symbol.for("NextInternalRequestMeta");
 const PRERENDER_DEPLOY_CACHE_CONTROL = "public, max-age=0, must-revalidate";
+/** What `next start` sends for a draft-mode render (see writeInnerResponse). */
+const DRAFT_MODE_CACHE_CONTROL = "private, no-cache, no-store, max-age=0, must-revalidate";
 const LOCAL_INVOCATION_HEADER = "x-adapter-k8s-local-invocation";
 
 type LocalLoopbackHandler = (req: IncomingMessage, res: ServerResponse) => void;
@@ -621,11 +624,41 @@ function restateFramingHeaders(
 }
 
 // Keep Pages fallback:true shells away from crawlers that require a complete blocking render.
-// This mirrors Next 16's isBot union (Googlebot plus HTML_LIMITED_BOT_UA_RE). It lives here rather
-// than importing a private next/dist module so the adapter bundle is not coupled to an unstable
-// internal file path; the upstream prerender-crawler E2E locks behavior across canary updates.
+// This mirrors Next's isBot union (Googlebot plus HTML_LIMITED_BOT_UA_RE, is-bot.js / html-bots.js
+// as of 16.5). It lives here rather than importing a private next/dist module so the adapter
+// bundle is not coupled to an unstable internal file path; the upstream prerender-crawler E2E locks
+// behavior across canary updates.
+//
+// 16.5 (vercel/next.js#100604) fixed a CPU amplification this copy still had: the `[\w-]+-Google`
+// and `Google-[\w-]+` alternatives backtrack across a long hyphenated User-Agent (measured ~105 ms
+// per check for a 15 KB UA, on every fallback:true request). Upstream narrowed them to one
+// character of context — which matches exactly the same strings, since a `+` run only has to
+// contain its last character — and skips detection for any UA over 1 KB (MAX_USER_AGENT_LENGTH).
+// Mirrored both: an oversized UA is treated as a browser, as upstream does.
 const FALLBACK_BLOCKING_BOT_UA_RE =
-  /Googlebot(?!-)|Googlebot$|[\w-]+-Google|Google-[\w-]+|Chrome-Lighthouse|Slurp|DuckDuckBot|baiduspider|yandex|sogou|bitlybot|tumblr|vkShare|quora link preview|redditbot|ia_archiver|Bingbot|BingPreview|applebot|facebookexternalhit|facebookcatalog|Twitterbot|LinkedInBot|Slackbot|Discordbot|WhatsApp|SkypeUriPreview|Yeti|googleweblight/i;
+  /Googlebot(?!-)|Googlebot$|[\w-]-Google|Google-[\w-]|Chrome-Lighthouse|Slurp|DuckDuckBot|baiduspider|yandex|sogou|bitlybot|tumblr|vkShare|quora link preview|redditbot|ia_archiver|Bingbot|BingPreview|applebot|facebookexternalhit|facebookcatalog|Twitterbot|LinkedInBot|Slackbot|Discordbot|WhatsApp|SkypeUriPreview|Yeti|googleweblight/i;
+const MAX_BOT_USER_AGENT_LENGTH = 1024;
+
+/** Next's isBot, including its 1 KB cap. Exported for tests. */
+export function isFallbackBlockingBot(userAgent: string | undefined): boolean {
+  const ua = userAgent ?? "";
+  return ua.length <= MAX_BOT_USER_AGENT_LENGTH && FALLBACK_BLOCKING_BOT_UA_RE.test(ua);
+}
+
+/**
+ * The client-facing subset of a middleware-authored response's headers (see
+ * isForwardableMiddlewareResponseHeader). Set-Cookie is copied value by value so multiple
+ * cookies survive (Headers.entries() would fold them into one comma-joined string).
+ */
+function forwardableMiddlewareHeaders(source: Headers): Headers {
+  const out = new Headers();
+  for (const [key, value] of source.entries()) {
+    if (key === "set-cookie" || !isForwardableMiddlewareResponseHeader(key)) continue;
+    out.append(key, value);
+  }
+  for (const cookie of source.getSetCookie()) out.append("set-cookie", cookie);
+  return out;
+}
 
 // Write a chunk to the client, bailing out if the socket has gone away. Returns false
 // when streaming should stop (socket destroyed/ended), true when it's safe to continue.
@@ -1124,7 +1157,20 @@ async function writeInnerResponse(
   // response the entry already declared uncacheable keeps its stricter verdict.
   const postponedLeaksCacheable =
     headers["x-nextjs-postponed"] !== undefined && !uncacheableAlready;
-  if (
+  // A VERIFIED draft-mode render is one editor's unpublished content. `next start` answers it
+  // `private, no-cache, no-store, max-age=0, must-revalidate` whatever the cache state — measured
+  // on a real 16.5 Pages ISR draft render that reported `x-nextjs-cache: HIT`,
+  // which the normalization below would otherwise have made `public` (CDN-storable). It wins over
+  // every normalization branch. `outerRes.req` is the client request (Node sets it on every
+  // ServerResponse); the in-process revalidate loopback also verifies, harmlessly — its response
+  // never reaches a client or a cache.
+  const draftRender =
+    (outerRes as { req?: IncomingMessage }).req !== undefined &&
+    isVerifiedPreviewRequest((outerRes as { req: IncomingMessage }).req);
+  if (draftRender) {
+    headers["cache-control"] = DRAFT_MODE_CACHE_CONTROL;
+    delete headers["cache-tag"];
+  } else if (
     normalizePrerenderCacheControl ||
     headers["x-nextjs-cache"] !== undefined ||
     prerenderLeaksCacheable ||
@@ -2859,7 +2905,7 @@ export function createDispatcher(options: DispatcherOptions) {
           isReadMethod &&
           !isPagesDataRequest &&
           !isPreviewRequest &&
-          !FALLBACK_BLOCKING_BOT_UA_RE.test(req.headers["user-agent"] ?? "") &&
+          !isFallbackBlockingBot(req.headers["user-agent"]) &&
           !!staticAsset?.prerender &&
           !staticAsset.ppr &&
           /\[[^/]+\]/.test(staticAsset.pathname) &&
@@ -3226,10 +3272,13 @@ export function createDispatcher(options: DispatcherOptions) {
         case "redirect": {
           // Middleware/rule redirects can carry additional response headers
           // (e.g. NextResponse.redirect(url, { headers })) — forward them.
+          // The same filter as a middleware-authored response (and as the routing tier's redirect
+          // branch): the body is replaced by the location, so a forwarded `content-encoding`
+          // would make the client inflate plain text, and private x-middleware-* controls never
+          // reach the client under `next start`.
           const headers: Record<string, string | string[]> = resolution.resolvedHeaders
-            ? webHeadersToNodeHeaders(resolution.resolvedHeaders)
+            ? webHeadersToNodeHeaders(forwardableMiddlewareHeaders(resolution.resolvedHeaders))
             : {};
-          delete headers["content-length"];
           const location = resolution.resolvedHeaders?.has("location")
             ? middlewareRedirectLocation(req, resolution.url)
             : resolution.url.toString();
@@ -3247,7 +3296,13 @@ export function createDispatcher(options: DispatcherOptions) {
 
         case "middleware-response": {
           const mwRes = resolution.response;
-          res.writeHead(mwRes.status, webHeadersToNodeHeaders(mwRes.headers));
+          // Same filter as the routing tier (isForwardableMiddlewareResponseHeader): a middleware
+          // `return fetch(upstream)` body is already decompressed, so its upstream
+          // `content-encoding`/`content-length` would garble or truncate the response here.
+          res.writeHead(
+            mwRes.status,
+            webHeadersToNodeHeaders(forwardableMiddlewareHeaders(mwRes.headers)),
+          );
           if (mwRes.body) {
             const reader = mwRes.body.getReader();
             try {

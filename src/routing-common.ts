@@ -215,6 +215,40 @@ export function routeGraphUsesPreviewPlaceholder(graph: unknown): boolean {
   return false;
 }
 
+/**
+ * Response headers of a middleware-AUTHORED response (a returned `Response`/`NextResponse`, a
+ * redirect, or a `fetch()` passthrough) that `next start` never sends to the client — mirrored from
+ * resolve-routes.js (16.5) so both tiers answer identically:
+ *  - Next's `ipcForbiddenHeaders` (server-ipc/utils.js): hop-by-hop framing plus
+ *    `content-encoding`/`transfer-encoding`. A middleware `return fetch(upstream)` hands back a
+ *    body undici has ALREADY decompressed; forwarding the upstream's `content-encoding: gzip` made
+ *    the browser gunzip plain bytes (garbled page), and its compressed `content-length` truncated
+ *    or hung the response (vercel/next.js#101108).
+ *  - `content-length`: the body is re-framed by whichever tier writes it.
+ *  - every private `x-middleware-*` control. `x-middleware-set-cookie` is the dangerous one:
+ *    `NextResponse.json(...).cookies.set(...)` stamps it with the cookie VALUES, HttpOnly ones
+ *    included, and Next keeps it request-side only (#101109). Forwarded, it exposed HttpOnly
+ *    cookies to page JavaScript via `fetch`. `x-middleware-skip` is the public Pages Router
+ *    prefetch answer and stays.
+ * `set-cookie` itself is forwardable; callers that fold multi-valued headers handle it separately.
+ */
+const MIDDLEWARE_RESPONSE_DROPPED_HEADERS: ReadonlySet<string> = new Set([
+  "accept-encoding",
+  "keepalive",
+  "keep-alive",
+  "content-encoding",
+  "transfer-encoding",
+  "connection",
+  "expect",
+  "content-length",
+]);
+
+export function isForwardableMiddlewareResponseHeader(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (MIDDLEWARE_RESPONSE_DROPPED_HEADERS.has(lower)) return false;
+  return !lower.startsWith("x-middleware-") || lower === "x-middleware-skip";
+}
+
 // Recognized `x-mw-evaluated` verdicts that authorize the pool to skip its own middleware.
 // `ran` = matched + executed; `skip-nomatch` = middleware exists but matcher didn't match;
 // `none` = the app has no middleware. Anything else (incl. `error` / absent) ⇒ do NOT skip.

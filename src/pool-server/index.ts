@@ -2271,15 +2271,24 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       req.headers["x-nextjs-ppr"] === "1" ||
       (typeof extPprOutputId === "string" && isLocallyKnownPprRoute(extPprOutputId)) ||
       (!servedAsPlainAsset && isLocallyKnownPprRoute(url.pathname));
-    let forcedCacheControl = forcedCdnCacheControl({
-      isPprRoute,
-      // S2: path-only. A conditionally-covered route must be treated as covered here —
-      // the cache entry this decides is shared across requests whose has/missing verdicts
-      // differ, and the cache key cannot partition on a cookie.
-      middlewareCovers: middlewareMayCover,
-      emulateNextServer,
-      rscHeadersUnvalidated,
-    });
+    // A VERIFIED draft-mode request renders one editor's unpublished content. `next start` answers
+    // it `private, no-cache, no-store, max-age=0, must-revalidate` whatever a next.config
+    // `headers()` rule or a middleware matcher says (measured on a real 16.5 Pages ISR
+    // route: a `headers()` `public, s-maxage=60` rule shipped the draft body publicly cacheable,
+    // and a middleware matcher reduced it to a storable `no-cache`). This wrapper runs closest to
+    // the wire, so the draft verdict is forced here and no explicit app value may override it.
+    const draftRequest = isVerifiedPreviewRequest(req);
+    let forcedCacheControl = draftRequest
+      ? "private, no-cache, no-store, max-age=0, must-revalidate"
+      : forcedCdnCacheControl({
+          isPprRoute,
+          // S2: path-only. A conditionally-covered route must be treated as covered here —
+          // the cache entry this decides is shared across requests whose has/missing verdicts
+          // differ, and the cache key cannot partition on a cookie.
+          middlewareCovers: middlewareMayCover,
+          emulateNextServer,
+          rscHeadersUnvalidated,
+        });
     if (forcedCacheControl || middlewareModule || edgeMiddlewareRunner) {
       const originalWriteHead = res.writeHead.bind(res);
       // Cache-control values seen BEFORE a later wrapper rewrote the headers argument.
@@ -2301,8 +2310,10 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         // explicitCacheControlWins pins the precedence: never for the PPR `no-store`
         // verdict, and never weakening a response that itself declares `no-store`.
         if (
+          !draftRequest &&
           explicitCacheControlWins({
-            forced: forcedCacheControl,
+            // Never the draft value here: `!draftRequest` above short-circuits it.
+            forced: forcedCacheControl as "no-store" | "no-cache",
             resolvedCacheControl: appCacheControl,
             responseCacheControls: [...preMergeCacheControls, ...observedCacheControls(args, res)],
           })
@@ -2734,7 +2745,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         middlewareMayCoverPath(middlewareMatchers, new URL(`${url.origin}${publicSourcePath}`));
       // A CDN hit must not skip source middleware either. This verdict is applied
       // by the inner writeHead wrapper, after routing headers have been merged.
-      if (sourceCoveredByMiddleware) forcedCacheControl = "no-store";
+      if (sourceCoveredByMiddleware && !draftRequest) forcedCacheControl = "no-store";
       const filesystemSourcePath = sourcePath === null ? "" : stripBasePath(sourcePath, basePath);
       const isStaticSource =
         filesystemSourcePath.startsWith("/_next/static/media/") ||

@@ -1092,3 +1092,29 @@ describe("serializeHeaderMap ↔ the pool's parseResolvedHeaders wire contract (
     expect(norm(back)).toEqual(norm(original));
   });
 });
+
+describe("isForwardableMiddlewareResponseHeader (next start resolve-routes parity)", () => {
+  it("drops framing, ipc-forbidden and private middleware headers; keeps the rest", async () => {
+    const { isForwardableMiddlewareResponseHeader } = await import("../src/routing-common.js");
+    for (const h of [
+      "content-encoding",
+      "Transfer-Encoding",
+      "content-length",
+      "connection",
+      "x-middleware-set-cookie",
+      "x-middleware-rewrite",
+      "x-middleware-request-authorization",
+    ]) {
+      expect(isForwardableMiddlewareResponseHeader(h)).toBe(false);
+    }
+    for (const h of [
+      "content-type",
+      "set-cookie",
+      "x-middleware-skip",
+      "cache-control",
+      "x-custom",
+    ]) {
+      expect(isForwardableMiddlewareResponseHeader(h)).toBe(true);
+    }
+  });
+});

@@ -87,7 +87,15 @@ function writeStagedDir(): { dir: string; configDir: string } {
     path.join(configDir, "routing-manifest.json"),
     JSON.stringify({
       routeGraph: {
-        beforeMiddleware: [],
+        // A next.config `headers()` rule declaring a PUBLIC policy for /hello.
+        beforeMiddleware: [
+          {
+            source: "/hello",
+            sourceRegex: "^/hello$",
+            headers: { "cache-control": "public, s-maxage=60" },
+            continue: true,
+          },
+        ],
         beforeFiles: [],
         afterFiles: [],
         dynamicRoutes: [],
@@ -168,6 +176,23 @@ describe("draft-mode bypass of the _next/data static fast path (survey Tier 1 #2
     // Draft mode must fall through to a live render (here: no handler owns /foo, so the
     // pool's own 404 path answers). The one forbidden outcome is the staged bytes.
     expect(await res.text()).not.toBe(DATA_BODY);
+  });
+
+  // Council R4 (measured on a real 16.5 build): a `headers()` rule must not make a draft render
+  // publicly cacheable — `next start` keeps its private policy for draft mode.
+  it("keeps next start's private policy on a draft render over a public headers() rule", async () => {
+    const plain = await fetch(`http://127.0.0.1:${port}/hello`);
+    expect(plain.headers.get("cache-control")).toBe("public, s-maxage=60");
+    const draft = await fetch(`http://127.0.0.1:${port}/hello`, {
+      headers: { cookie: `__prerender_bypass=${PREVIEW_MODE_ID}` },
+    });
+    expect(draft.headers.get("cache-control")).toBe(
+      "private, no-cache, no-store, max-age=0, must-revalidate",
+    );
+    const forged = await fetch(`http://127.0.0.1:${port}/hello`, {
+      headers: { cookie: "__prerender_bypass=wrong-value" },
+    });
+    expect(forged.headers.get("cache-control")).toBe("public, s-maxage=60");
   });
 
   it("ignores an INVALID bypass cookie (no cache-busting for unauthenticated clients)", async () => {
