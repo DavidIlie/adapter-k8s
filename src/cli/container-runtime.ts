@@ -149,25 +149,20 @@ export async function checkContainerRuntime(): Promise<{
   message: string;
   fix?: string;
 }> {
-  for (const candidate of CONTAINER_CLI_CANDIDATES) {
-    // Same daemon-reachability probe as resolveContainerCli — doctor must agree with what the
-    // deploy will actually pick, including rejecting an installed-but-daemonless nerdctl.
-    const reachable = await execCapture(candidate, ["info"], {
+  try {
+    const candidate = await resolveContainerCli();
+    const versionResult = await execCapture(candidate, ["version"], {
       timeoutMs: EXEC_TIMEOUTS.kubectl,
     }).catch(() => null);
-    if (!reachable || reachable.exitCode !== 0) continue;
-    const ver = await execCapture(candidate, ["version"], {
-      timeoutMs: EXEC_TIMEOUTS.kubectl,
-    }).catch(() => null);
-    const version = ((ver?.stdout || ver?.stderr) ?? "").trim().split("\n")[0] || candidate;
+    const version =
+      ((versionResult?.stdout || versionResult?.stderr) ?? "").trim().split("\n")[0] || candidate;
     return { name: "container runtime", status: "pass", message: `${candidate} — ${version}` };
+  } catch (error) {
+    return {
+      name: "container runtime",
+      status: "fail",
+      message: "No usable container runtime",
+      fix: error instanceof Error ? error.message : String(error),
+    };
   }
-  return {
-    name: "container runtime",
-    status: "fail",
-    message: `none of ${CONTAINER_CLI_CANDIDATES.join(", ")} responded`,
-    fix:
-      `Install and start one of: ${CONTAINER_CLI_CANDIDATES.join(", ")} ` +
-      `(or set ADAPTER_K8S_CONTAINER_CLI)`,
-  };
 }
