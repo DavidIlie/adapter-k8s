@@ -2,6 +2,7 @@ import { resolveRoutes, responseToMiddlewareResult } from "@next/routing";
 import { createRetentionReader } from "../retention.js";
 import type { RoutingManifest } from "../types.js";
 import { invokeNodeMiddleware } from "../next-runtime/middleware-entrypoint.js";
+import { enforceGoProxyTerminalResult, type GoProxyInvoker } from "../next-runtime/go-proxy.js";
 import { resolveNextDistDir } from "../next-runtime/dist-dir.js";
 import type { ProcessingResponse, HeaderValue } from "./ext-proc-types.js";
 import {
@@ -267,6 +268,11 @@ export interface RequestHandlerOptions {
    * Defaults to `ADAPTER_K8S_TRUST_FORWARDED_HOST` when set, else `manifest.trustForwardedHost === true`.
    */
   trustForwardedHost?: boolean;
+  /**
+   * Runner for a `proxy.go` build (`manifest.middleware.runtime === "go"`). Required for such a
+   * manifest: the handler refuses to be created without it.
+   */
+  goProxy?: GoProxyInvoker;
 }
 
 export function createRequestHandler(
@@ -304,6 +310,17 @@ export function createRequestHandler(
   const i18nLocales = (manifest.i18n as { locales?: string[] } | null | undefined)?.locales;
   const runtimeDistDir = resolveNextDistDir(process.cwd(), manifest.distDir).absolute;
   const poolOnlyEdgeMiddleware = manifest.middleware?.runtime === "edge";
+  // A `proxy.go` build has no module to import: the proxy is a separate executable. Refuse to
+  // build a handler that would route such a manifest with nothing to run — every request would
+  // otherwise resolve as if the app had no proxy and carry a trusted verdict to the pool.
+  const goProxy = manifest.middleware?.runtime === "go" ? opts?.goProxy : undefined;
+  if (manifest.middleware?.runtime === "go" && !goProxy) {
+    throw new Error(
+      'Routing manifest declares a Go proxy (middleware.runtime "go") but no Go proxy runner ' +
+        "was provided. Refusing to route without the proxy the build requires.",
+    );
+  }
+  const hasMiddlewareRunner = goProxy !== undefined || middlewareModule !== null;
   // P1. Routes gated on the (redacted) preview id — Next's `fallback: false` draft-mode routes —
   // cannot be evaluated here; see routeGraphUsesPreviewPlaceholder.
   const draftModeRoutesNeedPool = routeGraphUsesPreviewPlaceholder(manifest.routeGraph);
@@ -689,7 +706,7 @@ export function createRequestHandler(
     // the first line of defense) so a client can't smuggle a spoofed x-output-id past the
     // extension and have the pool dispatch straight to a handler, bypassing middleware auth.
     // No secret is added, so the pool treats the request as untrusted → runs Phase 1.
-    if (middlewareModule && method !== "GET" && method !== "HEAD") {
+    if (hasMiddlewareRunner && method !== "GET" && method !== "HEAD") {
       return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
     }
 
@@ -719,7 +736,7 @@ export function createRequestHandler(
     let beforeMiddlewareHeaders: Headers | undefined;
 
     const invokeMiddleware: Parameters<typeof resolveRoutes>[0]["invokeMiddleware"] =
-      middlewareModule
+      hasMiddlewareRunner
         ? async (ctx) => {
             try {
               // N40: the trailing-slash retry is a CONTINUATION of a request whose middleware
@@ -738,41 +755,57 @@ export function createRequestHandler(
               if (phase.terminalRedirect) return {};
 
               const activeSignal = getShedSignal();
-              const invoked = await invokeNodeMiddleware(middlewareModule, {
-                url: ctx.url,
-                headers: ctx.headers,
-                method,
-                requestBody:
-                  ctx.requestBody === INERT_REQUEST_BODY
-                    ? makeClosedRequestBody()
-                    : ctx.requestBody,
-                // The same shed signal reaches generated/direct Request.signal and the request
-                // object consumed by web-adapter/legacy wrappers. A fresh never-aborted signal
-                // here previously let timed-out middleware keep running detached.
-                signal: activeSignal ?? null,
-                nextConfig,
-                distDir: runtimeDistDir,
-                logBackgroundError(error) {
-                  console.error("[routing-service] middleware background work failed:", error);
-                },
-              });
+              let response: Response;
+              if (goProxy) {
+                // `proxy.go` normalizes the URL itself, exactly once, so it gets the target the
+                // client sent — the same octets the pool will see as `req.url` — and not
+                // `ctx.url`, which this tier has already prepared. Host and scheme are the
+                // resolver's own, so a relative destination the proxy resolves comes back
+                // same-origin with `ctx.url`. A throw (dead process, refused connection,
+                // timeout) lands in the catch below: 500, never an unevaluated pass-through.
+                response = await goProxy.invoke({
+                  method,
+                  rawRequestTarget: wireTarget.toString("latin1"),
+                  headers: ctx.headers,
+                  host: ctx.url.host,
+                  proto: ctx.url.protocol.slice(0, -1),
+                  signal: activeSignal ?? null,
+                });
+              } else {
+                const invoked = await invokeNodeMiddleware(middlewareModule, {
+                  url: ctx.url,
+                  headers: ctx.headers,
+                  method,
+                  requestBody:
+                    ctx.requestBody === INERT_REQUEST_BODY
+                      ? makeClosedRequestBody()
+                      : ctx.requestBody,
+                  // The same shed signal reaches generated/direct Request.signal and the request
+                  // object consumed by web-adapter/legacy wrappers. A fresh never-aborted signal
+                  // here previously let timed-out middleware keep running detached.
+                  signal: activeSignal ?? null,
+                  nextConfig,
+                  distDir: runtimeDistDir,
+                  logBackgroundError(error) {
+                    console.error("[routing-service] middleware background work failed:", error);
+                  },
+                });
 
-              // Preserve the existing fail-safe for an unknown module shape: `mwEvaluated`
-              // remains its pessimistic `error` value, which is not a trusted skip verdict, so
-              // the pool discards the edge dispatch and runs full local resolution.
-              if (invoked.kind === "unsupported") return {};
-              // A recognized callable with an unrecognized result is not a successful
-              // middleware evaluation. Throw into the existing genuine-error policy; never stamp
-              // it as `ran` and never fall through to a second callable.
-              if (invoked.kind === "invalid-result") throw invoked.error;
+                // Preserve the existing fail-safe for an unknown module shape: `mwEvaluated`
+                // remains its pessimistic `error` value, which is not a trusted skip verdict, so
+                // the pool discards the edge dispatch and runs full local resolution.
+                if (invoked.kind === "unsupported") return {};
+                // A recognized callable with an unrecognized result is not a successful
+                // middleware evaluation. Throw into the existing genuine-error policy; never stamp
+                // it as `ran` and never fall through to a second callable.
+                if (invoked.kind === "invalid-result") throw invoked.error;
+                response = invoked.response;
+              }
 
               mwEvaluated = "ran";
-              middlewareResponse = invoked.response;
-              if (
-                invoked.response?.headers.has("x-middleware-rewrite") &&
-                invoked.response.status !== 200
-              )
-                middlewareRewriteStatus = invoked.response.status;
+              middlewareResponse = response;
+              if (response.headers.has("x-middleware-rewrite") && response.status !== 200)
+                middlewareRewriteStatus = response.status;
               // N40 (SECURITY). responseToMiddlewareResult MUTATES the Headers it is handed
               // into the middleware's FINAL request-header set (applying
               // x-middleware-override-headers / x-middleware-request-* /
@@ -789,15 +822,15 @@ export function createRequestHandler(
               // ours, so an oversized/streaming middleware body could never be released.
               const mwResult = responseToMiddlewareResult(
                 new Response(null, {
-                  status: invoked.response.status,
-                  statusText: invoked.response.statusText,
-                  headers: new Headers(invoked.response.headers),
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: new Headers(response.headers),
                 }),
                 reqHeaders,
                 ctx.url,
               );
               middlewareRequestHeaders = reqHeaders;
-              return mwResult;
+              return goProxy ? enforceGoProxyTerminalResult(response, mwResult) : mwResult;
             } catch (err) {
               // Shed-abort ≠ middleware crash. When the per-request budget expires,
               // the shed signal aborts signal-aware middleware and the rejection must
@@ -1093,11 +1126,13 @@ export function createRequestHandler(
     // pool then keeps the client's own headers — which is precisely why the pool must not skip
     // its own middleware without a trusted `x-mw-evaluated`, and why an unstamped
     // header-sanitizing middleware was a live bypass.
+    //
+    // An EMPTY set is still a verdict and is stamped as `{}`. `proxy.go` produces one directly
+    // (`proxy.WithRequestHeaders(http.Header{})` removes every request header); skipping the
+    // stamp for it left the client's own headers in place behind a trusted `ran`, while Phase 1
+    // installs the same empty set as the replacement it is.
     if (middlewareRequestHeaders) {
-      const serializedRequestHeaders = serializeHeaderMap(middlewareRequestHeaders);
-      if (serializedRequestHeaders) {
-        setDispatch("x-mw-request-headers", serializedRequestHeaders);
-      }
+      setDispatch("x-mw-request-headers", serializeHeaderMap(middlewareRequestHeaders) ?? "{}");
     }
 
     const pool =

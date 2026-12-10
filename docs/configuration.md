@@ -97,7 +97,7 @@ change npm's peer dependency constraints.
 
 Next.js 16.5+ experimental Go handlers (`experimental.goRoutes`: `route.go` and `proxy.go`)
 are rejected at build time by default so builds never silently ship unrunnable native binaries.
-`route.go` can be enabled; see [Go route handlers](#go-route-handlers-experimental).
+Both can be enabled; see [Go route handlers and proxy](#go-route-handlers-experimental).
 
 ## Go route handlers (experimental)
 
@@ -107,15 +107,17 @@ experimental: {
 }
 ```
 
-Runs Next.js `route.go` handlers (Next.js `experimental.goRoutes`, 16.5.1 or newer). Off by
-default. The Next.js feature is experimental and so is this support.
+Runs Next.js `route.go` handlers and `proxy.go` middleware (Next.js `experimental.goRoutes`,
+16.5.1 or newer). Off by default. The Next.js feature is experimental and so is this support.
 
-Next.js compiles every `route.go` in the app into one executable. Each pool that owns a Go
-route starts that executable as a child process on a loopback port and forwards those routes
-to it. Routing, rewrites, `proxy.ts` / `middleware.ts` and pool assignment run first, exactly
-as for a `route.ts` handler; the handler receives the rewrite destination URL (including any
-`basePath`), the middleware's request headers and the route's `maxDuration` budget. Go handler
-output goes to the pod log.
+Next.js compiles every `route.go` in the app into one executable, and `proxy.go` into a
+separate executable. Each pool that owns a Go route starts the route executable as a child
+process on a loopback port and forwards those routes to it. When `proxy.go` is present, both
+the Envoy `ext_proc` routing service and pool Phase 1 supervise the proxy executable as a
+child process, failing closed (500, and not ready) whenever it is not serving. Routing,
+rewrites, middleware/proxy and pool assignment run first, exactly as for a `route.ts` handler;
+the handler receives the rewrite destination URL (including any `basePath`), the middleware's
+request headers and the route's `maxDuration` budget. Go handler output goes to the pod log.
 
 - **Build on Linux, on the target architecture.** Next.js builds Go routes for the machine
   running `next build` and does not cross-compile; setting `GOOS` or `GOARCH` has no effect. Run
@@ -135,7 +137,9 @@ output goes to the pod log.
   trusts its caller to have authorized the request. The chart's pool NetworkPolicy admits the
   pool port only, which keeps other pods from reaching it; on a cluster deployed without
   NetworkPolicy enforcement, other pods can call Go handlers directly and skip middleware.
-- **`proxy.go` is not supported** and still fails the build. Use `proxy.ts`.
+- **`proxy.go` isolation.** The compiled proxy is staged into both the routing-service and
+  pool images and checked against the target platform; it does not receive the adapter's own
+  credentials (`INTERNAL_HEADER_SECRET`, `VALKEY_URL`, `VALKEY_AUTH`, or the preview-mode keys).
 
 ## Environment variables
 

@@ -32,7 +32,12 @@ import { resolveConfiguredTarget } from "./target/legacy.js";
 import { fingerprintCompositionPlan } from "./composition-plan/index.js";
 import { assertSupportedNextVersion } from "./next-runtime/version.js";
 import { normalizeNextDistDir } from "./next-runtime/dist-dir.js";
-import { assertNoGoRuntimeOutputs, collectGoRouteOutputs } from "./next-runtime/go-outputs.js";
+import {
+  assertNoGoRuntimeOutputs,
+  collectGoRouteOutputs,
+  goProxyOutput,
+  markStagedGoProxyExecutable,
+} from "./next-runtime/go-outputs.js";
 import { resolveRouteCacheKey } from "./next-runtime/route-cache-key.js";
 import { infrastructurePath, outputDirName } from "./cli/infrastructure-validation.js";
 import { ensureStateDirGitignored } from "./state-gitignore.js";
@@ -1869,14 +1874,21 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
 
       // Next 16.5 experimental.goRoutes. Refused unless the operator opted in, and decided here
       // — the first point the adapter config is known — before any artifact is staged, minted
-      // or pushed. `proxy.go` stays refused either way: it would run in the routing tier.
+      // or pushed.
       const goRoutesEnabled = cfg.experimental?.goRoutes === true;
-      assertNoGoRuntimeOutputs(nextOutputs, { allowGoRoutes: goRoutesEnabled });
+      assertNoGoRuntimeOutputs(nextOutputs, {
+        allowGoRoutes: goRoutesEnabled,
+        allowGoProxy: goRoutesEnabled,
+      });
       const goRoutes = collectGoRouteOutputs(nextOutputs);
+      const goProxy = goProxyOutput(nextOutputs);
       // ADAPTER_K8S_SKIP_STAGING builds only feed local emulation, which runs the executable
       // on this machine: the host's own binary is the right one there.
       if (goRoutes.executable && !skipStaging) {
         await assertGoRoutesExecutableTargetPlatform(goRoutes.executable, imageTargetPlatform);
+      }
+      if (goProxy && !skipStaging) {
+        await assertGoRoutesExecutableTargetPlatform(goProxy.filePath, imageTargetPlatform);
       }
 
       // This build is about to mint secret material under .k8s-adapter/ (the HMAC key and
@@ -2861,6 +2873,11 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
             undefined,
             repoRoot,
           );
+          if (goProxy) {
+            await markStagedGoProxyExecutable(
+              path.join(projectDir, OUTPUT_DIR(), "shared-context", runtimeFilePath(filePath)),
+            );
+          }
         }
         for (const output of sharedEntrypoints) {
           if (!output.filePath) continue;
@@ -3067,6 +3084,11 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
               undefined,
               repoRoot,
             );
+            if (goProxy) {
+              await markStagedGoProxyExecutable(
+                path.join(projectDir, OUTPUT_DIR(), "pools", poolName, "context", relPath),
+              );
+            }
             // Middleware's traced assets AND its wasmAssets (see stageOutputAssets).
             await stageOutputAssets(outputs.middleware, poolName, false);
           }
@@ -3403,6 +3425,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
             path.join(projectDir, routingServiceContextDir),
             repoRoot,
           );
+          if (goProxy) await markStagedGoProxyExecutable(mwDest);
           // Stage middleware's traced assets AND its wasmAssets (files and directories).
           // N50 (review #31): wasmAssets were never staged anywhere, and this tier is the one
           // that runs middleware at the edge — with ext_proc failing CLOSED whenever the app

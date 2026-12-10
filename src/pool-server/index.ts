@@ -50,6 +50,7 @@ import {
   assertValidRoutingManifest,
 } from "../routing-common.js";
 import { resolveNextDistDir } from "../next-runtime/dist-dir.js";
+import { startGoProxyForManifest, type GoProxyProcess } from "../next-runtime/go-proxy.js";
 import { fallbackIncrementalCacheOptions } from "../next-runtime/incremental-cache-options.js";
 import { resolveRouteCacheKey } from "../next-runtime/route-cache-key.js";
 import { createHandlerLoader, isGoOutput } from "./handler-loader.js";
@@ -1883,7 +1884,20 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     return mod;
   };
 
-  if (routingManifest.middleware) {
+  // `proxy.go` (Next experimental.goRoutes) is a native executable rather than a module. The
+  // pool runs its own copy so Phase 1 — every request that arrives without a trusted verdict,
+  // and every body-carrying request — evaluates the proxy here, exactly as it would JS
+  // middleware. Missing, misplaced or non-starting: refuse to start, as for a missing module.
+  let goProxy: GoProxyProcess | undefined;
+  if (routingManifest.middleware?.runtime === "go") {
+    goProxy = await startGoProxyForManifest({
+      appDir: process.cwd(),
+      middleware: routingManifest.middleware,
+      label: "pool-server",
+      reservedPorts: [port],
+    });
+    console.log("Go proxy process ready");
+  } else if (routingManifest.middleware) {
     const mwPath = path.resolve(process.cwd(), routingManifest.middleware.filePath);
     const isEdge = routingManifest.middleware.runtime === "edge";
     // Find edge middleware info from the middleware manifest
@@ -2116,7 +2130,9 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     edgeMiddlewareRunner,
     getCloneableBody,
     middlewareMatchers,
+    goProxy ? { goProxy } : undefined,
   );
+  const runsMiddleware = !!(middlewareModule || edgeMiddlewareRunner || goProxy);
   let cachedAppRequire: NodeRequire | undefined;
   const getAppRequire = (): NodeRequire => {
     cachedAppRequire ??= createRequire(path.join(process.cwd(), "package.json"));
@@ -2539,9 +2555,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     // The decision to actually RUN middleware is not made here — it belongs to resolve(), which
     // evaluates the conditions per request as `next start` does. See routing-common.ts
     // (matchesMiddleware vs middlewareMayCoverPath).
-    const middlewareMayCover =
-      !!(middlewareModule || edgeMiddlewareRunner) &&
-      middlewareMayCoverPath(middlewareMatchers, url);
+    const middlewareMayCover = runsMiddleware && middlewareMayCoverPath(middlewareMatchers, url);
 
     // A path-based assetPrefix (e.g. "/assets") prefixes `_next/static` URLs; strip it so those
     // requests are served/404'd like un-prefixed ones. (URL assetPrefixes point at a separate host,
@@ -2706,7 +2720,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         ? "private, no-cache, no-store, max-age=0, must-revalidate"
         : nonDraftForcedCacheControl;
     };
-    if (forcedCacheControl || verifiedDraft || middlewareModule || edgeMiddlewareRunner) {
+    if (forcedCacheControl || verifiedDraft || runsMiddleware) {
       const originalWriteHead = res.writeHead.bind(res);
       // Cache-control values seen BEFORE a later wrapper rewrote the headers argument.
       // dispatch's resolved-header merge stacks OVER this wrapper and MUTATES the
@@ -3151,7 +3165,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       // including conditional matchers whose headers differ between requests (S3).
       const sourceCoveredByMiddleware =
         publicSourcePath !== null &&
-        !!(middlewareModule || edgeMiddlewareRunner) &&
+        runsMiddleware &&
         middlewareMayCoverPath(middlewareMatchers, new URL(`${url.origin}${publicSourcePath}`));
       // A CDN hit must not skip source middleware either. This verdict is applied
       // by the inner writeHead wrapper, after routing headers have been merged.
@@ -3682,6 +3696,11 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       headers,
       req.method ?? "GET",
       createBufferedStream(bodyBuffer),
+      undefined,
+      undefined,
+      undefined,
+      // The target as the client sent it, for a `proxy.go` build (see resolve.ts).
+      req.url ?? "/",
     );
     // The explicit app-owned cache-control discovered by local resolution (next.config
     // headers() / middleware response headers) — the forced-cache wrapper reads this at
@@ -3740,11 +3759,14 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       ? "instrumentation register() failed"
       : "route modules not yet verified";
   let routeModulesVerified = false;
-  //   • when the pool owns Go routes, the Go route process is accepting connections. It is
-  //     checked live, not latched: a crashed child withdraws readiness until its restart is up,
-  //     so the Service stops sending this pod requests it could only answer 503.
+  //   • when the pool owns Go routes or a Go proxy, each Go child process is accepting
+  //     connections. Checked live, not latched: a crashed child withdraws readiness until its
+  //     restart is up, so the Service stops sending this pod requests it could only answer 500/503.
   const readiness = (): ReadinessState => {
     const serving = instrumentationStatus !== "failed" && routeModulesVerified;
+    if (serving && goProxy && !goProxy.isReady()) {
+      return { ready: false, reason: "Go proxy process not ready" };
+    }
     if (serving && goRuntime && !goRuntime.isReady()) {
       return { ready: false, reason: goRuntime.status() };
     }
@@ -3799,6 +3821,17 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       routingPathnamesSet.has(pathname) ||
       staticManifestCovers(pathname),
   });
+
+  // The Go proxy lives exactly as long as this server: whoever closes or stops the server —
+  // the shutdown handler below, or an embedder holding the returned object — also ends the
+  // child, after the listener, so requests admitted during a drain still reach it.
+  if (goProxy) {
+    const proxyProcess = goProxy;
+    const close = server.close.bind(server);
+    const stop = server.stop.bind(server);
+    server.close = () => close().finally(() => proxyProcess.stop());
+    server.stop = (options) => stop(options).finally(() => proxyProcess.stop());
+  }
 
   const { port: listeningPort } = await server.start();
   boundPort = listeningPort;
