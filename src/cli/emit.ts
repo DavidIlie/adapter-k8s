@@ -3000,15 +3000,23 @@ export async function runEmit(options: EmitOptions): Promise<void> {
   if (!skipPush) {
     containerCli = await resolveContainerCli();
     if (containerCli !== "docker") console.log(`\n  Container runtime: ${containerCli}`);
+    const goOnlyPools = Array.isArray(metadata.goOnlyPools)
+      ? metadata.goOnlyPools.filter((p: unknown): p is string => typeof p === "string")
+      : undefined;
+    if (goOnlyPools) {
+      for (const p of goOnlyPools) assertSafePoolName(p);
+    }
     refreshFetchCacheStaging(projectDir, outputDir, {
       distDir: metadata.distDir,
       fetchCacheSource: metadata.fetchCacheSource,
       pools,
+      ...(goOnlyPools?.length ? { goOnlyPools } : {}),
       containerStrategy,
       poolImageLayout,
     });
     const dockerCommands = buildDockerCommands({
       pools,
+      ...(goOnlyPools?.length ? { goOnlyPools } : {}),
       buildId,
       registry,
       outputDir: outputDirRelative,

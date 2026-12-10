@@ -239,6 +239,7 @@ export function renderDeployment({
   runtimeClassName,
   initContainers,
   zoneSpread = false,
+  isGoOnlyPool = false,
 }: {
   poolName: string;
   buildId: string;
@@ -325,6 +326,13 @@ export function renderDeployment({
    * whose nodes lack zone labels (kube-scheduler ignores nodes missing ANY constraint key).
    */
   zoneSpread?: boolean;
+  /**
+   * True when this pool runs the zero-Node distroless Go-only image (`go-front` + Next's
+   * compiled Go routes binary). Distroless has no `/bin/sh`, so `preStop` invokes
+   * `/usr/local/bin/go-front --sleep <seconds>`, Node/Next-only env vars and the unused
+   * `next-cache` emptyDir are omitted, and the pod carries `app.kubernetes.io/runtime: "go"`.
+   */
+  isGoOnlyPool?: boolean;
 }): string {
   // Sanitize at the point of consumption (AGENTS.md). These three land in resource names,
   // label values, label SELECTORS, and `value: "…"` env scalars; none of them was checked
@@ -334,6 +342,9 @@ export function renderDeployment({
   assertSafeBuildId(buildId);
   if (typeof zoneSpread !== "boolean") {
     throw new Error(`Invalid topology.zoneSpread: expected boolean, got ${typeof zoneSpread}`);
+  }
+  if (typeof isGoOnlyPool !== "boolean") {
+    throw new Error(`Invalid isGoOnlyPool: expected boolean, got ${typeof isGoOnlyPool}`);
   }
   if (image !== undefined) assertSafeImageReference(image);
   if (imageDigest !== undefined) assertSafeImageDigest(imageDigest);
@@ -381,9 +392,12 @@ export function renderDeployment({
   );
   // Gate the Valkey secret refs on `cacheEnabled` — when disabled, pin VALKEY_URL / VALKEY_AUTH /
   // VALKEY_CA_CERT to empty strings so an unprefixed `envFrom` source cannot accidentally attach a cache.
-  const valkeyEnv = cacheEnabled
-    ? "\n" + renderValkeyEnv(releaseName, "            ", valkeySecretName)
-    : `\n            - name: VALKEY_URL
+  // Go-only distroless pools have no Valkey client or Next cache handler, so omit Valkey env entirely.
+  const valkeyEnv = isGoOnlyPool
+    ? ""
+    : cacheEnabled
+      ? "\n" + renderValkeyEnv(releaseName, "            ", valkeySecretName)
+      : `\n            - name: VALKEY_URL
               value: ""
             - name: VALKEY_AUTH
               value: ""
@@ -491,12 +505,13 @@ export function renderDeployment({
         `\n  replicas: {{ (index .Values.pools "${poolName}").replicas.min }}` +
         `\n{{- end }}`;
 
-  // User labels are appended AFTER the adapter's three and can never be one of them
+  // User labels are appended AFTER the adapter's labels and can never override them
   // (renderPodLabelEntries rejects every key the adapter selects on), so the selector and
   // the cutover's version patch keep matching exactly what they matched before.
+  const goRuntimeLabel = isGoOnlyPool ? `\n        app.kubernetes.io/runtime: "go"` : "";
   const podLabels = `        app.kubernetes.io/name: "${releaseName}"
         app.kubernetes.io/component: "${poolName}"
-        app.kubernetes.io/version: "${safeBuildId}"${renderPodLabelEntries(userPodLabels, "        ")}`;
+        app.kubernetes.io/version: "${safeBuildId}"${goRuntimeLabel}${renderPodLabelEntries(userPodLabels, "        ")}`;
   // `kubectl logs|exec <pod>` with no `-c` lands on the app container, not on whichever
   // sidecar happens to be listed first — and without the "Defaulted container" notice.
   const podAnnotationsBlock = renderPodAnnotations(podAnnotations, "      ", {
@@ -512,9 +527,13 @@ export function renderDeployment({
   // Registry pull auth (config imagePullSecrets) — empty string when unconfigured, so
   // charts for public registries stay byte-identical to before the surface existed.
   const pullSecretsBlock = renderImagePullSecrets(pullSecrets, "      ");
-  const middleCacheEnv = `
+  const middleCacheEnv = `${
+    isGoOnlyPool
+      ? ""
+      : `
             - name: ADAPTER_K8S_MIDDLE_CACHE
-              value: "${middleCache ? "1" : "0"}"
+              value: "${middleCache ? "1" : "0"}"`
+  }
             - name: PORT
               value: "${middleCache || compression ? "3001" : "3000"}"
             - name: ADAPTER_K8S_LISTEN_HOST
@@ -645,6 +664,84 @@ export function renderDeployment({
 `;
   }
 
+  const containerPreStop = isGoOnlyPool
+    ? `              # Distroless Go-only pool image carries no shell; invoke go-front's
+              # built-in --sleep flag so the pod stays alive while the load balancer drains.
+              exec:
+                command: ["/usr/local/bin/go-front", "--sleep", "${preStopSeconds}"]`
+    : `              # N63. Google, "Troubleshoot load balancing in GKE": "Apply a preStop hook
+              # that will ensure the Pod is alive for 120 seconds longer while the Pod's
+              # endpoint is drained in the load balancer." Without it the pool closes its
+              # listener the moment SIGTERM lands and in-flight requests the GFE is still
+              # routing here become 502s (and requests to the deleted endpoint, 503s).
+              # The sleep is the target's rollout profile: 120s behind a GKE NEG, far
+              # shorter where the proxy follows EndpointSlices.
+              exec:
+                command: ["/bin/sh", "-c", "sleep ${preStopSeconds}"]`;
+  const coreEnv = isGoOnlyPool
+    ? `            - name: CONFIG_DIR
+              value: "/app/config"
+            - name: ADAPTER_K8S_TRUST_FORWARDED_HOST
+              value: "${trustForwardedHost ? "1" : "0"}"
+            - name: NEXT_BUILD_ID
+              value: "${buildId}"
+            - name: POOL_NAME
+              value: "${poolName}"
+            # go-front derives the sibling fallback Node pool Service name from RELEASE_NAME.
+            - name: RELEASE_NAME
+              value: "${releaseName}"\n`
+    : `            - name: NODE_ENV
+              value: production
+            - name: CONFIG_DIR
+              value: "/app/config"
+            - name: TRUST_INTERNAL_HEADERS
+              value: "0"
+            - name: ADAPTER_K8S_TRUST_FORWARDED_HOST
+              value: "${trustForwardedHost ? "1" : "0"}"
+            - name: __NEXT_PRIVATE_ORIGIN
+              value: ""
+            - name: __NEXT_PREVIEW_MODE_ID
+              value: ""
+            - name: __NEXT_PREVIEW_MODE_SIGNING_KEY
+              value: ""
+            - name: __NEXT_PREVIEW_MODE_ENCRYPTION_KEY
+              value: ""
+            - name: NEXT_ENABLE_ADAPTER
+              value: "0"
+            - name: ADAPTER_K8S_DEBUG_ACTIONS
+              value: "0"
+            - name: NEXT_BUILD_ID
+              value: "${buildId}"
+            - name: POOL_NAME
+              value: "${poolName}"
+            # The pool server derives cross-pool proxy target names from
+            # RELEASE_NAME; without it proxyToPool defaults to "nextjs" and
+            # can't reach sibling pools in any release not named that.
+            - name: RELEASE_NAME
+              value: "${releaseName}"
+${
+  retention
+    ? retentionEnv
+    : `            - name: ADAPTER_K8S_RETENTION_FILE
+              value: ""\n`
+}`;
+  const nextCacheVolumeMount = isGoOnlyPool
+    ? ""
+    : `
+            # Without the shared Valkey incremental handler wired (cache disabled, or an
+            # edge-middleware app), Next falls back to its FILESYSTEM incremental cache at
+            # <distDir>/cache — which must exist writable or renders fail with EROFS. Per-pod
+            # and ephemeral: correct (if unshared) degradation, never durable state. It
+            # grows without bound in that fallback, hence the sizeLimit below.
+            - name: next-cache
+              mountPath: ${JSON.stringify(cacheMountPath)}`;
+  const nextCacheVolume = isGoOnlyPool
+    ? ""
+    : `
+        - name: next-cache
+          emptyDir:
+            sizeLimit: ${NEXT_CACHE_SIZE_LIMIT}`;
+
   return `apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -744,53 +841,11 @@ ${initContainersBlock}      containers:
               drop: ["ALL"]
           lifecycle:
             preStop:
-              # N63. Google, "Troubleshoot load balancing in GKE": "Apply a preStop hook
-              # that will ensure the Pod is alive for 120 seconds longer while the Pod's
-              # endpoint is drained in the load balancer." Without it the pool closes its
-              # listener the moment SIGTERM lands and in-flight requests the GFE is still
-              # routing here become 502s (and requests to the deleted endpoint, 503s).
-              # The sleep is the target's rollout profile: 120s behind a GKE NEG, far
-              # shorter where the proxy follows EndpointSlices.
-              exec:
-                command: ["/bin/sh", "-c", "sleep ${preStopSeconds}"]
+${containerPreStop}
           ports:
             - containerPort: ${middleCache || compression ? 3001 : 3000}
           env:${userEnv}
-            - name: NODE_ENV
-              value: production
-            - name: CONFIG_DIR
-              value: "/app/config"
-            - name: TRUST_INTERNAL_HEADERS
-              value: "0"
-            - name: ADAPTER_K8S_TRUST_FORWARDED_HOST
-              value: "${trustForwardedHost ? "1" : "0"}"
-            - name: __NEXT_PRIVATE_ORIGIN
-              value: ""
-            - name: __NEXT_PREVIEW_MODE_ID
-              value: ""
-            - name: __NEXT_PREVIEW_MODE_SIGNING_KEY
-              value: ""
-            - name: __NEXT_PREVIEW_MODE_ENCRYPTION_KEY
-              value: ""
-            - name: NEXT_ENABLE_ADAPTER
-              value: "0"
-            - name: ADAPTER_K8S_DEBUG_ACTIONS
-              value: "0"
-            - name: NEXT_BUILD_ID
-              value: "${buildId}"
-            - name: POOL_NAME
-              value: "${poolName}"
-            # The pool server derives cross-pool proxy target names from
-            # RELEASE_NAME; without it proxyToPool defaults to "nextjs" and
-            # can't reach sibling pools in any release not named that.
-            - name: RELEASE_NAME
-              value: "${releaseName}"
-${
-  retention
-    ? retentionEnv
-    : `            - name: ADAPTER_K8S_RETENTION_FILE
-              value: ""\n`
-}${internalSecretEnv}${valkeyEnv}${deploymentIdEnv}${providerNameEnv}${middleCacheEnv}${shutdownGraceEnv}${userEnvFrom}
+${coreEnv}${internalSecretEnv}${valkeyEnv}${deploymentIdEnv}${providerNameEnv}${middleCacheEnv}${shutdownGraceEnv}${userEnvFrom}
           volumeMounts:
 ${retention ? retentionMount : ""}            # readOnlyRootFilesystem makes / read-only; Next still needs a writable
             # scratch dir, so /tmp is an emptyDir. NOT in-memory: a bare \`emptyDir: {}\`
@@ -799,14 +854,7 @@ ${retention ? retentionMount : ""}            # readOnlyRootFilesystem makes / r
             # here claimed otherwise for a long time. Both volumes carry a sizeLimit so
             # unbounded growth is an eviction with a reason, not a mystery.
             - name: tmp
-              mountPath: /tmp
-            # Without the shared Valkey incremental handler wired (cache disabled, or an
-            # edge-middleware app), Next falls back to its FILESYSTEM incremental cache at
-            # <distDir>/cache — which must exist writable or renders fail with EROFS. Per-pod
-            # and ephemeral: correct (if unshared) degradation, never durable state. It
-            # grows without bound in that fallback, hence the sizeLimit below.
-            - name: next-cache
-              mountPath: ${JSON.stringify(cacheMountPath)}
+              mountPath: /tmp${nextCacheVolumeMount}
           # N71. Probe timings are explicit, not inherited. The HTTP listener only comes up
           # at the END of startPoolServer (after .env loading and awaited instrumentation
           # registration), so everything before listen() is connection-refused: with the
@@ -849,10 +897,7 @@ ${retention ? retentionMount : ""}            # readOnlyRootFilesystem makes / r
 ${middleCacheContainer}${compressionContainer}      volumes:
 ${retention ? retentionVolume(releaseName) : ""}        - name: tmp
           emptyDir:
-            sizeLimit: ${TMP_SIZE_LIMIT}
-        - name: next-cache
-          emptyDir:
-            sizeLimit: ${NEXT_CACHE_SIZE_LIMIT}
+            sizeLimit: ${TMP_SIZE_LIMIT}${nextCacheVolume}
 `;
 }
 

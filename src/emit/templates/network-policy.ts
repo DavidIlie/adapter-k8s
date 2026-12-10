@@ -378,6 +378,11 @@ ${broadFrom}
 
   // Pools serve the data path and the kubelet probe on the SAME port (3000), so the
   // strict posture cannot separate them by port the way the routing tier can.
+  // Admitting ONLY TCP 3000 also protects pod-internal listeners from off-pod traffic —
+  // notably Next's compiled Go routes binary (bound on an ephemeral port and supervised
+  // by `go-front` or the Node pool server), which trusts `x-matched-path` after the front
+  // layer verifies the dispatch proof and must never be reachable directly from outside
+  // the pod.
   const poolPolicies = poolNames.map(
     (poolName) => `apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

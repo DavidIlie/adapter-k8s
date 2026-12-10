@@ -8,7 +8,6 @@ import {
   readFileSync,
   existsSync,
   realpathSync,
-  statSync,
 } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -50,6 +49,7 @@ import {
   assertValidRoutingManifest,
 } from "../routing-common.js";
 import { resolveNextDistDir } from "../next-runtime/dist-dir.js";
+import { resolveGoChildExecutable } from "../next-runtime/go-child-supervisor.js";
 import { startGoProxyForManifest, type GoProxyProcess } from "../next-runtime/go-proxy.js";
 import { fallbackIncrementalCacheOptions } from "../next-runtime/incremental-cache-options.js";
 import { resolveRouteCacheKey } from "../next-runtime/route-cache-key.js";
@@ -2373,14 +2373,17 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
           `rebuild with a matching adapter version`,
       );
     }
-    const executablePath = path.resolve(process.cwd(), relative);
-    const fromCwd = path.relative(process.cwd(), executablePath);
-    if (!fromCwd || fromCwd.startsWith("..") || path.isAbsolute(fromCwd)) {
-      throw new Error(`Pool manifest goRoutesExecutable escapes the application directory`);
-    }
-    if (!statSync(executablePath, { throwIfNoEntry: false })?.isFile()) {
-      throw new Error(`Go route executable not found: ${executablePath}`);
-    }
+    const executablePath = resolveGoChildExecutable(process.cwd(), relative, {
+      label: "Go route",
+      manifestLabel: "pool manifest",
+      wrapError: (message, cause) =>
+        new Error(
+          message.includes("escapes the app directory")
+            ? `Pool manifest goRoutesExecutable escapes the application directory: ${relative}`
+            : message,
+          cause !== undefined ? { cause } : undefined,
+        ),
+    });
     goRuntime = new GoProcessManager({
       executablePath,
       cwd: process.cwd(),

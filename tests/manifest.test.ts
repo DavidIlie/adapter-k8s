@@ -17,7 +17,7 @@ import {
   mockRouting,
 } from "./helpers/mock-outputs.js";
 import type { PoolDefinition } from "../src/types.js";
-import { conditionRegex, type RouteHasCondition } from "../src/routing-common.js";
+import { conditionRegex, lookupPool, type RouteHasCondition } from "../src/routing-common.js";
 
 describe("collectOutputPathnames", () => {
   it("collects unique sorted pathnames from all output types", () => {
@@ -1460,5 +1460,54 @@ describe("separateConfigSetCookies", () => {
     >[0];
     separateConfigSetCookies(untouched, dir, dir);
     expect(untouched.beforeMiddleware).toEqual(compiled());
+  });
+});
+
+describe("buildRoutingManifest — Go-only pool listed first", () => {
+  it("prefers the first non-Go-only pool as defaultPool for static/error/unmatched paths", () => {
+    const goRoute = {
+      ...mockAppRoute({ id: "/api/go", pathname: "/api/go" }),
+      runtime: "go",
+    } as never;
+    const page = mockAppPage({ pathname: "/" });
+    const staticAsset = mockStaticFile({ pathname: "/_next/static/app.js" });
+    const notFound = mockStaticFile({ pathname: "/404" });
+    const serverError = mockStaticFile({ pathname: "/500" });
+    const outputs = mockOutputs({
+      appPages: [page],
+      appRoutes: [goRoute],
+      staticFiles: [staticAsset, notFound, serverError],
+    });
+    const pools = new Map<string, PoolDefinition>([
+      ["go", { name: "go", outputs: [goRoute], config: { routes: ["/api/go"] } }],
+      ["web", { name: "web", outputs: [page], config: { routes: ["**"] } }],
+    ]);
+
+    const manifest = buildRoutingManifest({
+      routing: mockRouting(),
+      outputs,
+      pools,
+      buildId: "b",
+      basePath: "",
+      i18n: null,
+      trailingSlash: false,
+      nextVersion: "16.5.1",
+      projectDir: "/app",
+    });
+
+    expect(manifest.defaultPool).toBe("web");
+    expect(manifest.poolAssignments["/api/go"]).toBe("go");
+    expect(manifest.poolAssignments["/_next/static/app.js"]).toBe("web");
+    expect(manifest.poolAssignments["/404"]).toBe("web");
+    expect(manifest.poolAssignments["/500"]).toBe("web");
+    expect(
+      lookupPool(
+        manifest.poolAssignments,
+        undefined,
+        "/does-not-exist",
+        undefined,
+        manifest.defaultPool,
+      ),
+    ).toBe("web");
   });
 });

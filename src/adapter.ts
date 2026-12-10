@@ -36,7 +36,9 @@ import {
   assertNoGoRuntimeOutputs,
   collectGoRouteOutputs,
   goProxyOutput,
+  isGoOnlyPool,
   markStagedGoProxyExecutable,
+  resolveGoOnlyPools,
 } from "./next-runtime/go-outputs.js";
 import { resolveRouteCacheKey } from "./next-runtime/route-cache-key.js";
 import { infrastructurePath, outputDirName } from "./cli/infrastructure-validation.js";
@@ -117,6 +119,7 @@ import {
   generatePoolBaseDockerfile,
   generatePoolDockerfile,
   generateRoutingServiceDockerfile,
+  renderGoOnlyPoolDockerfile,
 } from "./emit/dockerfiles.js";
 import { generateBuildMetadata } from "./emit/metadata.js";
 import { generateDockerignore } from "./emit/dockerignore.js";
@@ -1885,10 +1888,18 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       // ADAPTER_K8S_SKIP_STAGING builds only feed local emulation, which runs the executable
       // on this machine: the host's own binary is the right one there.
       if (goRoutes.executable && !skipStaging) {
-        await assertGoRoutesExecutableTargetPlatform(goRoutes.executable, imageTargetPlatform);
+        await assertGoRoutesExecutableTargetPlatform(
+          goRoutes.executable,
+          imageTargetPlatform,
+          "route",
+        );
       }
       if (goProxy && !skipStaging) {
-        await assertGoRoutesExecutableTargetPlatform(goProxy.filePath, imageTargetPlatform);
+        await assertGoRoutesExecutableTargetPlatform(
+          goProxy.filePath,
+          imageTargetPlatform,
+          "proxy",
+        );
       }
 
       // This build is about to mint secret material under .k8s-adapter/ (the HMAC key and
@@ -2183,7 +2194,9 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         }
       }
 
-      const configuredDefaultPool = cfg.defaultPool ?? [...pools.keys()][0]!;
+      const defaultPoolCandidate =
+        [...pools.entries()].find(([, pool]) => !isGoOnlyPool(pool))?.[0] ?? [...pools.keys()][0]!;
+      const configuredDefaultPool = cfg.defaultPool ?? defaultPoolCandidate;
       const resolvedTarget = resolveConfiguredTarget(cfg);
       const compiledTarget =
         resolvedTarget.source === "target"
@@ -2259,6 +2272,18 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         );
       }
 
+      const hasRoutingService = compiledTarget
+        ? compiledTarget.routingTier.enabled
+        : resolveProvider(cfg).extProcStrategy === "envoy-gateway"
+          ? true
+          : Boolean(extensionChain);
+      const { goOnlyPools, fallbackNodePool } = resolveGoOnlyPools(pools, {
+        goRoutesEnabled,
+        sharedImage: cfg.containerStrategy === "shared-image",
+        hasRoutingService,
+      });
+      const nodePoolNames = [...pools.keys()].filter((poolName) => !goOnlyPools.has(poolName));
+
       const helmFiles = generateHelmChart({
         pools,
         buildId,
@@ -2281,6 +2306,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         ...(deploymentId !== undefined ? { deploymentId } : {}),
         ...(compiledTarget ? { compiledTarget } : {}),
         projectDir,
+        goOnlyPools,
         // N72: no `imageDigests` here, deliberately. `next build` runs BEFORE `docker
         // build`/`docker push`, so no digest exists at this point; passing an empty/invented
         // map would only look like the pinning is in place. Until the deploy step resolves
@@ -2468,10 +2494,15 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
           {
             buildId,
             poolName,
-            // Only for a pool that owns a Go route: the pool server spawns this path and
-            // refuses to boot if its manifest lists Go outputs without it.
+            // Only for a pool that owns a Go route: the pool server / go-front spawns this path
+            // and refuses to boot if its manifest lists Go outputs without it.
             ...(goRoutes.executable && poolOwnsGoRoute(pool)
               ? { goRoutesExecutable: runtimeFilePath(goRoutes.executable) }
+              : {}),
+            // Go-only distroless pools forward untrusted / non-Go traffic to this sibling Node
+            // pool's per-build Service (`${releaseName}-${fallbackPool}-${buildId}:3000`).
+            ...(goOnlyPools.has(poolName) && fallbackNodePool
+              ? { fallbackPool: fallbackNodePool }
               : {}),
             outputs: Object.fromEntries(
               pool.outputs
@@ -3050,6 +3081,32 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
           }
           if (poolOwnsGoRoute(pool)) await sealGoRoutesExecutable(poolStageDir, poolName);
 
+          if (goOnlyPools.has(poolName)) {
+            // Zero-Node distroless Go-only pool: only the Go routes binary, traced Go assets,
+            // and baked routing/pool manifests enter context/; go-front.go is staged at the
+            // pool root (outside context/) so the Go source does not ship into /app/config/.
+            await writeOutputFile(projectDir, ".dockerignore", generateDockerignore(), poolDir);
+            await writeOutputFile(
+              projectDir,
+              "go-front.go",
+              readAdapterBundle("go-front.go"),
+              poolDir,
+            );
+            await writeOutputFile(
+              projectDir,
+              "config/routing-manifest.json",
+              JSON.stringify(routingManifest, null, 2),
+              poolStageDir,
+            );
+            await writeOutputFile(
+              projectDir,
+              "config/pool-manifest.json",
+              poolManifestJson(poolName, pool),
+              poolStageDir,
+            );
+            continue;
+          }
+
           // The build's fetch-cache (`<distDir>/cache/fetch-cache`) — `next start`'s
           // filesystem cache STARTS with these entries and the FETCH seed layer mirrors
           // them (build-seed-index.ts fetchCacheSeed): without the files in the image, a
@@ -3227,8 +3284,8 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
           );
         }
 
-        if (pools.size === 1) {
-          const poolName = pools.keys().next().value as string;
+        if (nodePoolNames.length === 1) {
+          const poolName = nodePoolNames[0]!;
           await stageStaticRuntimeFiles(poolName);
           const poolRoot = path.join(projectDir, OUTPUT_DIR(), "pools", poolName);
           const poolContext = path.join(poolRoot, "context");
@@ -3243,7 +3300,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
               `fetch-cache=${partitioned.fetchCacheFiles.toLocaleString()} files ` +
               `(${(partitioned.fetchCacheBytes / 1024 / 1024).toFixed(1)} MiB).`,
           );
-        } else if (pools.size > 1) {
+        } else if (nodePoolNames.length > 1) {
           const sharpDecisions = new Set(
             poolSharpStaging.map((staging) =>
               staging.staged
@@ -3254,7 +3311,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
             ),
           );
           if (sharpDecisions.size > 1) {
-            for (const poolName of pools.keys()) await stageStaticRuntimeFiles(poolName);
+            for (const poolName of nodePoolNames) await stageStaticRuntimeFiles(poolName);
             console.warn(
               `[adapter-k8s] Pool staging produced different sharp requirements ` +
                 `(${[...sharpDecisions].join(", ")}); keeping standalone pool images so each ` +
@@ -3266,7 +3323,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
               ? sharpDecision.slice("install:".length)
               : undefined;
             poolBaseInstallSharpVersion = installSharpVersion;
-            const poolContexts = [...pools.keys()].map((poolName) =>
+            const poolContexts = nodePoolNames.map((poolName) =>
               path.join(projectDir, OUTPUT_DIR(), "pools", poolName, "context"),
             );
 
@@ -3276,10 +3333,10 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
             await stageStaticRuntimeFiles("pool-base", sharedContentContext);
             await writeOutputFile(projectDir, ".dockerignore", generateDockerignore(), poolBaseDir);
             poolImageLayout = SHARED_POOL_IMAGE_LAYOUT;
-            const eliminatedBytes = shared.sharedBytes * (pools.size - 1);
+            const eliminatedBytes = shared.sharedBytes * (nodePoolNames.length - 1);
             console.log(
               `[adapter-k8s] Shared ${shared.sharedFiles.toLocaleString()} identical files ` +
-                `(${(shared.sharedBytes / 1024 / 1024).toFixed(1)} MiB) across ${pools.size} ` +
+                `(${(shared.sharedBytes / 1024 / 1024).toFixed(1)} MiB) across ${nodePoolNames.length} ` +
                 `pool images; removed ${(eliminatedBytes / 1024 / 1024).toFixed(1)} MiB of ` +
                 `repeated build context data.`,
             );
@@ -3520,18 +3577,19 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         const runtimeContexts =
           containerStrategy === "shared-image"
             ? [path.join(projectDir, OUTPUT_DIR(), "shared-context")]
-            : poolImageLayout === LAYERED_POOL_IMAGE_LAYOUT
-              ? [...pools.keys()].map((poolName) =>
-                  path.join(projectDir, OUTPUT_DIR(), "pools", poolName),
-                )
-              : [
-                  ...(poolImageLayout === SHARED_POOL_IMAGE_LAYOUT
-                    ? [path.join(projectDir, OUTPUT_DIR(), "pool-base")]
-                    : []),
-                  ...[...pools.keys()].map((poolName) =>
-                    path.join(projectDir, OUTPUT_DIR(), "pools", poolName, "context"),
-                  ),
-                ];
+            : [
+                ...(poolImageLayout === SHARED_POOL_IMAGE_LAYOUT
+                  ? [path.join(projectDir, OUTPUT_DIR(), "pool-base")]
+                  : []),
+                ...nodePoolNames.map((poolName) =>
+                  poolImageLayout === LAYERED_POOL_IMAGE_LAYOUT
+                    ? path.join(projectDir, OUTPUT_DIR(), "pools", poolName)
+                    : path.join(projectDir, OUTPUT_DIR(), "pools", poolName, "context"),
+                ),
+                ...[...goOnlyPools].map((poolName) =>
+                  path.join(projectDir, OUTPUT_DIR(), "pools", poolName, "context"),
+                ),
+              ];
         const routingContext = path.join(projectDir, OUTPUT_DIR(), "routing-service", "context");
         if (existsSync(routingContext)) runtimeContexts.push(routingContext);
         if (!keepRuntimeSourceMaps) {
@@ -3568,7 +3626,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         if (containerStrategy === "shared-image") {
           verify(path.join(projectDir, OUTPUT_DIR(), "shared-context"), [...pools.keys()]);
         } else if (poolImageLayout === LAYERED_POOL_IMAGE_LAYOUT) {
-          for (const poolName of pools.keys()) {
+          for (const poolName of nodePoolNames) {
             const poolRoot = path.join(projectDir, OUTPUT_DIR(), "pools", poolName);
             verify(
               path.join(poolRoot, "content"),
@@ -3583,11 +3641,30 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
                   path.join(projectDir, OUTPUT_DIR(), "pool-base", layer),
                 )
               : undefined;
-          for (const poolName of pools.keys()) {
+          for (const poolName of nodePoolNames) {
             verify(
               path.join(projectDir, OUTPUT_DIR(), "pools", poolName, "context"),
               [poolName],
               baseLayers,
+            );
+          }
+        }
+        for (const poolName of goOnlyPools) {
+          const goPoolDir = path.join(projectDir, OUTPUT_DIR(), "pools", poolName);
+          const goCtx = path.join(goPoolDir, "context");
+          const requiredContextFiles = [
+            "config/routing-manifest.json",
+            "config/pool-manifest.json",
+            ...(goRoutes.executable ? [runtimeFilePath(goRoutes.executable)] : []),
+          ];
+          const missing = [
+            ...(!existsSync(path.join(goPoolDir, "go-front.go")) ? ["go-front.go"] : []),
+            ...requiredContextFiles.filter((rel) => !existsSync(path.join(goCtx, rel))),
+          ];
+          if (missing.length > 0) {
+            throw new Error(
+              `[adapter-k8s] Staged Go-only pool context (${poolName}) is missing required files: ` +
+                missing.join(", "),
             );
           }
         }
@@ -3623,35 +3700,49 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
             }),
             sharedStageRel,
           );
-        } else if (poolImageLayout === SHARED_POOL_IMAGE_LAYOUT) {
-          const poolBaseRel = path.join(OUTPUT_DIR(), "pool-base");
-          await writeOutputFile(
-            projectDir,
-            "Dockerfile",
-            generatePoolBaseDockerfile({
-              middleCache: cfg.middleCache?.enabled === true,
-              buildId,
-              targetPlatform: imageTargetPlatform,
-              ...(poolBaseInstallSharpVersion
-                ? { installSharpVersion: poolBaseInstallSharpVersion }
-                : {}),
-              ...baseImageOpt,
-              ...systemPackagesOpt,
-            }),
-            poolBaseRel,
-          );
-          for (const poolName of pools.keys()) {
+        } else {
+          if (poolImageLayout === SHARED_POOL_IMAGE_LAYOUT) {
+            const poolBaseRel = path.join(OUTPUT_DIR(), "pool-base");
             await writeOutputFile(
               projectDir,
               "Dockerfile",
-              generateLayeredPoolDockerfile({ poolName, buildId }),
-              path.join(OUTPUT_DIR(), "pools", poolName),
+              generatePoolBaseDockerfile({
+                middleCache: cfg.middleCache?.enabled === true,
+                buildId,
+                targetPlatform: imageTargetPlatform,
+                ...(poolBaseInstallSharpVersion
+                  ? { installSharpVersion: poolBaseInstallSharpVersion }
+                  : {}),
+                ...baseImageOpt,
+                ...systemPackagesOpt,
+              }),
+              poolBaseRel,
             );
           }
-        } else {
           const layered = poolImageLayout === LAYERED_POOL_IMAGE_LAYOUT;
           for (const poolName of pools.keys()) {
             const poolDirRel = path.join(OUTPUT_DIR(), "pools", poolName);
+            if (goOnlyPools.has(poolName)) {
+              await writeOutputFile(
+                projectDir,
+                "Dockerfile",
+                renderGoOnlyPoolDockerfile({
+                  poolName,
+                  buildId,
+                }),
+                poolDirRel,
+              );
+              continue;
+            }
+            if (poolImageLayout === SHARED_POOL_IMAGE_LAYOUT) {
+              await writeOutputFile(
+                projectDir,
+                "Dockerfile",
+                generateLayeredPoolDockerfile({ poolName, buildId }),
+                poolDirRel,
+              );
+              continue;
+            }
             const sharpVer = poolInstallSharpVersions.get(poolName);
             await writeOutputFile(
               projectDir,
@@ -3741,6 +3832,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
             routingServiceRepository: cfg.image?.routingServiceRepository,
           }),
           poolNames: [...pools.keys()],
+          ...(goOnlyPools.size > 0 ? { goOnlyPools: [...goOnlyPools] } : {}),
           defaultPool: configuredDefaultPool,
           ...(compiledTarget
             ? {

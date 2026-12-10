@@ -18,6 +18,13 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { createK8sAdapter } from "../src/adapter.js";
+import {
+  defineTarget,
+  envoyNativeRouting,
+  gatewayApiExposure,
+  kubernetesCluster,
+} from "../src/target/components.js";
+import { envoyGatewayIngressSources } from "../src/target/ingress-sources.js";
 import { mockAppPage, mockAppRoute, mockOutputs, mockRouting } from "./helpers/mock-outputs.js";
 import type { K8sAdapterConfig } from "../src/types.js";
 
@@ -40,8 +47,14 @@ const GO_EXECUTABLE = ".next/server/go-routes-0123abcd";
 function elf(machine: 0x3e | 0xb7): Buffer {
   const header = Buffer.alloc(64);
   header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]); // ELF64, little endian, version 1
+  header.writeUInt16LE(2, 16); // ET_EXEC
   header.writeUInt16LE(machine, 18);
-  return header;
+  header.writeBigUInt64LE(64n, 32); // e_phoff
+  header.writeUInt16LE(56, 54); // e_phentsize
+  header.writeUInt16LE(1, 56); // e_phnum
+  const load = Buffer.alloc(56);
+  load.writeUInt32LE(1, 0); // PT_LOAD
+  return Buffer.concat([header, load]);
 }
 const machO = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]);
 
@@ -62,7 +75,12 @@ beforeEach(() => {
   delete process.env.ADAPTER_K8S_TARGET_PLATFORM;
   projectDir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "adapter-go-routes-")));
   bundleDir = mkdtempSync(path.join(os.tmpdir(), "adapter-go-bundles-"));
-  for (const bundle of ["pool-server.cjs", "routing-service.cjs", "cache-handler.cjs"]) {
+  for (const bundle of [
+    "pool-server.cjs",
+    "routing-service.cjs",
+    "cache-handler.cjs",
+    "go-front.go",
+  ]) {
     writeFileSync(path.join(bundleDir, bundle), "// bundle");
   }
   process.env.ADAPTER_K8S_BUNDLE_DIR = bundleDir;
@@ -174,14 +192,14 @@ describe("route.go builds", () => {
       /proxy\.go \(middleware\)/,
     );
     await expect(createK8sAdapter(goConfig).onBuildComplete!(goProxyCtx)).rejects.toThrow(
-      /go-proxy-deadbeef cannot run in the linux\/amd64 pool image: it is a Mach-O executable/,
+      /Go proxy executable .*go-proxy-deadbeef cannot run in the linux\/amd64 routing-service\/pool image: it is a Mach-O executable/,
     );
     expect(existsSync(output("pools"))).toBe(false);
   });
 
   it("refuses a Go executable built for macOS with a Go-specific message, before staging", async () => {
     await expect(createK8sAdapter(goConfig).onBuildComplete!(seed(machO))).rejects.toThrow(
-      /Go route executable .*go-routes-0123abcd cannot run in the linux\/amd64 pool image: it is a Mach-O executable \(macOS\)\. Next\.js 16\.5\.1 does not cross-compile Go routes/,
+      /Go route executable .*go-routes-0123abcd cannot run in the linux\/amd64 pool image: it is a Mach-O executable \(macOS\)\. Next\.js 16\.5\.1 does not cross-compile Go executables/,
     );
     expect(existsSync(output("pools"))).toBe(false);
   });
@@ -255,5 +273,145 @@ describe("route.go builds", () => {
     process.env.ADAPTER_K8S_SKIP_STAGING = "1";
     await createK8sAdapter(goConfig).onBuildComplete!(seed(machO));
     expect(manifest("pool-manifest-api.json").goRoutesExecutable).toBe(GO_EXECUTABLE);
+  });
+
+  it("emits a zero-Node distroless go-front image and shell-less Deployment for a Go-only pool behind Envoy", async () => {
+    mkdirSync(path.join(projectDir, ".k8s-adapter"), { recursive: true });
+    writeFileSync(
+      path.join(projectDir, ".k8s-adapter", "infrastructure.json"),
+      JSON.stringify({
+        releaseName: "demo",
+        containerRegistry: "ghcr.io/example/demo",
+        namespace: "default",
+      }),
+    );
+    const envoyGoPoolConfig: K8sAdapterConfig = {
+      target: defineTarget({
+        cluster: kubernetesCluster(),
+        exposure: gatewayApiExposure({
+          className: "eg",
+          hosts: [{ hostname: "app.example.com" }],
+          ingressSources: envoyGatewayIngressSources({
+            namespace: "envoy-gateway-system",
+            gatewayClasses: ["eg"],
+          }),
+        }),
+        routing: envoyNativeRouting(),
+      }),
+      experimental: { goRoutes: true },
+      pools: {
+        go: { routes: ["/api/go", "/api/go/**"] },
+        web: { routes: ["**"] },
+      },
+    };
+    await createK8sAdapter(envoyGoPoolConfig).onBuildComplete!(seed(elf(0x3e)));
+
+    const goDockerfile = readFileSync(output("pools/go/Dockerfile"), "utf-8");
+    expect(goDockerfile).toContain("FROM golang:1.26-bookworm AS go-front-build");
+    expect(goDockerfile).toContain("COPY go-front.go ./main.go");
+    expect(goDockerfile).toContain("FROM gcr.io/distroless/static-debian12:nonroot");
+    expect(goDockerfile).toContain("COPY --chown=1000:1000 context/ .");
+    expect(goDockerfile).toContain("USER 1000");
+    expect(goDockerfile).toContain('ENTRYPOINT ["/usr/local/bin/go-front"]');
+    expect(goDockerfile).not.toContain("GO_ROUTES_EXECUTABLE");
+    expect(goDockerfile).not.toContain("node:");
+
+    // Go-only pool stages go-front.go at the pool root (NOT inside context/config/) so the Go
+    // source never ships into /app/config/ of the runtime image.
+    expect(existsSync(output("pools/go/go-front.go"))).toBe(true);
+    expect(existsSync(output("pools/go/context/config/go-front.go"))).toBe(false);
+    expect(existsSync(output("pools/go/context/config/routing-manifest.json"))).toBe(true);
+    expect(existsSync(output("pools/go/context/config/pool-manifest.json"))).toBe(true);
+    const goPoolManifest = manifest("pools/go/context/config/pool-manifest.json");
+    expect(goPoolManifest.goRoutesExecutable).toBe(GO_EXECUTABLE);
+    expect(goPoolManifest.fallbackPool).toBe("web");
+    expect(existsSync(output("pools/go/context", GO_EXECUTABLE))).toBe(true);
+    expect(existsSync(output("pools/go/context/pool-server.cjs"))).toBe(false);
+    expect(existsSync(output("pools/go/context/node_modules"))).toBe(false);
+
+    // Go-only Deployment uses go-front --sleep preStop, runtime=go label, and omits next-cache.
+    const goDeployment = readFileSync(output("chart/templates/go-deployment.yaml"), "utf-8");
+    expect(goDeployment).toContain('app.kubernetes.io/runtime: "go"');
+    expect(goDeployment).toContain('command: ["/usr/local/bin/go-front", "--sleep",');
+    expect(goDeployment).not.toContain("path: /drain");
+    expect(goDeployment).not.toContain("/bin/sh");
+    expect(goDeployment).not.toContain("FALLBACK_POOL_URL");
+    expect(goDeployment).not.toContain("name: next-cache");
+
+    // build-metadata.json records goOnlyPools and prefers the Node pool as defaultPool even
+    // though `go` was declared first in `pools`.
+    const buildMeta = manifest("build-metadata.json");
+    expect(buildMeta.goOnlyPools).toEqual(["go"]);
+    expect(buildMeta.defaultPool).toBe("web");
+    const routingManifest = manifest("routing-manifest.json");
+    expect(routingManifest.defaultPool).toBe("web");
+
+    // Node web pool stays a normal layered Node pool.
+    const webDockerfile = readFileSync(output("pools/web/Dockerfile"), "utf-8");
+    expect(webDockerfile).toContain("pool-server.cjs");
+  });
+
+  it("keeps a Go-only pool on the Node image when the app has no sibling Node fallback pool", async () => {
+    mkdirSync(path.join(projectDir, ".k8s-adapter"), { recursive: true });
+    writeFileSync(
+      path.join(projectDir, ".k8s-adapter", "infrastructure.json"),
+      JSON.stringify({
+        releaseName: "demo",
+        containerRegistry: "ghcr.io/example/demo",
+        namespace: "default",
+      }),
+    );
+    const goOnlyBuild = (() => {
+      write(".next/required-server-files.json", JSON.stringify({ config: {} }));
+      write("package.json", JSON.stringify({ name: "app", type: "module" }));
+      write(".next/BUILD_ID", "b12345");
+      write(".next/server/chunks/chunk.js", "chunk");
+      write("node_modules/next/package.json", JSON.stringify({ name: "next", version: "16.5.1" }));
+      write("node_modules/next/dist/server/setup-node-env.js", "//");
+      const go = write(GO_EXECUTABLE, elf(0x3e), 0o644);
+      return {
+        buildId: "b12345",
+        routing: mockRouting(),
+        outputs: mockOutputs({
+          appRoutes: [
+            {
+              ...mockAppRoute({ id: "/api/go", pathname: "/api/go", filePath: go, assets: {} }),
+              sourcePage: "/api/go/route",
+              runtime: "go",
+            },
+          ] as never,
+        }),
+        projectDir,
+        repoRoot: projectDir,
+        distDir: path.join(projectDir, ".next"),
+        config: {},
+        nextVersion: "16.5.1",
+      } as never;
+    })();
+    const singleGoPoolConfig: K8sAdapterConfig = {
+      target: defineTarget({
+        cluster: kubernetesCluster(),
+        exposure: gatewayApiExposure({
+          className: "eg",
+          hosts: [{ hostname: "app.example.com" }],
+          ingressSources: envoyGatewayIngressSources({
+            namespace: "envoy-gateway-system",
+            gatewayClasses: ["eg"],
+          }),
+        }),
+        routing: envoyNativeRouting(),
+      }),
+      experimental: { goRoutes: true },
+      pools: {
+        go: { routes: ["**"] },
+      },
+    };
+    await createK8sAdapter(singleGoPoolConfig).onBuildComplete!(goOnlyBuild);
+
+    const goDockerfile = readFileSync(output("pools/go/Dockerfile"), "utf-8");
+    expect(goDockerfile).toContain("pool-server.cjs");
+    expect(goDockerfile).not.toContain("distroless");
+    expect(existsSync(output("pools/go/go-front.go"))).toBe(false);
+    expect(manifest("build-metadata.json").goOnlyPools).toBeUndefined();
   });
 });

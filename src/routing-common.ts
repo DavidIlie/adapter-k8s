@@ -367,10 +367,17 @@ export const INTERNAL_FORWARDED_HOST_HEADER = "x-adapter-k8s-forwarded-host";
 export const INTERNAL_DISPATCH_PROOF_HEADER = "x-internal-dispatch-proof";
 
 /**
+ * Hop-loop guard stamped by Go-only pool fronts when falling back to the sibling Node pool.
+ * Stripped at the edge so clients cannot forge it to trigger 502 on a fallback request.
+ */
+export const FALLBACK_HOP_HEADER = "x-adapter-k8s-fallback-hop";
+
+/**
  * Every request header the routing tier removes before a request leaves it, and refuses to show
  * middleware or the resolver: the dispatch vocabulary, both credential headers, Next's private
- * request controls and the revalidation credential. Single list so the egress paths in
- * routing-service/handler.ts (and the ingress filter in front of them) cannot drift apart.
+ * request controls, the Go-only fallback hop guard, and the revalidation credential. Single list
+ * so the egress paths in routing-service/handler.ts (and the ingress filter in front of them)
+ * cannot drift apart.
  */
 export const EDGE_STRIPPED_REQUEST_HEADERS: readonly string[] = [
   ...INTERNAL_DISPATCH_HEADERS,
@@ -378,6 +385,7 @@ export const EDGE_STRIPPED_REQUEST_HEADERS: readonly string[] = [
   ...PRERENDER_REVALIDATE_REQUEST_HEADERS,
   INTERNAL_SECRET_HEADER,
   INTERNAL_DISPATCH_PROOF_HEADER,
+  FALLBACK_HOP_HEADER,
 ];
 
 export const EDGE_STRIPPED_REQUEST_HEADERS_SET: ReadonlySet<string> = new Set(
@@ -467,6 +475,7 @@ const PROOF_EXCLUDED_MATCHER_HEADERS: ReadonlySet<string> = new Set<string>([
   ...PRERENDER_REVALIDATE_REQUEST_HEADERS,
   INTERNAL_SECRET_HEADER,
   INTERNAL_DISPATCH_PROOF_HEADER,
+  FALLBACK_HOP_HEADER,
   "host",
   "traceparent",
   "tracestate",
@@ -1814,14 +1823,17 @@ const poolFallbackCache = new WeakMap<
 
 // Resolve a pathname to its owning pool. A route may be keyed in poolAssignments with or
 // without a trailing slash, and i18n routes arrive locale-prefixed (/en/about) while the
-// assignment is keyed unprefixed (/about). Falls back to the "default" pool, then the first
-// assignment. NOTE: the fallback is a best-effort guess — if it guesses wrong the pool's
-// cross-pool proxy (dispatch.ts) still recovers, at the cost of an extra hop.
+// assignment is keyed unprefixed (/about). Falls back to `defaultPool` (which prefers a
+// non-Go-only pool so unmatched paths never land on a Go-only distroless pool), then the
+// "default" pool, then the first assignment. NOTE: the fallback is a best-effort guess —
+// if it guesses wrong the pool's cross-pool proxy (dispatch.ts) still recovers, at the cost
+// of an extra hop.
 export function lookupPool(
   poolAssignments: Record<string, string>,
   resolvedPathname: string | undefined,
   matchedPathname: string,
   i18nLocales?: string[],
+  defaultPool?: string,
 ): string | undefined {
   if (resolvedPathname) {
     const hit = lookupPoolVariants(poolAssignments, resolvedPathname);
@@ -1851,6 +1863,7 @@ export function lookupPool(
     if (hit) return hit;
   }
 
+  if (defaultPool) return defaultPool;
   if (poolAssignments["default"]) return poolAssignments["default"];
   const cached = poolFallbackCache.get(poolAssignments);
   if (

@@ -1,0 +1,373 @@
+{
+  "secret": "adapter-k8s-cross-lang-test-secret-v3",
+  "nowMs": 1800000000000,
+  "vectors": [
+    {
+      "name": "basic-get-empty-query",
+      "manifest": {
+        "middleware": null,
+        "routeGraph": {}
+      },
+      "method": "GET",
+      "target": "/api/go",
+      "headers": {
+        "Host": ["app.example.com"],
+        "X-Forwarded-Proto": ["https"],
+        "X-Output-Id": ["/api/go"],
+        "X-Matched-Pathname": ["/api/go"],
+        "X-Mw-Evaluated": ["none"],
+        "X-Upstream-Pool": ["go-api"]
+      },
+      "issuedAtMs": 1800000000000,
+      "body": null,
+      "expectedProofHeaderNames": [],
+      "expectedProof": "v3.1800000000000.-.f6fd7c794ef5f328f1d85b552fcfebc150f142daa38ae2120888c618dc3f45d1"
+    },
+    {
+      "name": "query-and-case-mixed-method-host-headers",
+      "manifest": {
+        "middleware": {
+          "matchers": [
+            {
+              "regexp": "^/api/go/.*$",
+              "has": [
+                {
+                  "type": "header",
+                  "key": "X-Tenant-Id"
+                }
+              ]
+            }
+          ]
+        },
+        "routeGraph": {}
+      },
+      "method": "get",
+      "target": "/api/go/42?a=1&b=two&a=3",
+      "headers": {
+        "HoSt": ["APP.Example.COM:443"],
+        "x-FoRwArDeD-pRoTo": ["https"],
+        "X-Tenant-Id": ["tenant-alpha"],
+        "X-Output-Id": ["/api/go/[id]"],
+        "X-Matched-Pathname": ["/api/go/[id]"],
+        "X-Mw-Evaluated": ["ran"],
+        "X-Upstream-Pool": ["go-api"]
+      },
+      "issuedAtMs": 1800000000000,
+      "body": null,
+      "expectedProofHeaderNames": ["x-tenant-id"],
+      "expectedProof": "v3.1800000000000.-.8c9359e92cf77852946663fb20e9126a8bf796f879f74abd01702da209d989ac"
+    },
+    {
+      "name": "multi-value-headers-coalescing",
+      "manifest": {
+        "middleware": {
+          "matchers": [
+            {
+              "regexp": "^/.*$",
+              "has": [
+                {
+                  "type": "cookie",
+                  "key": "session"
+                },
+                {
+                  "type": "header",
+                  "key": "User-Agent"
+                },
+                {
+                  "type": "header",
+                  "key": "X-Tenant"
+                }
+              ]
+            }
+          ]
+        },
+        "routeGraph": {}
+      },
+      "method": "GET",
+      "target": "/api/go/items",
+      "headers": {
+        "Host": ["app.example.com"],
+        "Cookie": ["a=1", "session=xyz"],
+        "User-Agent": ["first/1.0", "second/2.0"],
+        "X-Tenant": ["t1", "t2"],
+        "X-Forwarded-Proto": ["https"],
+        "X-Output-Id": ["/api/go/items"],
+        "X-Matched-Pathname": ["/api/go/items"],
+        "X-Mw-Evaluated": ["ran"],
+        "X-Upstream-Pool": ["go-api"]
+      },
+      "issuedAtMs": 1800000000000,
+      "body": null,
+      "expectedProofHeaderNames": ["cookie", "user-agent", "x-tenant"],
+      "expectedProof": "v3.1800000000000.-.b18814d622d2d1a73b90df23385f811fc54fae51e3294a625eeb8b2b399b6a66"
+    },
+    {
+      "name": "middleware-matcher-and-rsc-headers-with-exclusions",
+      "manifest": {
+        "middleware": {
+          "matchers": [
+            {
+              "regexp": "^/.*$",
+              "has": [
+                {
+                  "type": "cookie",
+                  "key": "session"
+                },
+                {
+                  "type": "header",
+                  "key": "X-Custom-Auth"
+                },
+                {
+                  "type": "header",
+                  "key": "Host"
+                },
+                {
+                  "type": "query",
+                  "key": "preview"
+                }
+              ],
+              "missing": [
+                {
+                  "type": "header",
+                  "key": "x-prerender-revalidate",
+                  "value": "(?!)\\n__ADAPTER_K8S_PREVIEW_MODE_ID__"
+                },
+                {
+                  "type": "header",
+                  "key": "traceparent"
+                },
+                {
+                  "type": "header",
+                  "key": "tracestate"
+                }
+              ]
+            }
+          ]
+        },
+        "routeGraph": {
+          "rsc": {
+            "header": "RSC",
+            "prefetchSegmentHeader": "Next-Router-Segment-Prefetch"
+          }
+        }
+      },
+      "method": "GET",
+      "target": "/api/go/profile?preview=1",
+      "headers": {
+        "Host": ["app.example.com"],
+        "Cookie": ["session=tok123"],
+        "X-Custom-Auth": ["Bearer abc"],
+        "RSC": ["1"],
+        "Next-Router-Segment-Prefetch": ["/_tree"],
+        "X-Forwarded-Proto": ["https"],
+        "X-Output-Id": ["/api/go/profile"],
+        "X-Matched-Pathname": ["/api/go/profile"],
+        "X-Mw-Evaluated": ["skip-nomatch"],
+        "X-Upstream-Pool": ["go-api"]
+      },
+      "issuedAtMs": 1800000000000,
+      "body": null,
+      "expectedProofHeaderNames": [
+        "cookie",
+        "next-router-segment-prefetch",
+        "rsc",
+        "x-custom-auth"
+      ],
+      "expectedProof": "v3.1800000000000.-.ed8a4c3c69797400fd89d72d28798387aaa8010938f099405c0a7144805c9d0f"
+    },
+    {
+      "name": "rewritten-invoke-path-and-utf8-metadata",
+      "manifest": {
+        "middleware": {
+          "matchers": [
+            {
+              "regexp": "^/.*$",
+              "has": [
+                {
+                  "type": "cookie",
+                  "key": "locale"
+                }
+              ]
+            }
+          ]
+        },
+        "routeGraph": {}
+      },
+      "method": "GET",
+      "target": "/legacy/caf%C3%A9?orig=1",
+      "headers": {
+        "Host": ["app.example.com"],
+        "Cookie": ["locale=café"],
+        "X-Forwarded-Proto": ["https"],
+        "X-Output-Id": ["/api/go/[slug]"],
+        "X-Matched-Pathname": ["/api/go/[slug]"],
+        "X-Mw-Evaluated": ["ran"],
+        "X-Upstream-Pool": ["go-api"],
+        "X-Invoke-Path": ["/api/go/caf%C3%A9?rewritten=1&tag=a&tag=b"],
+        "X-Invoke-Query": ["{\"slug\":\"café\",\"rewritten\":\"1\"}"],
+        "X-Mw-Request-Headers": ["{\"x-auth-user\":\"alice\"}"],
+        "X-Resolved-Headers": ["{\"x-nextjs-rewritten-path\":\"/api/go/caf%C3%A9\"}"],
+        "X-Adapter-K8s-Forwarded-Host": ["public.example.com"]
+      },
+      "issuedAtMs": 1800000000000,
+      "body": null,
+      "expectedProofHeaderNames": ["cookie"],
+      "expectedProof": "v3.1800000000000.-.f5ac4a0c3c35a9a47f54fd191a92d406495250003b48aac5effdb5daceff05f7"
+    },
+    {
+      "name": "present-empty-header-distinct-from-absent",
+      "manifest": {
+        "middleware": null,
+        "routeGraph": {}
+      },
+      "method": "GET",
+      "target": "/api/go",
+      "headers": {
+        "Host": ["app.example.com"],
+        "X-Forwarded-Proto": ["https"],
+        "X-Output-Id": ["/api/go"],
+        "X-Matched-Pathname": ["/api/go"],
+        "X-Mw-Evaluated": ["none"],
+        "X-Upstream-Pool": ["go-api"],
+        "X-Route-Matches": [""]
+      },
+      "issuedAtMs": 1800000000000,
+      "body": null,
+      "expectedProofHeaderNames": [],
+      "expectedProof": "v3.1800000000000.-.cb9032324cc1908c7a766c29985f90f55c12dc33b1f58c5ebb5f3cbc26a2a4ef"
+    },
+    {
+      "name": "post-with-body-digest",
+      "manifest": {
+        "middleware": null,
+        "routeGraph": {}
+      },
+      "method": "POST",
+      "target": "/api/go/submit?mode=fast",
+      "headers": {
+        "Host": ["app.example.com"],
+        "Content-Type": ["application/json"],
+        "X-Forwarded-Proto": ["https"],
+        "X-Output-Id": ["/api/go/submit"],
+        "X-Matched-Pathname": ["/api/go/submit"],
+        "X-Mw-Evaluated": ["none"],
+        "X-Upstream-Pool": ["go-api"]
+      },
+      "issuedAtMs": 1800000000000,
+      "body": "{\"hello\":\"world\"}",
+      "expectedProofHeaderNames": [],
+      "expectedProof": "v3.1800000000000.93a23971a914e5eacbf0a8d25154cda309c3c1c72fbb9914d47c60f3cb681588.ee66b855f1d4d7a0ada9512656f69a75b77da5231bc658535546480b6a34bb27"
+    },
+    {
+      "name": "absent-authority-and-absent-proto",
+      "manifest": {
+        "middleware": null,
+        "routeGraph": {}
+      },
+      "method": "HEAD",
+      "target": "/api/go/ping",
+      "headers": {
+        "X-Output-Id": ["/api/go/ping"],
+        "X-Matched-Pathname": ["/api/go/ping"],
+        "X-Mw-Evaluated": ["none"],
+        "X-Upstream-Pool": ["go-api"]
+      },
+      "issuedAtMs": 1800000000000,
+      "body": null,
+      "expectedProofHeaderNames": [],
+      "expectedProof": "v3.1800000000000.-.62c7609972b47114f9257487b22938ff477f3628e44a6711dbf93ee19e37960e"
+    }
+  ],
+  "tamperedCases": [
+    {
+      "name": "tampered-mac-last-byte",
+      "baseVector": "basic-get-empty-query",
+      "overrideProof": "v3.1800000000000.-.f6fd7c794ef5f328f1d85b552fcfebc150f142daa38ae2120888c618dc3f45d0",
+      "expectedReason": "mismatch"
+    },
+    {
+      "name": "tampered-method",
+      "baseVector": "basic-get-empty-query",
+      "overrideMethod": "POST",
+      "expectedReason": "mismatch"
+    },
+    {
+      "name": "tampered-target-query",
+      "baseVector": "query-and-case-mixed-method-host-headers",
+      "overrideTarget": "/api/go/42?a=1&b=two&a=4",
+      "expectedReason": "mismatch"
+    },
+    {
+      "name": "tampered-mw-evaluated-header",
+      "baseVector": "basic-get-empty-query",
+      "overrideHeaders": {
+        "Host": ["app.example.com"],
+        "X-Forwarded-Proto": ["https"],
+        "X-Output-Id": ["/api/go"],
+        "X-Matched-Pathname": ["/api/go"],
+        "X-Mw-Evaluated": ["ran"],
+        "X-Upstream-Pool": ["go-api"]
+      },
+      "expectedReason": "mismatch"
+    },
+    {
+      "name": "tampered-matcher-cookie-header",
+      "baseVector": "multi-value-headers-coalescing",
+      "overrideHeaders": {
+        "Host": ["app.example.com"],
+        "Cookie": ["a=1", "session=evil"],
+        "User-Agent": ["first/1.0", "second/2.0"],
+        "X-Tenant": ["t1", "t2"],
+        "X-Forwarded-Proto": ["https"],
+        "X-Output-Id": ["/api/go/items"],
+        "X-Matched-Pathname": ["/api/go/items"],
+        "X-Mw-Evaluated": ["ran"],
+        "X-Upstream-Pool": ["go-api"]
+      },
+      "expectedReason": "mismatch"
+    },
+    {
+      "name": "tampered-invoke-path-header",
+      "baseVector": "rewritten-invoke-path-and-utf8-metadata",
+      "overrideHeaders": {
+        "Host": ["app.example.com"],
+        "Cookie": ["locale=café"],
+        "X-Forwarded-Proto": ["https"],
+        "X-Output-Id": ["/api/go/[slug]"],
+        "X-Matched-Pathname": ["/api/go/[slug]"],
+        "X-Mw-Evaluated": ["ran"],
+        "X-Upstream-Pool": ["go-api"],
+        "X-Invoke-Path": ["/api/go/admin"],
+        "X-Invoke-Query": ["{\"slug\":\"café\",\"rewritten\":\"1\"}"],
+        "X-Mw-Request-Headers": ["{\"x-auth-user\":\"alice\"}"],
+        "X-Resolved-Headers": ["{\"x-nextjs-rewritten-path\":\"/api/go/caf%C3%A9\"}"],
+        "X-Adapter-K8s-Forwarded-Host": ["public.example.com"]
+      },
+      "expectedReason": "mismatch"
+    },
+    {
+      "name": "malformed-credential-version",
+      "baseVector": "basic-get-empty-query",
+      "overrideProof": "v2.1800000000000.-.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expectedReason": "malformed"
+    },
+    {
+      "name": "stale-proof-past-max-age",
+      "baseVector": "basic-get-empty-query",
+      "overrideNowMs": 1800000300000,
+      "expectedReason": "stale"
+    },
+    {
+      "name": "premature-proof-future-clock-skew",
+      "baseVector": "basic-get-empty-query",
+      "overrideNowMs": 1799999700000,
+      "expectedReason": "premature"
+    },
+    {
+      "name": "body-digest-unexpected-on-get",
+      "baseVector": "basic-get-empty-query",
+      "overrideProof": "v3.1800000000000.bcf7690127d5b0c019c22e0472b2bb4e8d98784c6e7414f29436513a1c60853f.41b966c0dd94687a37b42f507ca85411523405fd994c89d238f3d2141309c6b5",
+      "expectedReason": "body-unexpected"
+    }
+  ]
+}

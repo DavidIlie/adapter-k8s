@@ -103,15 +103,15 @@ Both can be enabled; see [Go route handlers and proxy](#go-route-handlers-experi
 
 ```js
 experimental: {
-  goRoutes: true;
+  goRoutes: true,
 }
 ```
 
 Runs Next.js `route.go` handlers and `proxy.go` middleware (Next.js `experimental.goRoutes`,
 16.5.1 or newer). Off by default. The Next.js feature is experimental and so is this support.
 
-Next.js compiles every `route.go` in the app into one executable, and `proxy.go` into a
-separate executable. Each pool that owns a Go route starts the route executable as a child
+Next.js compiles every `route.go` in the app into one static executable, and `proxy.go` into a
+separate static executable. Each pool that owns a Go route starts the route executable as a child
 process on a loopback port and forwards those routes to it. When `proxy.go` is present, both
 the Envoy `ext_proc` routing service and pool Phase 1 supervise the proxy executable as a
 child process, failing closed (500, and not ready) whenever it is not serving. Routing,
@@ -119,27 +119,40 @@ rewrites, middleware/proxy and pool assignment run first, exactly as for a `rout
 the handler receives the rewrite destination URL (including any `basePath`), the middleware's
 request headers and the route's `maxDuration` budget. Go handler output goes to the pod log.
 
-- **Build on Linux, on the target architecture.** Next.js builds Go routes for the machine
-  running `next build` and does not cross-compile; setting `GOOS` or `GOARCH` has no effect. Run
-  `next build` on a `linux/amd64` host or container, or on `linux/arm64` with
-  `ADAPTER_K8S_TARGET_PLATFORM=linux/arm64`. A macOS, Windows or wrong-architecture executable
-  fails the build before anything is staged. `ADAPTER_K8S_SKIP_STAGING=1` builds for
-  `adapter-k8s emulate` are exempt, since they run on the build machine.
+- **Zero-Node distroless Go-only pools.** When `experimental.goRoutes` is enabled with per-pool
+  images (`containerStrategy: "traced-assets"`), an active `ext_proc` routing tier (Envoy Gateway
+  or GKE traffic extension), and at least one sibling Node pool to serve as fallback, any pool
+  whose outputs are exclusively `route.go` handlers is promoted to a zero-Node
+  `gcr.io/distroless/static-debian12:nonroot` image fronted by the verifying `go-front` shim.
+  Go-only pods verify the edge's `x-internal-dispatch-proof` HMAC and proxy untrusted or
+  body-capable middleware requests to the sibling Node fallback pool. If an app has no sibling
+  Node pool, all pools stay on the Node pool image so mutating requests under middleware,
+  `/_not-found`, and `retention-cleanup` continue to work.
+- **Retention and middle-cache exclusions.** Go-only distroless pods do not run Node, do not
+  mount the retention index or `next-cache`, and do not attach the `middle-cache` sidecar. They
+  carry the pod label `app.kubernetes.io/runtime: "go"` so cutover diagnostics and retention
+  propagation skip `kubectl exec ... node` probes on them.
+- **Build on Linux, on the target architecture (static `CGO_ENABLED=0`).** Next.js builds Go
+  executables for the machine running `next build` and does not cross-compile; setting `GOOS` or
+  `GOARCH` has no effect. Run `next build` on a `linux/amd64` host or container, or on
+  `linux/arm64` with `ADAPTER_K8S_TARGET_PLATFORM=linux/arm64`. A macOS, Windows, wrong-architecture,
+  or dynamically linked (`PT_INTERP`) executable fails the build before anything is staged.
+  `adapter-k8s emulate` sets `ADAPTER_K8S_SKIP_STAGING=1` automatically (skipping the Linux ELF
+  gate since emulation runs the host's own binary directly).
 - **Readiness follows the Go process.** `/readyz` reports 503 until it accepts connections,
   and again while it restarts after a crash, so cutover waits for it. Requests that arrive
   during a restart get `503` with `Retry-After`. If it fails to start six times in a row the
   pool drains and exits non-zero, and Kubernetes restarts the container.
 - **One process per pod.** Package initialization and package-level state of every Go route
   are shared within a pod, as under `next start`.
-- **The pool's dispatch secret and preview-mode keys are not passed** to the Go process. It
-  receives the rest of the pool's environment (`env` / `envFrom`).
+- **Adapter credentials are withheld** from both `route.go` and `proxy.go` child processes
+  (`INTERNAL_HEADER_SECRET`, `INTERNAL_SECRET`, `ADAPTER_K8S_INTERNAL_SECRET_KEY`, `VALKEY_URL`,
+  `VALKEY_AUTH`, `VALKEY_CA_CERT`, `__NEXT_PREVIEW_MODE_*`, and `__NEXT_GO_TOKEN`). They receive
+  the rest of the container's runtime environment (`env` / `envFrom`).
 - **NetworkPolicy matters.** The executable Next.js generates listens on all interfaces and
   trusts its caller to have authorized the request. The chart's pool NetworkPolicy admits the
   pool port only, which keeps other pods from reaching it; on a cluster deployed without
   NetworkPolicy enforcement, other pods can call Go handlers directly and skip middleware.
-- **`proxy.go` isolation.** The compiled proxy is staged into both the routing-service and
-  pool images and checked against the target platform; it does not receive the adapter's own
-  credentials (`INTERNAL_HEADER_SECRET`, `VALKEY_URL`, `VALKEY_AUTH`, or the preview-mode keys).
 
 ## Environment variables
 

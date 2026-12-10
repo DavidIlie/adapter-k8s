@@ -1793,6 +1793,12 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
   // paths (the registry can pin an image this run did not push).
   const imageDigests: Record<string, string> = {};
   if (!skipPush) {
+    const goOnlyPools = Array.isArray(metadata.goOnlyPools)
+      ? metadata.goOnlyPools.filter((p: unknown): p is string => typeof p === "string")
+      : undefined;
+    if (goOnlyPools) {
+      for (const p of goOnlyPools) assertSafePoolName(p);
+    }
     // The build's fetch-cache is re-staged HERE because its writes race onBuildComplete's
     // staging inside `next build` (see refreshFetchCacheStaging) — by deploy time the
     // artifact is deterministically on disk.
@@ -1801,12 +1807,14 @@ export async function runDeploy(options: DeployOptions): Promise<void> {
         distDir: metadata.distDir,
         fetchCacheSource: metadata.fetchCacheSource,
         pools,
+        ...(goOnlyPools?.length ? { goOnlyPools } : {}),
         containerStrategy,
         poolImageLayout,
       });
     }
     const dockerCommands = buildDockerCommands({
       pools,
+      ...(goOnlyPools?.length ? { goOnlyPools } : {}),
       buildId,
       registry: infra.containerRegistry,
       outputDir: outputDirRelative,

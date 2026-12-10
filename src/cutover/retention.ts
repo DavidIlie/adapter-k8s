@@ -172,6 +172,8 @@ export async function prepareRetention(
           )
         )
           continue;
+        // Distroless Go-only pool pods do not mount retention and have no `node` binary.
+        if (pod.metadata?.labels?.["app.kubernetes.io/runtime"] === "go") continue;
         const container = pod.spec?.containers?.find(
           (c: { name: string }) => c.name === "pool-server" || c.name === "routing-service",
         );

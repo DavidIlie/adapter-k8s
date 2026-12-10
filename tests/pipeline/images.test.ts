@@ -500,6 +500,58 @@ describe("buildDockerCommands", () => {
       }),
     ).toThrow(/Image repository collision/);
   });
+
+  it("skips POOL_BASE_IMAGE build-arg and fetch-cache re-staging for goOnlyPools from metadata", () => {
+    const projectDir = mkdtempSync(path.join(os.tmpdir(), "images-go-only-"));
+    try {
+      mkdirSync(path.join(projectDir, ".next/cache/fetch-cache"), { recursive: true });
+      writeFileSync(path.join(projectDir, ".next/cache/fetch-cache/entry"), "cached");
+      mkdirSync(path.join(projectDir, ".k8s-adapter/output/pools/go/context"), { recursive: true });
+      mkdirSync(path.join(projectDir, ".k8s-adapter/output/pools/web/context"), {
+        recursive: true,
+      });
+
+      refreshFetchCacheStaging(projectDir, path.join(projectDir, ".k8s-adapter/output"), {
+        distDir: ".next",
+        pools: ["go", "web"],
+        goOnlyPools: ["go"],
+        containerStrategy: "traced-assets",
+      });
+
+      expect(
+        existsSync(
+          path.join(
+            projectDir,
+            ".k8s-adapter/output/pools/go/context/.k8s-adapter/fetch-cache-seed",
+          ),
+        ),
+      ).toBe(false);
+      expect(
+        existsSync(
+          path.join(
+            projectDir,
+            ".k8s-adapter/output/pools/web/context/.k8s-adapter/fetch-cache-seed/entry",
+          ),
+        ),
+      ).toBe(true);
+
+      const commands = buildDockerCommands({
+        pools: ["go", "web", "api"],
+        goOnlyPools: ["go"],
+        buildId: "abc123",
+        registry: "ghcr.io/example",
+        outputDir: "out",
+        containerStrategy: "traced-assets",
+        poolImageLayout: "shared-base-v1",
+      });
+      const goBuild = commands.find((c) => c.description === "Build go image");
+      const webBuild = commands.find((c) => c.description === "Build web image");
+      expect(goBuild?.args.join(" ")).not.toContain("POOL_BASE_IMAGE");
+      expect(webBuild?.args.join(" ")).toContain("POOL_BASE_IMAGE=");
+    } finally {
+      rmSync(projectDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("assertSafePoolName (L15)", () => {

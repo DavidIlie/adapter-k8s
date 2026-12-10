@@ -281,6 +281,85 @@ CMD ["node", "pool-server.cjs"]
 `;
 }
 
+export const DEFAULT_GO_FRONT_BUILDER_IMAGE = "golang:1.26-bookworm";
+export const DEFAULT_GO_ONLY_BASE_IMAGE = "gcr.io/distroless/static-debian12:nonroot";
+
+const SAFE_DOCKER_PATH_RE = /^[A-Za-z0-9._/@-]+$/;
+
+function assertSafeDockerPath(
+  value: string,
+  field: string,
+  { allowAbsolute }: { allowAbsolute: boolean },
+): void {
+  if (
+    value.length === 0 ||
+    value.length > 512 ||
+    !SAFE_DOCKER_PATH_RE.test(value) ||
+    (!allowAbsolute && value.startsWith("/")) ||
+    value.split("/").includes("..")
+  ) {
+    throw new Error(
+      `Invalid ${field} ${JSON.stringify(value)}: expected a safe ${allowAbsolute ? "POSIX" : "relative"} path ` +
+        `matching ${SAFE_DOCKER_PATH_RE} with no ".." segments.`,
+    );
+  }
+}
+
+/**
+ * Multi-stage distroless Dockerfile for a dedicated zero-Node Go-only pool.
+ *
+ * Stage 1 compiles `go-front` (zero external dependencies, `CGO_ENABLED=0`) from
+ * `go-front.go` staged at the pool build-context root (outside `context/` so the Go
+ * source file does not ship into `/app/config/` of the final runtime image). Stage 2
+ * uses `gcr.io/distroless/static-debian12:nonroot` with ZERO Node.js runtime or shell,
+ * running as UID 1000 (matching `deployment.ts` `runAsUser: 1000`), staging `go-front`,
+ * Next's compiled Go routes binary, traced assets, and the baked manifests under `/app/config`.
+ */
+export function renderGoOnlyPoolDockerfile({
+  poolName,
+  buildId,
+  goFrontSource = "go-front.go",
+  contextDir = "context",
+  goBuilderImage = DEFAULT_GO_FRONT_BUILDER_IMAGE,
+  baseImage = DEFAULT_GO_ONLY_BASE_IMAGE,
+}: {
+  poolName: string;
+  buildId: string;
+  /** Build-context-relative path to the staged `go-front.go` source file. */
+  goFrontSource?: string;
+  /** Build-context-relative directory holding the Go routes binary, traced assets, and `config/{routing,pool}-manifest.json`. */
+  contextDir?: string;
+  goBuilderImage?: string;
+  baseImage?: string;
+}): string {
+  assertSafeBuildId(buildId);
+  assertSafePoolName(poolName);
+  assertSafeDockerPath(goFrontSource, "goFrontSource", { allowAbsolute: false });
+  assertSafeDockerPath(contextDir, "contextDir", { allowAbsolute: false });
+  assertSafeBaseImage(goBuilderImage, "goBuilderImage");
+  assertSafeBaseImage(baseImage, "baseImage");
+
+  const normalizedContext = contextDir.endsWith("/") ? contextDir : `${contextDir}/`;
+
+  return `FROM ${goBuilderImage} AS go-front-build
+WORKDIR /build
+COPY ${goFrontSource} ./main.go
+RUN go mod init adapter-k8s/go-front \\
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /go-front .
+
+FROM ${baseImage}
+WORKDIR /app
+COPY --from=go-front-build --chmod=0555 /go-front /usr/local/bin/go-front
+COPY --chown=1000:1000 ${normalizedContext} .
+ENV POOL_NAME=${poolName}
+ENV NEXT_BUILD_ID=${buildId}
+ENV BAKED_CONFIG_DIR=/app/config
+EXPOSE 3000
+USER 1000
+ENTRYPOINT ["/usr/local/bin/go-front"]
+`;
+}
+
 export function generateRoutingServiceDockerfile({
   buildId,
   baseImage,

@@ -6,6 +6,7 @@
 // ever ran — so the build itself must enforce both, not init alone.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
+  chmodSync,
   mkdtempSync,
   rmSync,
   mkdirSync,
@@ -219,6 +220,9 @@ describe("deriveInternalSecret", () => {
     // is written into it), and is world-readable.
     mkdirSync(path.dirname(keyPath()), { recursive: true });
     writeFileSync(keyPath(), "", { mode: 0o644 });
+    // Explicitly chmod so a strict host umask (e.g. 0007) does not strip group/world read bits
+    // before we assert the pre-existing file started loose.
+    chmodSync(keyPath(), 0o644);
     expect(statSync(keyPath()).mode & 0o777).toBe(0o644);
     await deriveInternalSecret(tmpDir, "my-app", "buildn");
     expect(statSync(keyPath()).mode & 0o777).toBe(0o600);
@@ -227,6 +231,7 @@ describe("deriveInternalSecret", () => {
   it("also tightens a loose PRE-EXISTING key that is simply read back", async () => {
     mkdirSync(path.dirname(keyPath()), { recursive: true });
     writeFileSync(keyPath(), `${"ab".repeat(32)}\n`, { mode: 0o644 });
+    chmodSync(keyPath(), 0o644);
     const secret = await deriveInternalSecret(tmpDir, "my-app", "buildn");
     expect(statSync(keyPath()).mode & 0o777).toBe(0o600);
     // The existing key drove the derivation (rotation only ever happens by operator choice).

@@ -25,6 +25,7 @@ export function generateBuildMetadata({
   adapterVersion,
   targetPlatform,
   poolNames,
+  goOnlyPools,
   defaultPool,
   generatedAt,
   provider,
@@ -67,6 +68,8 @@ export function generateBuildMetadata({
   /** OCI platform used for native staging, image builds, digest selection, and scheduling. */
   targetPlatform: TargetPlatform;
   poolNames: string[];
+  /** Pools emitted with the zero-Node distroless `go-front` image. */
+  goOnlyPools?: string[] | undefined;
   /** Pool selected by the stable portable origin Service. */
   defaultPool: string;
   /**
@@ -160,6 +163,7 @@ export function generateBuildMetadata({
       ...(imagePullSecrets && imagePullSecrets.length > 0 ? { imagePullSecrets } : {}),
       ...(imageRepositories ? { imageRepositories } : {}),
       pools: poolNames,
+      ...(goOnlyPools && goOnlyPools.length > 0 ? { goOnlyPools } : {}),
       defaultPool,
       ...(compositionPlan ? { compositionPlan } : {}),
       generatedAt,

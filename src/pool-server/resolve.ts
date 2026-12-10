@@ -452,6 +452,7 @@ export function createLocalResolver(
         resolution.resolvedPathname,
         matchedPathname,
         i18nLocales,
+        manifest.defaultPool,
       );
 
       if (!pool) {

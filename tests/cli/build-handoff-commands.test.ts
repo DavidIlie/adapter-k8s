@@ -170,6 +170,7 @@ describe("build-handoff verification in deploy and emulate", () => {
       expect(args).toEqual(["next", "build"]);
       expect(opts?.timeoutMs).toBe(EXEC_TIMEOUTS.build);
       expect(opts?.env?.[EMIT_BUILD_NONCE_ENV]).toMatch(/^[a-f0-9]{32}$/);
+      expect(opts?.env?.ADAPTER_K8S_SKIP_STAGING).toBe("1");
       expect(existsSync(path.join(outputDir, "build-metadata.json"))).toBe(false);
       writeFileSync(path.join(projectDir, ".next", "BUILD_ID"), "no-adapter-emulate\n");
     });

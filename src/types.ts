@@ -254,14 +254,15 @@ export interface K8sAdapterConfig {
    */
   experimental?: {
     /**
-     * Run `route.go` handlers (Next.js `experimental.goRoutes`, Next >= 16.5.1). Defaults to
-     * `false`, which refuses a build that contains them.
+     * Run `route.go` handlers and `proxy.go` middleware (Next.js `experimental.goRoutes`,
+     * Next >= 16.5.1). Defaults to `false`, which refuses a build that contains either.
      *
-     * When enabled, each pool that owns a Go route starts the build's shared Go executable as a
-     * supervised child process and proxies those routes to it after the normal routing, proof and
-     * middleware checks; pool readiness waits for the child. Next.js does not cross-compile the
-     * executable, so `next build` must run on a Linux host or container whose architecture is the
-     * target platform (`ADAPTER_K8S_TARGET_PLATFORM`). `proxy.go` is not covered by this flag.
+     * When enabled, pools that own Go routes supervise the build's shared Go routes executable
+     * (either inside the Node pool server or as a zero-Node distroless `go-front` pool when
+     * an ext_proc routing tier and a sibling Node fallback pool are present), and when `proxy.go`
+     * is present both the ext_proc routing tier and pool Phase 1 supervise the Go proxy
+     * executable fail-closed. Next.js does not cross-compile Go executables, so `next build` must
+     * run on a Linux host or container whose architecture matches `ADAPTER_K8S_TARGET_PLATFORM`.
      */
     goRoutes?: boolean;
   };
@@ -575,6 +576,12 @@ export interface RoutingManifest {
     matchers?: MiddlewareMatcher[];
   } | null;
   poolAssignments: Record<string, string>;
+  /**
+   * Default catch-all pool for unmatched paths, static files, and error documents.
+   * Prefers the first non-Go-only pool so Go-only distroless pools do not receive
+   * unmatched `/404`, `/500`, or Node-only traffic when listed first.
+   */
+  defaultPool?: string;
   /** Next route execution limits and pool response-head limits, in milliseconds. */
   routeExecutionTimeouts?: Record<string, number>;
   poolResponseHeadTimeouts?: Record<string, number>;

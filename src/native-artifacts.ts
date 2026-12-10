@@ -260,41 +260,84 @@ type GoExecutableProblem =
   | { kind: "format"; format: "Mach-O" | "PE" | "unrecognized" }
   | { kind: "architecture"; architecture: string }
   | { kind: "os"; osAbi: number }
-  | { kind: "musl"; interpreter: string };
+  | { kind: "dynamic"; interpreter: string }
+  | { kind: "malformed"; reason: string };
 
+const ET_EXEC = 2;
+const ET_DYN = 3;
 const PT_INTERP = 3;
 const MAX_PROGRAM_HEADERS = 128;
 const MAX_INTERPRETER_BYTES = 256;
 
 /**
- * The dynamic loader an ELF64 little-endian executable asks for, or undefined for a static
- * binary. Both supported targets (amd64, arm64) are ELF64 LE, so that is the only layout read;
- * anything else was already rejected on architecture. Every read is bounded: the header fields
- * come from the file under inspection and must not drive an unbounded allocation.
+ * Inspect an ELF64 little-endian executable's program headers and reject either a dynamically
+ * linked binary (`PT_INTERP`) or a malformed/uninspectable header layout (fail closed).
+ * Every read is bounded: the header fields come from the file under inspection and must not
+ * drive an unbounded allocation.
  */
-async function elfInterpreter(
+async function inspectElf64ProgramHeaders(
   handle: Awaited<ReturnType<typeof open>>,
   header: Buffer,
-): Promise<string | undefined> {
-  if (header.length < 64 || header[4] !== 2 || header[5] !== 1) return undefined;
+): Promise<GoExecutableProblem | null> {
+  if (header.length < 64) {
+    return { kind: "malformed", reason: "truncated ELF64 header" };
+  }
+  if (header[4] !== 2) {
+    return { kind: "malformed", reason: `unsupported ELF class ${header[4]} (expected 64-bit)` };
+  }
+  if (header[5] !== 1) {
+    return {
+      kind: "malformed",
+      reason: `unsupported ELF byte order ${header[5]} (expected little-endian)`,
+    };
+  }
+  const elfType = header.readUInt16LE(16);
+  if (elfType !== ET_EXEC && elfType !== ET_DYN) {
+    return {
+      kind: "malformed",
+      reason: `ELF e_type ${elfType} is not an executable (expected ET_EXEC or ET_DYN)`,
+    };
+  }
   const programHeaderOffset = Number(header.readBigUInt64LE(32));
   const entrySize = header.readUInt16LE(54);
-  const count = Math.min(header.readUInt16LE(56), MAX_PROGRAM_HEADERS);
-  if (entrySize < 56 || count === 0 || !Number.isSafeInteger(programHeaderOffset)) return undefined;
+  const count = header.readUInt16LE(56);
+  if (!Number.isSafeInteger(programHeaderOffset) || programHeaderOffset < 64) {
+    return { kind: "malformed", reason: "invalid ELF program header offset" };
+  }
+  if (entrySize < 56) {
+    return { kind: "malformed", reason: `invalid ELF64 program header entry size ${entrySize}` };
+  }
+  if (count === 0) {
+    return { kind: "malformed", reason: "ELF binary has no program headers" };
+  }
+  if (count > MAX_PROGRAM_HEADERS) {
+    return {
+      kind: "malformed",
+      reason: `ELF program header count ${count} exceeds inspection limit ${MAX_PROGRAM_HEADERS}`,
+    };
+  }
   const table = Buffer.alloc(entrySize * count);
   const { bytesRead } = await handle.read(table, 0, table.length, programHeaderOffset);
-  for (let offset = 0; offset + 56 <= bytesRead; offset += entrySize) {
+  if (bytesRead < table.length) {
+    return { kind: "malformed", reason: "truncated ELF program header table" };
+  }
+  for (let offset = 0; offset < table.length; offset += entrySize) {
     if (table.readUInt32LE(offset) !== PT_INTERP) continue;
     const fileOffset = Number(table.readBigUInt64LE(offset + 8));
     const fileSize = Number(table.readBigUInt64LE(offset + 32));
-    if (!Number.isSafeInteger(fileOffset) || !(fileSize > 0)) return undefined;
+    if (!Number.isSafeInteger(fileOffset) || !(fileSize > 0)) {
+      return { kind: "dynamic", interpreter: "" };
+    }
     const raw = Buffer.alloc(Math.min(fileSize, MAX_INTERPRETER_BYTES));
     const read = await handle.read(raw, 0, raw.length, fileOffset);
     const text = raw.subarray(0, read.bytesRead);
     const end = text.indexOf(0);
-    return text.subarray(0, end === -1 ? text.length : end).toString("latin1");
+    return {
+      kind: "dynamic",
+      interpreter: text.subarray(0, end === -1 ? text.length : end).toString("latin1"),
+    };
   }
-  return undefined;
+  return null;
 }
 
 async function inspectGoExecutable(
@@ -328,35 +371,39 @@ async function inspectGoExecutable(
     // 3 is the explicit GNU/Linux marker some toolchains use.
     const osAbi = header[7] ?? 0;
     if (osAbi !== 0 && osAbi !== 3) return { kind: "os", osAbi };
-    // A statically linked (CGO_ENABLED=0) binary has no PT_INTERP and runs on any Linux image.
-    // A cgo build links the build host's libc dynamically; the emitted runtime image is Debian
-    // (glibc), so a binary built on Alpine asks for the musl loader and cannot start there.
-    const interpreter = await elfInterpreter(handle, header);
-    if (interpreter !== undefined && /(?:^|\/)ld-musl-/.test(interpreter)) {
-      return { kind: "musl", interpreter };
-    }
-    return null;
+    // A statically linked (CGO_ENABLED=0) binary has no PT_INTERP and runs on every Linux image,
+    // including Go-only distroless static images (which carry no libc at all). Next.js builds
+    // CGO_ENABLED=0 static Go executables by default; reject any dynamically linked binary
+    // (glibc or musl) or malformed ELF layout up front before staging.
+    return await inspectElf64ProgramHeaders(handle, header);
   } finally {
     await handle.close();
   }
 }
 
 /**
- * Check the shared `route.go` executable against the image platform BEFORE anything is staged.
+ * Check a `route.go` or `proxy.go` executable against the image platform BEFORE anything is staged.
  *
- * Next.js 16.5.1 compiles Go routes for the machine running `next build` and nothing else: it
+ * Next.js 16.5.1 compiles Go executables for the machine running `next build` and nothing else: it
  * invokes the toolchain with `GOOS`/`GOARCH` pinned to the host's (`GOOS=GOHOSTOS`), so
  * `GOOS=linux next build` on macOS still emits a Mach-O binary. The generic staged-artifact audit
  * would catch that binary too, but only after every context was staged and with advice about
- * native addons and Prisma engines. A Go route has exactly one remedy, so name it.
+ * native addons and Prisma engines. A Go executable has exactly one remedy, so name it.
  */
 export async function assertGoRoutesExecutableTargetPlatform(
   executablePath: string,
   targetPlatform: TargetPlatform,
+  kind: "route" | "proxy" = "route",
 ): Promise<void> {
   const problem = await inspectGoExecutable(executablePath, targetPlatform);
   if (!problem) return;
   const architecture = targetArchitecture(targetPlatform);
+  const label = kind === "proxy" ? "Go proxy executable" : "Go route executable";
+  const handlerDesc = kind === "proxy" ? "proxy.go middleware" : "route.go handlers";
+  const imageDesc =
+    kind === "proxy"
+      ? `${targetPlatform} routing-service/pool image`
+      : `${targetPlatform} pool image`;
   const found =
     problem.kind === "missing"
       ? "the file does not exist"
@@ -368,24 +415,31 @@ export async function assertGoRoutesExecutableTargetPlatform(
           ? `it is a Linux ELF executable for ${problem.architecture}`
           : problem.kind === "os"
             ? `it is an ELF executable for a non-Linux operating system (EI_OSABI ${problem.osAbi})`
-            : `it is dynamically linked against musl (${problem.interpreter}), and the runtime ` +
-              `image is Debian (glibc)`;
+            : problem.kind === "malformed"
+              ? `it is not a valid static Linux ELF64 executable (${problem.reason})`
+              : problem.interpreter
+                ? `it is dynamically linked (${problem.interpreter}); Go-only distroless static images carry no libc`
+                : `it is dynamically linked (PT_INTERP present); Go-only distroless static images carry no libc`;
   const remedy =
-    problem.kind === "musl"
-      ? `Run \`next build\` in a Debian/glibc ${targetPlatform} container.`
-      : `Next.js 16.5.1 does not cross-compile Go routes: it always builds them for the ` +
-        `machine running \`next build\` (GOOS=GOHOSTOS, GOARCH=GOHOSTARCH), and setting GOOS or ` +
-        `GOARCH yourself does not change that. Run \`next build\` on a Linux ${architecture} ` +
-        `host or container (for example \`docker run --platform ${targetPlatform}\`)` +
-        // Only an ELF of the other supported architecture can be made right by retargeting.
-        (problem.kind === "architecture" &&
-        (SUPPORTED_TARGET_PLATFORMS as readonly string[]).includes(`linux/${problem.architecture}`)
-          ? `, or set ADAPTER_K8S_TARGET_PLATFORM=linux/${problem.architecture} to deploy to ` +
-            `nodes of the architecture you built on.`
-          : `.`);
+    problem.kind === "dynamic"
+      ? `Rebuild with CGO_ENABLED=0 so the Go executable is statically linked (Next.js builds static Go binaries by default) on a Linux ${architecture} host or container.`
+      : problem.kind === "malformed"
+        ? `Re-run \`next build\` on a Linux ${architecture} host or container to produce a clean static ELF64 Go binary.`
+        : `Next.js 16.5.1 does not cross-compile Go executables: it always builds them for the ` +
+          `machine running \`next build\` (GOOS=GOHOSTOS, GOARCH=GOHOSTARCH), and setting GOOS or ` +
+          `GOARCH yourself does not change that. Run \`next build\` on a Linux ${architecture} ` +
+          `host or container (for example \`docker run --platform ${targetPlatform}\`)` +
+          // Only an ELF of the other supported architecture can be made right by retargeting.
+          (problem.kind === "architecture" &&
+          (SUPPORTED_TARGET_PLATFORMS as readonly string[]).includes(
+            `linux/${problem.architecture}`,
+          )
+            ? `, or set ADAPTER_K8S_TARGET_PLATFORM=linux/${problem.architecture} to deploy to ` +
+              `nodes of the architecture you built on.`
+            : `.`);
   throw new Error(
-    `[adapter-k8s] The Go route executable ${executablePath} cannot run in the ` +
-      `${targetPlatform} pool image: ${found}. ${remedy} Refusing to publish an image whose ` +
-      `route.go handlers would fail only after scheduling.`,
+    `[adapter-k8s] The ${label} ${executablePath} cannot run in the ` +
+      `${imageDesc}: ${found}. ${remedy} Refusing to publish an image whose ` +
+      `${handlerDesc} would fail only after scheduling.`,
   );
 }

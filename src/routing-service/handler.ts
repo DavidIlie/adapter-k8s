@@ -1141,6 +1141,7 @@ export function createRequestHandler(
         resolution.resolvedPathname,
         resolution.invocationTarget?.pathname ?? fallbackPathname,
         i18nLocales,
+        manifest.defaultPool,
       ) ?? "default";
     setDispatch("x-upstream-pool", pool);
 

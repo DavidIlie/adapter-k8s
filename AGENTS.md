@@ -53,6 +53,12 @@ Run `npm test` and `npx tsc --noEmit` before considering any change done.
 - `src/routing-service/` — ext_proc server (HTTP/2 + TLS via connectrpc) that runs
   middleware/rewrites/redirects at the load balancer. `protos/` is generated — regenerate with
   `npm run build:protos`, never hand-edit.
+- `src/next-runtime/go-proxy.ts` (and `go-child-supervisor.ts`, `go-outputs.ts`) — Go runtime
+  output gating, shared child supervision for `route.go` / `proxy.go`, and the `proxy.go`
+  middleware runner shared by the ext_proc routing service and pool Phase 1.
+- `docker/go-front/` — zero-dep Go verifying shim (`go-front`) for distroless Go-only pools
+  (verifies `x-internal-dispatch-proof`, supervises Next's compiled Go routes binary, proxies
+  fallback traffic to the sibling Node pool).
 - `src/pool-server/valkey-cache/` — deliberately zero-dep RESP2 client + `use cache` handler +
   incremental cache handler + shared tag manifest (cross-replica `revalidateTag`).
 - `fixtures/` — Next.js test apps (main, pages, edge, i18n-rewrite, interception). Experimental

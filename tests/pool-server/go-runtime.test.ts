@@ -105,6 +105,10 @@ describe("goChildEnv", () => {
       {
         INTERNAL_HEADER_SECRET: "dispatch",
         INTERNAL_SECRET: "legacy",
+        ADAPTER_K8S_INTERNAL_SECRET_KEY: "signing-key",
+        VALKEY_URL: "rediss://valkey:6379",
+        VALKEY_AUTH: "valkey-pass",
+        VALKEY_CA_CERT: "-----BEGIN CERTIFICATE-----",
         __NEXT_PREVIEW_MODE_ID: "id",
         __NEXT_PREVIEW_MODE_SIGNING_KEY: "sign",
         __NEXT_PREVIEW_MODE_ENCRYPTION_KEY: "enc",
@@ -354,15 +358,30 @@ for (const { kind, available } of fixtures) {
     it("streams the request body and preserves the method", async () => {
       const m = await ready();
       route(m, (req) => ({ outputId: "/api/echo", destinationUrl: req.url ?? "/" }));
+      for (const method of ["PUT", "DELETE"]) {
+        const reply = await send(frontPort, {
+          path: "/api/echo",
+          method,
+          headers: { "content-type": "text/plain", "transfer-encoding": "chunked" },
+          body: `streamed ${method} body`,
+        });
+        const seen = JSON.parse(reply.body);
+        expect(seen.method).toBe(method);
+        expect(seen.body).toBe(`streamed ${method} body`);
+      }
+    });
+
+    it("drops client content-length on GET so the child never stalls waiting for a body", async () => {
+      const m = await ready();
+      route(m, (req) => ({ outputId: "/api/echo", destinationUrl: req.url ?? "/" }));
       const reply = await send(frontPort, {
         path: "/api/echo",
-        method: "PUT",
-        headers: { "content-type": "text/plain", "transfer-encoding": "chunked" },
-        body: "streamed body",
+        method: "GET",
+        headers: { "content-length": "0" },
       });
       const seen = JSON.parse(reply.body);
-      expect(seen.method).toBe("PUT");
-      expect(seen.body).toBe("streamed body");
+      expect(seen.method).toBe("GET");
+      expect(seen.headers["Content-Length"]).toBeUndefined();
     });
 
     it("replays a body the pool already consumed", async () => {

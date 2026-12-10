@@ -1950,6 +1950,9 @@ export async function invokeLocalHandlerOverHttp({
     // Besides preserving the trust boundary, this keeps decoded Unicode control values away
     // from Node's latin1-only loopback HTTP client.
     for (const header of INTERNAL_DISPATCH_HEADERS) delete reqHeaders[header];
+    // Go-only pool fallback hop guard: preserved across proxyToPool so a persistent proof
+    // mismatch breaks the loop with 502, but never exposed to app route/page handlers.
+    delete reqHeaders["x-adapter-k8s-fallback-hop"];
     // Strip client connection-management headers from the internal loopback hop so `Connection:
     // close` stays scoped to the client↔pool connection; writeInnerResponse strips the loopback
     // hop's keep-alive while honoring an app's own `Connection: close` and `426 Upgrade`.

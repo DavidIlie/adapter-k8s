@@ -22,6 +22,7 @@ import {
   extractDefaultLocales,
 } from "./pool-server/public-files.js";
 import { normalizeNextDistDir } from "./next-runtime/dist-dir.js";
+import { isGoOnlyPool } from "./next-runtime/go-outputs.js";
 
 // Build-time middleware matcher shape (outputs.middleware.config.matchers).
 interface MiddlewareMatcherBuild {
@@ -614,11 +615,14 @@ export function buildRoutingManifest({
     }
   }
 
-  // Assign remaining pathnames (static files, unresolved prerenders, etc.) to
-  // the first pool.
+  // Assign remaining pathnames (static files, unresolved prerenders, /404, /500,
+  // /_middleware, /_next/static/*, etc.) to the first non-Go-only pool so a Go-only
+  // distroless pool listed first does not receive Node-only paths; fall back to the
+  // first pool only if every pool is Go-only.
   const allPathnames = collectOutputPathnames(outputs);
   const poolNames = [...pools.keys()];
-  const defaultPool = poolNames[0];
+  const defaultPool =
+    [...pools.entries()].find(([, pool]) => !isGoOnlyPool(pool))?.[0] ?? poolNames[0];
   if (defaultPool) {
     for (const pathname of allPathnames) {
       if (!poolAssignments[pathname]) {
@@ -797,6 +801,7 @@ export function buildRoutingManifest({
         }
       : null,
     poolAssignments,
+    ...(defaultPool ? { defaultPool } : {}),
     ...(Object.keys(routeExecutionTimeouts).length > 0 ? { routeExecutionTimeouts } : {}),
     ...(Object.keys(poolResponseHeadTimeouts).length > 0 ? { poolResponseHeadTimeouts } : {}),
     pprRoutes,

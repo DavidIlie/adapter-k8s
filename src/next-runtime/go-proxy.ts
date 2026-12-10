@@ -1,11 +1,16 @@
 // src/next-runtime/go-proxy.ts
 import { spawn, type ChildProcess } from "node:child_process";
-import { accessSync, constants as fsConstants, realpathSync, statSync } from "node:fs";
 import http from "node:http";
-import net from "node:net";
-import path from "node:path";
 import { PassThrough, Readable, pipeline } from "node:stream";
 import zlib from "node:zlib";
+import {
+  allocateLoopbackPort,
+  buildGoChildEnv,
+  computeRestartBackoff,
+  resolveGoChildExecutable,
+  terminateGoChild,
+  waitForLoopbackListener,
+} from "./go-child-supervisor.js";
 import { EDGE_STRIPPED_REQUEST_HEADERS_SET } from "../routing-common.js";
 
 /**
@@ -90,6 +95,12 @@ export interface GoProxyProcessOptions {
   /** How long SIGTERM is given before SIGKILL on shutdown. */
   shutdownGraceMs?: number;
   restartBackoffMs?: { initial: number; max: number };
+  /** A child that stays up this long after becoming ready resets the rapid-crash count. */
+  stableAfterMs?: number;
+  /** Consecutive rapid crashes tolerated before supervision gives up. */
+  maxRapidCrashes?: number;
+  /** Called once when supervision gives up; the Go proxy stays unavailable afterwards. */
+  onGiveUp?: (reason: string) => void;
   /** Environment the child's is derived from. Defaults to `process.env`. */
   env?: NodeJS.ProcessEnv;
   /** Where the child's stdout/stderr go. */
@@ -102,24 +113,9 @@ const DEFAULT_SHUTDOWN_GRACE_MS = 5_000;
 const DEFAULT_RESTART_BACKOFF_MS = { initial: 100, max: 5_000 } as const;
 /** A child that stayed up this long is healthy again; the next crash restarts promptly. */
 const RESTART_BACKOFF_RESET_AFTER_MS = 30_000;
-const READINESS_PROBE_INTERVAL_MS = 25;
+const DEFAULT_MAX_RAPID_CRASHES = 5;
 const MAX_UPSTREAM_SOCKETS = 512;
 const MAX_CONTENT_ENCODINGS = 5;
-
-/**
- * Credentials that belong to the adapter's own dataplane. In-process JS middleware can read them
- * off `process.env`, but that is an accident of sharing a process, not a contract: a separate
- * executable gets the app's environment without the keys that authenticate dispatch between
- * tiers or open the adapter's cache store.
- */
-const ADAPTER_PRIVATE_ENV = [
-  "INTERNAL_HEADER_SECRET",
-  "ADAPTER_K8S_INTERNAL_SECRET_KEY",
-  "VALKEY_AUTH",
-  "VALKEY_URL",
-  "__NEXT_PREVIEW_MODE_ENCRYPTION_KEY",
-  "__NEXT_PREVIEW_MODE_SIGNING_KEY",
-] as const;
 
 // Headers that describe one hop. The child would otherwise read this adapter's own framing as
 // the client's (and `proxy.WithRequestHeaders(r.Header.Clone())` would forward it downstream).
@@ -160,43 +156,12 @@ const DROPPED_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
  * handed to `spawn`.
  */
 export function resolveGoProxyExecutable(appDir: string, executablePath: unknown): string {
-  if (typeof executablePath !== "string" || executablePath === "" || executablePath.includes("\0"))
-    throw new GoProxyError("Go proxy executable path is missing from the routing manifest.");
-  if (path.isAbsolute(executablePath)) {
-    throw new GoProxyError(
-      `Go proxy executable path must be relative to the app directory: ${executablePath}`,
-    );
-  }
-  const within = (root: string, candidate: string): boolean => {
-    const rel = path.relative(root, candidate);
-    return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
-  };
-  const root = path.resolve(appDir);
-  const lexical = path.resolve(root, executablePath);
-  if (!within(root, lexical)) {
-    throw new GoProxyError(`Go proxy executable path escapes the app directory: ${executablePath}`);
-  }
-  let real: string;
-  let realRoot: string;
-  try {
-    realRoot = realpathSync(root);
-    real = realpathSync(lexical);
-  } catch (err) {
-    throw new GoProxyError(`Go proxy executable not found at ${lexical}.`, { cause: err });
-  }
-  // A symlink inside the app directory must not name an executable outside it.
-  if (!within(realRoot, real)) {
-    throw new GoProxyError(`Go proxy executable resolves outside the app directory: ${lexical}`);
-  }
-  if (!statSync(real).isFile()) {
-    throw new GoProxyError(`Go proxy executable is not a regular file: ${real}`);
-  }
-  try {
-    accessSync(real, fsConstants.X_OK);
-  } catch (err) {
-    throw new GoProxyError(`Go proxy executable is not executable: ${real}`, { cause: err });
-  }
-  return real;
+  return resolveGoChildExecutable(appDir, executablePath, {
+    label: "Go proxy",
+    manifestLabel: "routing manifest",
+    wrapError: (message, cause) =>
+      new GoProxyError(message, cause !== undefined ? { cause } : undefined),
+  });
 }
 
 /** Does this response end the request? Everything but an explicit continue/rewrite does. */
@@ -279,24 +244,7 @@ function decodeBody(response: http.IncomingMessage): Readable {
   return decoded;
 }
 
-function allocateLoopbackPort(reserved: ReadonlySet<number>, attempt = 0): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const probe = net.createServer();
-    probe.unref();
-    probe.once("error", reject);
-    probe.listen(0, "127.0.0.1", () => {
-      const address = probe.address();
-      const port = typeof address === "object" && address ? address.port : 0;
-      probe.close(() => {
-        if (port > 0 && !reserved.has(port)) return resolve(port);
-        if (attempt >= 8) return reject(new GoProxyError("Could not allocate a Go proxy port"));
-        allocateLoopbackPort(reserved, attempt + 1).then(resolve, reject);
-      });
-    });
-  });
-}
-
-type Lifecycle = "idle" | "starting" | "ready" | "restarting" | "stopped";
+type Lifecycle = "idle" | "starting" | "ready" | "restarting" | "failed" | "stopped";
 
 export class GoProxyProcess implements GoProxyInvoker {
   private readonly executablePath: string;
@@ -307,6 +255,9 @@ export class GoProxyProcess implements GoProxyInvoker {
   private readonly requestTimeoutMs: number;
   private readonly shutdownGraceMs: number;
   private readonly restartBackoffMs: { initial: number; max: number };
+  private readonly stableAfterMs: number;
+  private readonly maxRapidCrashes: number;
+  private readonly onGiveUp: ((reason: string) => void) | undefined;
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly stdio: "inherit" | "ignore";
 
@@ -314,8 +265,8 @@ export class GoProxyProcess implements GoProxyInvoker {
   private child: ChildProcess | undefined;
   private agent: http.Agent | undefined;
   private port = 0;
-  private readySince = 0;
-  private restartAttempt = 0;
+  private readySince: number | undefined;
+  private rapidCrashes = 0;
   private restartTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly killOnParentExit = () => {
     this.child?.kill("SIGKILL");
@@ -330,6 +281,9 @@ export class GoProxyProcess implements GoProxyInvoker {
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.shutdownGraceMs = options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
     this.restartBackoffMs = options.restartBackoffMs ?? DEFAULT_RESTART_BACKOFF_MS;
+    this.stableAfterMs = options.stableAfterMs ?? RESTART_BACKOFF_RESET_AFTER_MS;
+    this.maxRapidCrashes = options.maxRapidCrashes ?? DEFAULT_MAX_RAPID_CRASHES;
+    this.onGiveUp = options.onGiveUp;
     this.baseEnv = options.env ?? process.env;
     this.stdio = options.stdio ?? "inherit";
   }
@@ -365,18 +319,8 @@ export class GoProxyProcess implements GoProxyInvoker {
     this.agent = undefined;
     const child = this.child;
     this.child = undefined;
-    if (!child || child.exitCode !== null || child.signalCode !== null) return;
-    await new Promise<void>((resolve) => {
-      const kill = setTimeout(() => child.kill("SIGKILL"), this.shutdownGraceMs);
-      child.once("exit", () => {
-        clearTimeout(kill);
-        resolve();
-      });
-      if (!child.kill("SIGTERM")) {
-        clearTimeout(kill);
-        resolve();
-      }
-    });
+    if (!child) return;
+    await terminateGoChild(child, { killGraceMs: this.shutdownGraceMs });
   }
 
   // stop() can run during any await; a method read keeps the compiler from narrowing it away.
@@ -384,79 +328,65 @@ export class GoProxyProcess implements GoProxyInvoker {
     return this.lifecycle === "stopped";
   }
 
-  private childEnv(port: number): NodeJS.ProcessEnv {
-    const env: NodeJS.ProcessEnv = { ...this.baseEnv };
-    for (const name of ADAPTER_PRIVATE_ENV) delete env[name];
-    env.PORT = String(port);
-    return env;
-  }
-
   private async launch(): Promise<void> {
-    const port = await allocateLoopbackPort(this.reservedPorts);
+    const port = await allocateLoopbackPort(this.reservedPorts, {
+      errorMessage: "Could not allocate a Go proxy port",
+      wrapError: (message) => new GoProxyError(message),
+    });
     if (this.stopped()) return;
     const child = spawn(this.executablePath, [], {
       cwd: this.cwd,
-      env: this.childEnv(port),
+      env: buildGoChildEnv(this.baseEnv, port),
       stdio: ["ignore", this.stdio, this.stdio],
+      shell: false,
       windowsHide: true,
     });
     this.child = child;
     this.port = port;
 
+    let startupExited = false;
+    let spawnError: Error | undefined;
+    let exitInfo: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+    const onStartupError = (error: Error) => {
+      startupExited = true;
+      spawnError = error;
+    };
+    const onStartupExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      startupExited = true;
+      exitInfo = { code, signal };
+    };
+    child.once("error", onStartupError);
+    child.once("exit", onStartupExit);
+
+    let probe: "ready" | "exited" | "cancelled" | "timeout";
     try {
-      await new Promise<void>((resolve, reject) => {
-        let settled = false;
-        let probeTimer: ReturnType<typeof setTimeout> | undefined;
-        let probeSocket: net.Socket | undefined;
-        const settle = (error?: Error) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(deadline);
-          if (probeTimer !== undefined) clearTimeout(probeTimer);
-          probeSocket?.destroy();
-          child.off("error", onError);
-          child.off("exit", onExit);
-          if (error) reject(error);
-          else resolve();
-        };
-        const onError = (error: Error) =>
-          settle(
-            new GoProxyError(`Go proxy could not be started: ${error.message}`, { cause: error }),
-          );
-        const onExit = (code: number | null, signal: NodeJS.Signals | null) =>
-          settle(
-            new GoProxyError(
-              `Go proxy exited before it was ready (code ${code}, signal ${signal}).`,
-            ),
-          );
-        const deadline = setTimeout(
-          () =>
-            settle(
-              new GoProxyError(`Go proxy did not become ready within ${this.startupTimeoutMs}ms.`),
-            ),
-          this.startupTimeoutMs,
-        );
-        child.once("error", onError);
-        child.once("exit", onExit);
-        const probe = () => {
-          if (settled) return;
-          const socket = net.connect({ host: "127.0.0.1", port });
-          probeSocket = socket;
-          socket.once("connect", () => {
-            socket.destroy();
-            settle();
-          });
-          socket.once("error", () => {
-            socket.destroy();
-            if (!settled) probeTimer = setTimeout(probe, READINESS_PROBE_INTERVAL_MS);
-          });
-        };
-        probe();
+      probe = await waitForLoopbackListener({
+        child,
+        port,
+        timeoutMs: this.startupTimeoutMs,
+        hasExited: () => startupExited,
+        isCancelled: () => this.stopped() || this.child !== child,
       });
-    } catch (err) {
+    } finally {
+      child.off("error", onStartupError);
+      child.off("exit", onStartupExit);
+    }
+
+    if (probe !== "ready") {
       child.kill("SIGKILL");
       if (this.child === child) this.child = undefined;
-      throw err;
+      if (this.stopped()) return;
+      if (spawnError) {
+        throw new GoProxyError(`Go proxy could not be started: ${spawnError.message}`, {
+          cause: spawnError,
+        });
+      }
+      if (exitInfo) {
+        throw new GoProxyError(
+          `Go proxy exited before it was ready (code ${exitInfo.code}, signal ${exitInfo.signal}).`,
+        );
+      }
+      throw new GoProxyError(`Go proxy did not become ready within ${this.startupTimeoutMs}ms.`);
     }
 
     // Stopped while the probe was in flight: the child was never adopted, so end it here.
@@ -469,7 +399,7 @@ export class GoProxyProcess implements GoProxyInvoker {
       maxSockets: MAX_UPSTREAM_SOCKETS,
       maxFreeSockets: 32,
     });
-    this.readySince = performance.now();
+    this.readySince = Date.now();
     this.lifecycle = "ready";
     child.on("error", (error) => console.error(`[${this.label}] Go proxy process error:`, error));
     child.once("exit", (code, signal) => this.onUnexpectedExit(child, code, signal));
@@ -487,23 +417,33 @@ export class GoProxyProcess implements GoProxyInvoker {
     this.child = undefined;
     this.agent?.destroy();
     this.agent = undefined;
-    if (performance.now() - this.readySince >= RESTART_BACKOFF_RESET_AFTER_MS) {
-      this.restartAttempt = 0;
-    }
     console.error(
       `[${this.label}] Go proxy exited unexpectedly (code ${code}, signal ${signal}); ` +
         `requests fail closed until it is serving again`,
     );
-    this.scheduleRestart();
+    this.scheduleRestart(`exited unexpectedly (code ${code}, signal ${signal})`);
   }
 
-  private scheduleRestart(): void {
+  private scheduleRestart(what: string): void {
     if (this.lifecycle !== "restarting") return;
-    const delay = Math.min(
-      this.restartBackoffMs.max,
-      this.restartBackoffMs.initial * 2 ** Math.min(this.restartAttempt, 16),
-    );
-    this.restartAttempt++;
+    const next = computeRestartBackoff({
+      readyAtMs: this.readySince,
+      stableAfterMs: this.stableAfterMs,
+      rapidCrashes: this.rapidCrashes,
+      maxRapidCrashes: this.maxRapidCrashes,
+      initialBackoffMs: this.restartBackoffMs.initial,
+      maxBackoffMs: this.restartBackoffMs.max,
+    });
+    this.rapidCrashes = next.rapidCrashes;
+    this.readySince = undefined;
+    if (next.giveUp) {
+      const reason = `Go proxy ${what}; giving up after ${this.rapidCrashes} consecutive failed starts`;
+      this.lifecycle = "failed";
+      process.removeListener("exit", this.killOnParentExit);
+      console.error(`[${this.label}] ${reason} — requests fail closed`);
+      this.onGiveUp?.(reason);
+      return;
+    }
     this.restartTimer = setTimeout(() => {
       this.restartTimer = undefined;
       if (this.lifecycle !== "restarting") return;
@@ -513,10 +453,12 @@ export class GoProxyProcess implements GoProxyInvoker {
         },
         (err) => {
           console.error(`[${this.label}] Go proxy restart failed:`, err);
-          this.scheduleRestart();
+          this.scheduleRestart(
+            `restart failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
         },
       );
-    }, delay);
+    }, next.backoffMs);
     this.restartTimer.unref?.();
   }
 

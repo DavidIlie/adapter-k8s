@@ -34,7 +34,8 @@ try {
     "--pack-destination",
     scratchDir,
   ]);
-  const receipt = JSON.parse(pack.stdout);
+  const parsed = JSON.parse(pack.stdout);
+  const receipt = Array.isArray(parsed) ? parsed : Object.values(parsed);
   assert.equal(receipt.length, 1, "npm pack must produce exactly one artifact");
 
   const tarball = path.join(scratchDir, receipt[0].filename);
@@ -68,6 +69,7 @@ try {
     "dist/pool-server.cjs",
     "dist/retention-cleanup.cjs",
     "dist/middle-cache.go",
+    "dist/go-front.go",
     "dist/routing-service.cjs",
     "dist/cache-handler.cjs",
     "dist/cutover-job.cjs",
@@ -91,6 +93,7 @@ try {
       ),
       `private development path escaped into the package: ${file}`,
     );
+    assert.ok(!file.endsWith("_test.go"), `Go test file escaped into the package: ${file}`);
     if (file.startsWith("plans/")) {
       assert.equal(
         file,

@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { sanitizeK8sName } from "./templates/utils.js";
 import { multiPoolCpuBudgetWarning, resolvePoolsConfig } from "../config.js";
+import { isGoOnlyPool, resolveGoOnlyPools } from "../next-runtime/go-outputs.js";
 import type { K8sAdapterConfig, PoolDefinition, RoutingManifest } from "../types.js";
 import { renderChartYaml } from "./templates/chart-yaml.js";
 import { renderInternalSecret } from "./templates/internal-secret.js";
@@ -93,6 +94,7 @@ export function generateHelmChart({
   deploymentId,
   compiledTarget,
   projectDir,
+  goOnlyPools: providedGoOnlyPools,
 }: {
   pools: Map<string, PoolDefinition>;
   buildId: string;
@@ -143,6 +145,8 @@ export function generateHelmChart({
   compiledTarget?: CompiledKubernetesTarget;
   /** Project root used to resolve relative `cache.ca.file` paths. */
   projectDir?: string;
+  /** Pre-resolved Go-only distroless pools from `adapter.ts` so chart and image staging agree. */
+  goOnlyPools?: ReadonlySet<string>;
 }): Record<string, string> {
   const files: Record<string, string> = {};
   const provider = config.provider ? resolveProvider(config) : undefined;
@@ -150,7 +154,9 @@ export function generateHelmChart({
     throw new Error("generateHelmChart requires compiledTarget when config.target is used");
   }
   const defaultPool =
-    compiledTarget?.defaultPool ?? (pools.keys().next().value as string | undefined);
+    compiledTarget?.defaultPool ??
+    [...pools.entries()].find(([, pool]) => !isGoOnlyPool(pool))?.[0] ??
+    (pools.keys().next().value as string | undefined);
   if (!defaultPool) throw new Error("generateHelmChart requires at least one pool");
   // Registry pull auth: stamped on EVERY pod-creating template (pool Deployments, the
   // routing tier, and the registration Job via the provider seam) — a private registry
@@ -385,17 +391,27 @@ export function generateHelmChart({
       ? "envoy-native"
       : "gke-native";
 
+  const resolvedConfigPools = resolvePoolsConfig(config.pools);
+  const goOnlyPools =
+    providedGoOnlyPools ??
+    resolveGoOnlyPools(pools, {
+      goRoutesEnabled: config.experimental?.goRoutes === true,
+      sharedImage: config.containerStrategy === "shared-image",
+      hasRoutingService: wantsRoutingTier,
+    }).goOnlyPools;
   if (config.retention?.enabled) {
+    const retentionPool = goOnlyPools.has(defaultPool)
+      ? ([...pools.keys()].find((poolName) => !goOnlyPools.has(poolName)) ?? defaultPool)
+      : defaultPool;
     files["templates/retention-cleanup.yaml"] = renderRetentionCleanup({
       releaseName,
       buildId,
-      poolName: defaultPool,
+      poolName: retentionPool,
       nodeArchitecture: targetArchitecture(targetPlatform),
-      ...(imageDigests?.[defaultPool] ? { imageDigest: imageDigests[defaultPool]! } : {}),
+      ...(imageDigests?.[retentionPool] ? { imageDigest: imageDigests[retentionPool]! } : {}),
       ...(pullSecrets ? { pullSecrets } : {}),
     });
   }
-  const resolvedConfigPools = resolvePoolsConfig(config.pools);
   const poolBudgetWarning = multiPoolCpuBudgetWarning(pools);
   if (poolBudgetWarning) console.warn(poolBudgetWarning);
   for (const poolName of pools.keys()) {
@@ -403,14 +419,16 @@ export function generateHelmChart({
     // shared sources — both match Kubernetes' own "last one wins" semantics, so a pool
     // override behaves the way someone reading the rendered pod spec would predict.
     const poolConfig = resolvedConfigPools[poolName];
+    const poolIsGoOnly = goOnlyPools.has(poolName);
     const mergedEnv = { ...config.env, ...poolConfig?.env };
     const mergedEnvFrom = [...(config.envFrom ?? []), ...(poolConfig?.envFrom ?? [])];
     files[`templates/${poolName}-deployment.yaml`] = renderDeployment({
-      retention: config.retention?.enabled === true,
+      retention: !poolIsGoOnly && config.retention?.enabled === true,
       cacheEnabled: config.cache?.enabled === true,
-      middleCache: config.middleCache?.enabled === true,
+      middleCache: !poolIsGoOnly && config.middleCache?.enabled === true,
       compression: config.compression?.enabled !== false,
       trustForwardedHost: config.trustForwardedHost === true,
+      ...(poolIsGoOnly ? { isGoOnlyPool: true } : {}),
       ...(config.compression?.resources
         ? { compressionResources: config.compression.resources }
         : {}),

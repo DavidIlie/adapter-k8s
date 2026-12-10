@@ -158,6 +158,8 @@ describe("renderDeployment env", () => {
   it("validates explicit env names at the template boundary", () => {
     expect(() => render({ env: { "A\nB": "x" } })).toThrow(/invalid environment variable name/);
     expect(() => render({ env: { ROUTING_FAIL_OPEN: "true" } })).toThrow(/reserved/);
+    // ADAPTER_K8S_PRESTOP_DRAIN_MS was removed in favor of `go-front --sleep <seconds>`.
+    expect(() => render({ env: { ADAPTER_K8S_PRESTOP_DRAIN_MS: "1000" } })).not.toThrow();
   });
 });
 
