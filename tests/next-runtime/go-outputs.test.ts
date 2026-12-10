@@ -1,8 +1,11 @@
 // tests/next-runtime/go-outputs.test.ts
 import { describe, it, expect } from "vitest";
-import { assertNoGoRuntimeOutputs } from "../../src/next-runtime/go-outputs.js";
+import {
+  assertNoGoRuntimeOutputs,
+  collectGoRouteOutputs,
+} from "../../src/next-runtime/go-outputs.js";
 
-// Shapes dumped from a real Next 16.5.0 build with experimental.goRoutes.
+// Shapes dumped from real Next 16.5.0 and 16.5.1 builds with experimental.goRoutes.
 const goRoute = {
   type: "APP_ROUTE",
   id: "/api/go",
@@ -59,5 +62,123 @@ describe("assertNoGoRuntimeOutputs", () => {
         },
       }),
     ).toThrow(/proxy\.go \(middleware\)/);
+  });
+
+  const goProxy = { id: "/_middleware", sourcePage: "/proxy", runtime: "go" };
+
+  it("points at the opt-in when route.go is refused by default", () => {
+    expect(() => assertNoGoRuntimeOutputs({ appRoutes: [goRoute], middleware: null })).toThrow(
+      /experimental: \{ goRoutes: true \}/,
+    );
+    expect(() =>
+      assertNoGoRuntimeOutputs(
+        { appRoutes: [goRoute], middleware: null },
+        { allowGoRoutes: false, allowGoProxy: false },
+      ),
+    ).toThrow(/route\.go handlers are off by default/);
+  });
+
+  it("admits route.go handlers when Go routes are allowed", () => {
+    expect(() =>
+      assertNoGoRuntimeOutputs(
+        {
+          appRoutes: [goRoute, { ...goRoute, id: "/api/node", runtime: "nodejs" }],
+          middleware: { id: "/_middleware", runtime: "nodejs" },
+        },
+        { allowGoRoutes: true },
+      ),
+    ).not.toThrow();
+  });
+
+  it("still refuses proxy.go when only Go routes are allowed, and says the flag does not cover it", () => {
+    let message = "";
+    try {
+      assertNoGoRuntimeOutputs(
+        { appRoutes: [goRoute], middleware: goProxy },
+        { allowGoRoutes: true, allowGoProxy: false },
+      );
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toMatch(/will not deploy: proxy\.go \(middleware\)\./);
+    expect(message).toMatch(
+      /proxy\.go is not supported even with `experimental: \{ goRoutes: true \}`/,
+    );
+    // The admitted routes are not listed as offenders, and the opt-in is not suggested again.
+    expect(message).not.toMatch(/route\.go \(appRoutes\)/);
+    expect(message).not.toMatch(/off by default/);
+  });
+
+  it("refuses both, each with its own reason, when nothing is allowed", () => {
+    expect(() => assertNoGoRuntimeOutputs({ appRoutes: [goRoute], middleware: goProxy })).toThrow(
+      /\/api\/go\/route\.go \(appRoutes\), proxy\.go \(middleware\)\. route\.go handlers are off by default.*proxy\.go is not supported:/s,
+    );
+  });
+
+  it("admits proxy.go only under its own allowance", () => {
+    expect(() =>
+      assertNoGoRuntimeOutputs(
+        { appRoutes: [goRoute], middleware: goProxy },
+        { allowGoRoutes: true, allowGoProxy: true },
+      ),
+    ).not.toThrow();
+    expect(() =>
+      assertNoGoRuntimeOutputs(
+        { appRoutes: [goRoute], middleware: goProxy },
+        { allowGoProxy: true },
+      ),
+    ).toThrow(/will not deploy: \/api\/go\/route\.go \(appRoutes\)\./);
+  });
+
+  it("refuses a Go output of a kind the Go route runtime cannot serve", () => {
+    expect(() =>
+      assertNoGoRuntimeOutputs(
+        { appRoutes: [], pagesApi: [{ ...goRoute, sourcePage: "/api/legacy" }] },
+        { allowGoRoutes: true },
+      ),
+    ).toThrow(/\/api\/legacy\.go \(pagesApi\).*Only App Router route\.go handlers/s);
+  });
+});
+
+describe("collectGoRouteOutputs", () => {
+  it("returns the Go routes and the executable they share", () => {
+    expect(
+      collectGoRouteOutputs({
+        appRoutes: [
+          goRoute,
+          { ...goRoute, id: "/api/go-dyn/[id]", pathname: "/base/api/go-dyn/[id]" },
+          { ...goRoute, id: "/api/node", runtime: "nodejs", filePath: "/app/route.js" },
+        ],
+      }),
+    ).toEqual({
+      executable: "/app/.next/server/go-routes-abc123",
+      routes: [
+        { id: "/api/go", pathname: "/api/go", filePath: "/app/.next/server/go-routes-abc123" },
+        {
+          id: "/api/go-dyn/[id]",
+          pathname: "/base/api/go-dyn/[id]",
+          filePath: "/app/.next/server/go-routes-abc123",
+        },
+      ],
+    });
+  });
+
+  it("reports no executable for a build without Go routes", () => {
+    expect(collectGoRouteOutputs({ appRoutes: [] })).toEqual({ routes: [], executable: undefined });
+    expect(collectGoRouteOutputs(null)).toEqual({ routes: [], executable: undefined });
+  });
+
+  it("fails the build if Go routes stop sharing one executable", () => {
+    expect(() =>
+      collectGoRouteOutputs({
+        appRoutes: [goRoute, { ...goRoute, id: "/api/other", filePath: "/app/other-binary" }],
+      }),
+    ).toThrow(/expected every route\.go to share one executable, found 2/);
+  });
+
+  it("fails the build on a Go route without a usable filePath", () => {
+    expect(() =>
+      collectGoRouteOutputs({ appRoutes: [{ ...goRoute, filePath: undefined }] }),
+    ).toThrow(/expected string id, pathname and filePath/);
   });
 });

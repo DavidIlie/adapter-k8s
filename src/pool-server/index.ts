@@ -8,6 +8,7 @@ import {
   readFileSync,
   existsSync,
   realpathSync,
+  statSync,
 } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -51,7 +52,8 @@ import {
 import { resolveNextDistDir } from "../next-runtime/dist-dir.js";
 import { fallbackIncrementalCacheOptions } from "../next-runtime/incremental-cache-options.js";
 import { resolveRouteCacheKey } from "../next-runtime/route-cache-key.js";
-import { createHandlerLoader } from "./handler-loader.js";
+import { createHandlerLoader, isGoOutput } from "./handler-loader.js";
+import { GoProcessManager } from "./go-runtime.js";
 import { restoreFetchCacheSeed } from "./fetch-cache-seed.js";
 import { cdnCacheTag } from "../cdn-tags.js";
 import {
@@ -1638,9 +1640,12 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       // Non-fatal — draft mode just won't work
     }
   }
+  // Go outputs are neither: their filePath is a native executable, so they must stay out of the
+  // Node import probe below as well as out of the edge sandbox.
   const nodeOutputs = Object.entries(poolManifest.outputs).filter(
-    ([, output]) => output.runtime !== "edge",
+    ([, output]) => output.runtime !== "edge" && !isGoOutput(output),
   );
+  const goOutputs = Object.entries(poolManifest.outputs).filter(([, output]) => isGoOutput(output));
   const edgeOutputs = Object.entries(poolManifest.outputs).filter(
     ([, output]) => output.runtime === "edge",
   );
@@ -2336,8 +2341,40 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       serverOutputsReadOnly = code === "EROFS" || code === "EACCES" || code === "EPERM";
     }
   }
+  // Go routes (`route.go`): one supervised child process serves every Go output of this pool.
+  // Constructed before the dispatcher so the route branch can reach it, started only after the
+  // pool is listening so liveness answers while the child comes up.
+  let goRuntime: GoProcessManager | undefined;
+  // Assigned once shutdown exists (end of this function); a give-up can only follow start().
+  let goRuntimeGaveUp: (reason: string) => void = () => {};
+  if (goOutputs.length > 0) {
+    // The manifest is build output, but the path ends up in `spawn`: check it where it is
+    // consumed. It must name a regular file inside the working directory.
+    const relative = poolManifest.goRoutesExecutable;
+    if (typeof relative !== "string" || relative.length === 0) {
+      throw new Error(
+        `Pool manifest lists ${goOutputs.length} Go route(s) but no goRoutesExecutable — ` +
+          `rebuild with a matching adapter version`,
+      );
+    }
+    const executablePath = path.resolve(process.cwd(), relative);
+    const fromCwd = path.relative(process.cwd(), executablePath);
+    if (!fromCwd || fromCwd.startsWith("..") || path.isAbsolute(fromCwd)) {
+      throw new Error(`Pool manifest goRoutesExecutable escapes the application directory`);
+    }
+    if (!statSync(executablePath, { throwIfNoEntry: false })?.isFile()) {
+      throw new Error(`Go route executable not found: ${executablePath}`);
+    }
+    goRuntime = new GoProcessManager({
+      executablePath,
+      cwd: process.cwd(),
+      reservedPorts: [port],
+      onGiveUp: (reason) => goRuntimeGaveUp(reason),
+    });
+  }
   const dispatcher = createDispatcher({
     handlerLoader,
+    ...(goRuntime ? { goRouteInvoker: goRuntime } : {}),
     routeCacheKey,
     isPlatformEntryInvalidated,
     readRetainedEntry,
@@ -3703,10 +3740,16 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       ? "instrumentation register() failed"
       : "route modules not yet verified";
   let routeModulesVerified = false;
-  const readiness = (): ReadinessState => ({
-    ready: instrumentationStatus !== "failed" && routeModulesVerified,
-    reason: readinessReason,
-  });
+  //   • when the pool owns Go routes, the Go route process is accepting connections. It is
+  //     checked live, not latched: a crashed child withdraws readiness until its restart is up,
+  //     so the Service stops sending this pod requests it could only answer 503.
+  const readiness = (): ReadinessState => {
+    const serving = instrumentationStatus !== "failed" && routeModulesVerified;
+    if (serving && goRuntime && !goRuntime.isReady()) {
+      return { ready: false, reason: goRuntime.status() };
+    }
+    return { ready: serving, reason: readinessReason };
+  };
 
   // Next's generated WebSocket entrypoint accepts a framework-owned lifecycle scope only when it
   // is stamped on the raw request before the Adapter handoff. Keep one stable object for this
@@ -3801,13 +3844,26 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
           throw new Error(`edge output ${key} is missing staged file ${missingFile}`);
         }
       }
+      // Start the Go route process last: a pool whose Node side cannot serve is not going to
+      // become ready, so there is nothing for the child to do. Supervision runs in the
+      // background and `readiness()` consults it on every probe.
+      goRuntime?.start();
       routeModulesVerified = true;
-      readinessReason = nodeProbe
-        ? `route module loaded (${nodeProbe}); ${edgeOutputs.length} edge output(s) mapped`
-        : edgeOutputs.length > 0
-          ? `${edgeOutputs.length} edge output(s) mapped to the sandbox`
-          : "no executable route modules to verify (static-only pool)";
-      console.log(`[pool-server] READY: ${readinessReason}`);
+      const goSummary = goRuntime ? `; ${goOutputs.length} Go route(s) on the Go process` : "";
+      readinessReason =
+        (nodeProbe
+          ? `route module loaded (${nodeProbe}); ${edgeOutputs.length} edge output(s) mapped`
+          : edgeOutputs.length > 0
+            ? `${edgeOutputs.length} edge output(s) mapped to the sandbox`
+            : goRuntime
+              ? "no Node or edge route modules to verify"
+              : "no executable route modules to verify (static-only pool)") + goSummary;
+      console.log(
+        goRuntime
+          ? `[pool-server] route outputs verified: ${readinessReason} — /readyz reports 503 ` +
+              `until the Go route process accepts connections`
+          : `[pool-server] READY: ${readinessReason}`,
+      );
     } catch (err) {
       readinessReason = "serving output verification failed";
       console.error(`[pool-server] NOT READY: ${readinessReason} — /readyz will report 503:`, err);
@@ -3830,7 +3886,7 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     // streams at its halfway mark (7.5s), despite the pod already reserving far more time.
     parseInt(process.env.ADAPTER_K8S_SHUTDOWN_GRACE_MS ?? "", 10) || DEFAULT_SHUTDOWN_GRACE_MS,
   );
-  const shutdown = async () => {
+  const shutdown = async (exitCode = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
     // Fail readiness FIRST so the LB/kubelet stops routing new requests while in-flight ones
@@ -3844,23 +3900,45 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
       console.warn(
         `[pool-server] shutdown did not complete within ${SHUTDOWN_GRACE_MS}ms — exiting anyway`,
       );
-      process.exit(0);
+      process.exit(exitCode);
     }, SHUTDOWN_GRACE_MS + 1_000);
     hardExit.unref?.();
     // Drops idle keep-alive sockets at once, lets finite responses use the whole budget, then
     // closes SSE/WebSockets protocol-appropriately and always settles — see server.stop().
     await server.stop({ graceMs: SHUTDOWN_GRACE_MS });
+    // After the HTTP drain, so Go invocations finish as part of it: the generated Go program
+    // exits on SIGTERM without draining. Nothing is in flight by now, hence no drain window;
+    // the hard exit above still bounds this, and the manager kills the child on process exit.
+    await goRuntime?.close({ drainMs: 0 });
     // A stale image response may have finished before its refresh. The hard exit above
     // bounds this drain by the same application shutdown budget.
     await Promise.allSettled(imageCacheWork);
     clearTimeout(hardExit);
-    process.exit(0);
+    process.exit(exitCode);
   };
-  process.on("SIGTERM", shutdown);
-  process.on("SIGINT", shutdown);
+  // A Go route process that keeps failing to start will not fix itself in this container, and
+  // a pod that is unready forever is never replaced. Drain and exit non-zero instead: the
+  // kubelet restarts the container and the failure shows up as restarts / CrashLoopBackOff.
+  goRuntimeGaveUp = () => void shutdown(1);
+  // Signal listeners receive the signal name as their argument; it must not become the exit code.
+  process.on("SIGTERM", () => void shutdown());
+  process.on("SIGINT", () => void shutdown());
   console.log(`[pool-server] liveness ${LIVENESS_PATH}, readiness ${READINESS_PATH}`);
 
-  return server;
+  if (!goRuntime) return server;
+  // A caller that stops the pool through the returned handle instead of a signal (tests, an
+  // embedding process) must not be left with the Go child running.
+  const runtime = goRuntime;
+  return {
+    ...server,
+    async close(): Promise<void> {
+      try {
+        await server.close();
+      } finally {
+        await runtime.close({ drainMs: 0 });
+      }
+    },
+  };
 }
 
 // Self-run only when executed directly (node dist/pool-server.cjs), never on import

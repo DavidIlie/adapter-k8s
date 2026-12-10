@@ -3,10 +3,13 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import os from "node:os";
 import path from "node:path";
 import {
+  assertGoRoutesExecutableTargetPlatform,
   assertStagedNativeArtifactsTargetPlatform,
   findForeignNativeArtifacts,
   pruneForeignSharpPackages,
 } from "../src/native-artifacts.js";
+
+import { buildGoRouteFixture, goToolchainAvailable } from "./helpers/go-route-fixture.js";
 
 const roots: string[] = [];
 
@@ -207,4 +210,151 @@ describe("Sharp image-context pruning", () => {
       bytes: 0,
     });
   });
+});
+
+describe("Go route executable target contract", () => {
+  function executable(bytes: Buffer): string {
+    const root = context();
+    write(root, "go-routes-abc", bytes, 0o755);
+    return path.join(root, "go-routes-abc");
+  }
+
+  /** ELF64 LE with one PT_INTERP program header naming `interpreter`. */
+  function dynamicElf(machine: 0x3e | 0xb7, interpreter: string): Buffer {
+    const header = elf(machine);
+    header.writeBigUInt64LE(64n, 32); // e_phoff
+    header.writeUInt16LE(56, 54); // e_phentsize
+    header.writeUInt16LE(2, 56); // e_phnum
+    const load = Buffer.alloc(56);
+    load.writeUInt32LE(1, 0); // PT_LOAD
+    const interp = Buffer.alloc(56);
+    const name = Buffer.from(`${interpreter}\0`, "latin1");
+    interp.writeUInt32LE(3, 0); // PT_INTERP
+    interp.writeBigUInt64LE(BigInt(64 + 56 * 2), 8); // p_offset
+    interp.writeBigUInt64LE(BigInt(name.length), 32); // p_filesz
+    return Buffer.concat([header, load, interp, name]);
+  }
+
+  it("accepts a static Linux ELF of the target architecture", async () => {
+    await expect(
+      assertGoRoutesExecutableTargetPlatform(executable(elf(0x3e)), "linux/amd64"),
+    ).resolves.toBeUndefined();
+    await expect(
+      assertGoRoutesExecutableTargetPlatform(executable(elf(0xb7)), "linux/arm64"),
+    ).resolves.toBeUndefined();
+  });
+
+  it("accepts a glibc-linked Linux ELF of the target architecture", async () => {
+    await expect(
+      assertGoRoutesExecutableTargetPlatform(
+        executable(dynamicElf(0x3e, "/lib64/ld-linux-x86-64.so.2")),
+        "linux/amd64",
+      ),
+    ).resolves.toBeUndefined();
+  });
+
+  it("rejects a Mach-O executable and explains that Next.js does not cross-compile", async () => {
+    const file = executable(Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]));
+    const error = await assertGoRoutesExecutableTargetPlatform(file, "linux/amd64").then(
+      () => undefined,
+      (e: Error) => e,
+    );
+    expect(error?.message).toContain(`The Go route executable ${file} cannot run`);
+    expect(error?.message).toMatch(/it is a Mach-O executable \(macOS\)/);
+    expect(error?.message).toMatch(
+      /Next\.js 16\.5\.1 does not cross-compile Go routes.*GOOS=GOHOSTOS.*Run `next build` on a Linux amd64 host or container/s,
+    );
+    // Retargeting cannot make a macOS binary deployable, so it is not offered.
+    expect(error?.message).not.toMatch(/ADAPTER_K8S_TARGET_PLATFORM/);
+  });
+
+  it("rejects a PE executable", async () => {
+    await expect(
+      assertGoRoutesExecutableTargetPlatform(executable(Buffer.from("MZ\x90\x00")), "linux/arm64"),
+    ).rejects.toThrow(/it is a PE executable \(Windows\).*Linux arm64 host or container/s);
+  });
+
+  it("rejects an ELF of the other architecture and offers the matching target platform", async () => {
+    await expect(
+      assertGoRoutesExecutableTargetPlatform(executable(elf(0xb7)), "linux/amd64"),
+    ).rejects.toThrow(
+      /it is a Linux ELF executable for arm64\..*or set ADAPTER_K8S_TARGET_PLATFORM=linux\/arm64/s,
+    );
+    await expect(
+      assertGoRoutesExecutableTargetPlatform(executable(elf(0x3e)), "linux/arm64"),
+    ).rejects.toThrow(/ELF executable for amd64.*ADAPTER_K8S_TARGET_PLATFORM=linux\/amd64/s);
+  });
+
+  it("does not offer a target platform the adapter cannot deploy to", async () => {
+    const riscv = elf(0x3e);
+    riscv.writeUInt16LE(0xf3, 18);
+    const error = await assertGoRoutesExecutableTargetPlatform(
+      executable(riscv),
+      "linux/amd64",
+    ).then(
+      () => undefined,
+      (e: Error) => e,
+    );
+    expect(error?.message).toMatch(/ELF executable for ELF machine 0xf3/);
+    expect(error?.message).not.toMatch(/ADAPTER_K8S_TARGET_PLATFORM/);
+  });
+
+  it("rejects an ELF built for another operating system", async () => {
+    const freebsd = elf(0x3e);
+    freebsd[7] = 9; // ELFOSABI_FREEBSD
+    await expect(
+      assertGoRoutesExecutableTargetPlatform(executable(freebsd), "linux/amd64"),
+    ).rejects.toThrow(/non-Linux operating system \(EI_OSABI 9\)/);
+  });
+
+  it("rejects a musl-linked ELF: the runtime image is glibc", async () => {
+    await expect(
+      assertGoRoutesExecutableTargetPlatform(
+        executable(dynamicElf(0x3e, "/lib/ld-musl-x86_64.so.1")),
+        "linux/amd64",
+      ),
+    ).rejects.toThrow(
+      /dynamically linked against musl \(\/lib\/ld-musl-x86_64\.so\.1\).*Debian\/glibc linux\/amd64 container/s,
+    );
+  });
+
+  it("rejects a file that is not an executable at all, and a missing one", async () => {
+    await expect(
+      assertGoRoutesExecutableTargetPlatform(executable(Buffer.from("#!/bin/sh\n")), "linux/amd64"),
+    ).rejects.toThrow(/it is not an ELF executable/);
+    await expect(
+      assertGoRoutesExecutableTargetPlatform(path.join(context(), "absent"), "linux/amd64"),
+    ).rejects.toThrow(/the file does not exist/);
+  });
+
+  // The synthetic headers above pin each branch; this pins the whole check against what the Go
+  // toolchain really emits for CGO_ENABLED=0, which is how Next.js builds route.go handlers.
+  it.skipIf(!goToolchainAvailable())(
+    "accepts real static Go binaries for their own platform and rejects them for the other",
+    async () => {
+      const dir = context();
+      const amd64 = buildGoRouteFixture(dir, { goos: "linux", goarch: "amd64" }).executablePath;
+      const arm64 = buildGoRouteFixture(dir, { goos: "linux", goarch: "arm64" }).executablePath;
+      const darwin = buildGoRouteFixture(dir, { goos: "darwin", goarch: "arm64" }).executablePath;
+
+      await expect(
+        assertGoRoutesExecutableTargetPlatform(amd64, "linux/amd64"),
+      ).resolves.toBeUndefined();
+      await expect(
+        assertGoRoutesExecutableTargetPlatform(arm64, "linux/arm64"),
+      ).resolves.toBeUndefined();
+      await expect(assertGoRoutesExecutableTargetPlatform(amd64, "linux/arm64")).rejects.toThrow(
+        /ELF executable for amd64/,
+      );
+      await expect(assertGoRoutesExecutableTargetPlatform(darwin, "linux/arm64")).rejects.toThrow(
+        /Mach-O executable/,
+      );
+      // The generic staged-artifact audit agrees: nothing foreign in a matching context.
+      await expect(findForeignNativeArtifacts(dir, "linux/amd64")).resolves.toEqual([
+        { file: "go-routes-darwin-arm64", format: "Mach-O" },
+        { file: "go-routes-linux-arm64", format: "ELF", architecture: "arm64" },
+      ]);
+    },
+    300_000,
+  );
 });

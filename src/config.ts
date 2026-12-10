@@ -281,6 +281,29 @@ export function assertSafeCidrList(cidrs: unknown, where: string): asserts cidrs
 export function validateConfig(input: unknown, releaseName?: string): void {
   const config = input as K8sAdapterConfig;
   const inputRecord = input as Record<string, unknown>;
+  if (config.experimental !== undefined) {
+    if (
+      !config.experimental ||
+      typeof config.experimental !== "object" ||
+      Array.isArray(config.experimental)
+    ) {
+      throw new Error("experimental must be an object");
+    }
+    // Reject unknown keys: an experimental flag that is silently ignored (a typo, or a flag
+    // from a newer adapter release) reads as enabled to the operator while the build behaves
+    // as if it were absent.
+    for (const key of Object.keys(config.experimental)) {
+      if (key !== "goRoutes") {
+        throw new Error(`experimental.${key} is not a supported option. Supported: goRoutes.`);
+      }
+    }
+    if (
+      config.experimental.goRoutes !== undefined &&
+      typeof config.experimental.goRoutes !== "boolean"
+    ) {
+      throw new Error("experimental.goRoutes must be a boolean");
+    }
+  }
   if (config.compression !== undefined) {
     if (
       !config.compression ||

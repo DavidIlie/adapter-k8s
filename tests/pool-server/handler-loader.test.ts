@@ -4,6 +4,7 @@ import {
   resolveRouteHandlerExport,
   resolveUpgradeHandlerExport,
   createHandlerLoader,
+  isGoOutput,
 } from "../../src/pool-server/handler-loader.js";
 
 describe("resolveUpgradeHandlerExport", () => {
@@ -656,5 +657,49 @@ describe("createHandlerLoader", () => {
     const handler = await loader.load("/");
     expect(handler).toBe(mockHandler);
     expect(loadModule).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("createHandlerLoader with Go route outputs", () => {
+  const manifest = {
+    buildId: "b1",
+    poolName: "api",
+    goRoutesExecutable: ".next/server/go-routes-abc",
+    outputs: {
+      "/api/go": {
+        id: "/api/go",
+        filePath: ".next/server/go-routes-abc",
+        pathname: "/api/go",
+        type: "APP_ROUTE",
+        runtime: "go",
+      },
+      "/api/node": {
+        id: "/api/node",
+        filePath: "server/app/api/node/route.js",
+        pathname: "/api/node",
+        type: "APP_ROUTE",
+        runtime: "nodejs",
+      },
+    },
+  };
+
+  it("never imports the Go executable, through any entrypoint", async () => {
+    const loadModule = vi.fn().mockResolvedValue({ handler: () => {} });
+    const loader = createHandlerLoader(manifest, loadModule);
+
+    await expect(loader.load("/api/go")).rejects.toThrow(/is a Go route/);
+    await expect(loader.loadUpgrade("/api/go")).resolves.toBeUndefined();
+    await expect(loader.cacheOwner("/api/go")).resolves.toBeUndefined();
+    expect(loadModule).not.toHaveBeenCalled();
+
+    // Still a known output: dispatch finds it and routes it to the Go process.
+    expect(loader.has("/api/go")).toBe(true);
+    expect(loader.get("/api/go")?.runtime).toBe("go");
+    expect(isGoOutput(loader.get("/api/go"))).toBe(true);
+    expect(isGoOutput(loader.get("/api/node"))).toBe(false);
+
+    await loader.load("/api/node");
+    expect(loadModule).toHaveBeenCalledTimes(1);
+    expect(loadModule).toHaveBeenCalledWith("server/app/api/node/route.js");
   });
 });
