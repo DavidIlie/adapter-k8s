@@ -97,6 +97,45 @@ change npm's peer dependency constraints.
 
 Next.js 16.5+ experimental Go handlers (`experimental.goRoutes`: `route.go` and `proxy.go`)
 are rejected at build time by default so builds never silently ship unrunnable native binaries.
+`route.go` can be enabled; see [Go route handlers](#go-route-handlers-experimental).
+
+## Go route handlers (experimental)
+
+```js
+experimental: {
+  goRoutes: true;
+}
+```
+
+Runs Next.js `route.go` handlers (Next.js `experimental.goRoutes`, 16.5.1 or newer). Off by
+default. The Next.js feature is experimental and so is this support.
+
+Next.js compiles every `route.go` in the app into one executable. Each pool that owns a Go
+route starts that executable as a child process on a loopback port and forwards those routes
+to it. Routing, rewrites, `proxy.ts` / `middleware.ts` and pool assignment run first, exactly
+as for a `route.ts` handler; the handler receives the rewrite destination URL (including any
+`basePath`), the middleware's request headers and the route's `maxDuration` budget. Go handler
+output goes to the pod log.
+
+- **Build on Linux, on the target architecture.** Next.js builds Go routes for the machine
+  running `next build` and does not cross-compile; setting `GOOS` or `GOARCH` has no effect. Run
+  `next build` on a `linux/amd64` host or container, or on `linux/arm64` with
+  `ADAPTER_K8S_TARGET_PLATFORM=linux/arm64`. A macOS, Windows or wrong-architecture executable
+  fails the build before anything is staged. `ADAPTER_K8S_SKIP_STAGING=1` builds for
+  `adapter-k8s emulate` are exempt, since they run on the build machine.
+- **Readiness follows the Go process.** `/readyz` reports 503 until it accepts connections,
+  and again while it restarts after a crash, so cutover waits for it. Requests that arrive
+  during a restart get `503` with `Retry-After`. If it fails to start six times in a row the
+  pool drains and exits non-zero, and Kubernetes restarts the container.
+- **One process per pod.** Package initialization and package-level state of every Go route
+  are shared within a pod, as under `next start`.
+- **The pool's dispatch secret and preview-mode keys are not passed** to the Go process. It
+  receives the rest of the pool's environment (`env` / `envFrom`).
+- **NetworkPolicy matters.** The executable Next.js generates listens on all interfaces and
+  trusts its caller to have authorized the request. The chart's pool NetworkPolicy admits the
+  pool port only, which keeps other pods from reaching it; on a cluster deployed without
+  NetworkPolicy enforcement, other pods can call Go handlers directly and skip middleware.
+- **`proxy.go` is not supported** and still fails the build. Use `proxy.ts`.
 
 ## Environment variables
 

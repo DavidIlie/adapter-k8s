@@ -1,7 +1,11 @@
 import { open, opendir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { runBounded } from "./pool-image-layout.js";
-import { targetArchitecture, type TargetPlatform } from "./target-platform.js";
+import {
+  SUPPORTED_TARGET_PLATFORMS,
+  targetArchitecture,
+  type TargetPlatform,
+} from "./target-platform.js";
 
 type NativeFormat = "ELF" | "Mach-O" | "PE" | "unknown native addon";
 
@@ -248,5 +252,140 @@ export async function assertStagedNativeArtifactsTargetPlatform(
       `or Prisma engines after next build. Build/install dependencies under ${targetPlatform} ` +
       `or configure the dependency to emit that target, then rebuild. Refusing to publish an ` +
       `image that would fail only after scheduling.`,
+  );
+}
+
+type GoExecutableProblem =
+  | { kind: "missing" }
+  | { kind: "format"; format: "Mach-O" | "PE" | "unrecognized" }
+  | { kind: "architecture"; architecture: string }
+  | { kind: "os"; osAbi: number }
+  | { kind: "musl"; interpreter: string };
+
+const PT_INTERP = 3;
+const MAX_PROGRAM_HEADERS = 128;
+const MAX_INTERPRETER_BYTES = 256;
+
+/**
+ * The dynamic loader an ELF64 little-endian executable asks for, or undefined for a static
+ * binary. Both supported targets (amd64, arm64) are ELF64 LE, so that is the only layout read;
+ * anything else was already rejected on architecture. Every read is bounded: the header fields
+ * come from the file under inspection and must not drive an unbounded allocation.
+ */
+async function elfInterpreter(
+  handle: Awaited<ReturnType<typeof open>>,
+  header: Buffer,
+): Promise<string | undefined> {
+  if (header.length < 64 || header[4] !== 2 || header[5] !== 1) return undefined;
+  const programHeaderOffset = Number(header.readBigUInt64LE(32));
+  const entrySize = header.readUInt16LE(54);
+  const count = Math.min(header.readUInt16LE(56), MAX_PROGRAM_HEADERS);
+  if (entrySize < 56 || count === 0 || !Number.isSafeInteger(programHeaderOffset)) return undefined;
+  const table = Buffer.alloc(entrySize * count);
+  const { bytesRead } = await handle.read(table, 0, table.length, programHeaderOffset);
+  for (let offset = 0; offset + 56 <= bytesRead; offset += entrySize) {
+    if (table.readUInt32LE(offset) !== PT_INTERP) continue;
+    const fileOffset = Number(table.readBigUInt64LE(offset + 8));
+    const fileSize = Number(table.readBigUInt64LE(offset + 32));
+    if (!Number.isSafeInteger(fileOffset) || !(fileSize > 0)) return undefined;
+    const raw = Buffer.alloc(Math.min(fileSize, MAX_INTERPRETER_BYTES));
+    const read = await handle.read(raw, 0, raw.length, fileOffset);
+    const text = raw.subarray(0, read.bytesRead);
+    const end = text.indexOf(0);
+    return text.subarray(0, end === -1 ? text.length : end).toString("latin1");
+  }
+  return undefined;
+}
+
+async function inspectGoExecutable(
+  executablePath: string,
+  targetPlatform: TargetPlatform,
+): Promise<GoExecutableProblem | null> {
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(executablePath, "r");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "missing" };
+    throw error;
+  }
+  try {
+    const buffer = Buffer.alloc(64);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    const header = buffer.subarray(0, bytesRead);
+    const architecture = elfArchitecture(header);
+    if (architecture === undefined) {
+      if (isMachO(header)) return { kind: "format", format: "Mach-O" };
+      if (header.length >= 2 && header[0] === 0x4d && header[1] === 0x5a) {
+        return { kind: "format", format: "PE" };
+      }
+      return { kind: "format", format: "unrecognized" };
+    }
+    if (architecture !== targetArchitecture(targetPlatform)) {
+      return { kind: "architecture", architecture };
+    }
+    // EI_OSABI: Go's linker writes 0 (System V) for Linux and a specific value for the BSDs
+    // and Solaris, whose binaries share the ELF machine type but cannot run on a Linux kernel.
+    // 3 is the explicit GNU/Linux marker some toolchains use.
+    const osAbi = header[7] ?? 0;
+    if (osAbi !== 0 && osAbi !== 3) return { kind: "os", osAbi };
+    // A statically linked (CGO_ENABLED=0) binary has no PT_INTERP and runs on any Linux image.
+    // A cgo build links the build host's libc dynamically; the emitted runtime image is Debian
+    // (glibc), so a binary built on Alpine asks for the musl loader and cannot start there.
+    const interpreter = await elfInterpreter(handle, header);
+    if (interpreter !== undefined && /(?:^|\/)ld-musl-/.test(interpreter)) {
+      return { kind: "musl", interpreter };
+    }
+    return null;
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Check the shared `route.go` executable against the image platform BEFORE anything is staged.
+ *
+ * Next.js 16.5.1 compiles Go routes for the machine running `next build` and nothing else: it
+ * invokes the toolchain with `GOOS`/`GOARCH` pinned to the host's (`GOOS=GOHOSTOS`), so
+ * `GOOS=linux next build` on macOS still emits a Mach-O binary. The generic staged-artifact audit
+ * would catch that binary too, but only after every context was staged and with advice about
+ * native addons and Prisma engines. A Go route has exactly one remedy, so name it.
+ */
+export async function assertGoRoutesExecutableTargetPlatform(
+  executablePath: string,
+  targetPlatform: TargetPlatform,
+): Promise<void> {
+  const problem = await inspectGoExecutable(executablePath, targetPlatform);
+  if (!problem) return;
+  const architecture = targetArchitecture(targetPlatform);
+  const found =
+    problem.kind === "missing"
+      ? "the file does not exist"
+      : problem.kind === "format"
+        ? problem.format === "unrecognized"
+          ? "it is not an ELF executable"
+          : `it is a ${problem.format} executable (${problem.format === "Mach-O" ? "macOS" : "Windows"})`
+        : problem.kind === "architecture"
+          ? `it is a Linux ELF executable for ${problem.architecture}`
+          : problem.kind === "os"
+            ? `it is an ELF executable for a non-Linux operating system (EI_OSABI ${problem.osAbi})`
+            : `it is dynamically linked against musl (${problem.interpreter}), and the runtime ` +
+              `image is Debian (glibc)`;
+  const remedy =
+    problem.kind === "musl"
+      ? `Run \`next build\` in a Debian/glibc ${targetPlatform} container.`
+      : `Next.js 16.5.1 does not cross-compile Go routes: it always builds them for the ` +
+        `machine running \`next build\` (GOOS=GOHOSTOS, GOARCH=GOHOSTARCH), and setting GOOS or ` +
+        `GOARCH yourself does not change that. Run \`next build\` on a Linux ${architecture} ` +
+        `host or container (for example \`docker run --platform ${targetPlatform}\`)` +
+        // Only an ELF of the other supported architecture can be made right by retargeting.
+        (problem.kind === "architecture" &&
+        (SUPPORTED_TARGET_PLATFORMS as readonly string[]).includes(`linux/${problem.architecture}`)
+          ? `, or set ADAPTER_K8S_TARGET_PLATFORM=linux/${problem.architecture} to deploy to ` +
+            `nodes of the architecture you built on.`
+          : `.`);
+  throw new Error(
+    `[adapter-k8s] The Go route executable ${executablePath} cannot run in the ` +
+      `${targetPlatform} pool image: ${found}. ${remedy} Refusing to publish an image whose ` +
+      `route.go handlers would fail only after scheduling.`,
   );
 }

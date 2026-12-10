@@ -13,6 +13,22 @@ import { generateHelmChart } from "../src/emit/helm.js";
 import type { K8sAdapterConfig, PoolDefinition, RoutingManifest } from "../src/types.js";
 
 describe("validateConfig", () => {
+  it.each([null, true, [], "yes"])("rejects malformed experimental config %j", (experimental) => {
+    expect(() => validateConfig({ experimental })).toThrow(/experimental must be an object/);
+  });
+
+  it.each(["true", 1, null])("rejects a non-boolean experimental.goRoutes %j", (goRoutes) => {
+    expect(() => validateConfig({ experimental: { goRoutes } })).toThrow(
+      /experimental\.goRoutes must be a boolean/,
+    );
+  });
+
+  it("rejects an unknown experimental flag instead of ignoring it", () => {
+    expect(() => validateConfig({ experimental: { goRoute: true } })).toThrow(
+      /experimental\.goRoute is not a supported option\. Supported: goRoutes\./,
+    );
+  });
+
   it.each([
     null,
     true,

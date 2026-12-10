@@ -32,7 +32,7 @@ import { resolveConfiguredTarget } from "./target/legacy.js";
 import { fingerprintCompositionPlan } from "./composition-plan/index.js";
 import { assertSupportedNextVersion } from "./next-runtime/version.js";
 import { normalizeNextDistDir } from "./next-runtime/dist-dir.js";
-import { assertNoGoRuntimeOutputs } from "./next-runtime/go-outputs.js";
+import { assertNoGoRuntimeOutputs, collectGoRouteOutputs } from "./next-runtime/go-outputs.js";
 import { resolveRouteCacheKey } from "./next-runtime/route-cache-key.js";
 import { infrastructurePath, outputDirName } from "./cli/infrastructure-validation.js";
 import { ensureStateDirGitignored } from "./state-gitignore.js";
@@ -41,6 +41,7 @@ export { ensureStateDirGitignored };
 import { deriveImageRepositories } from "./image-repositories.js";
 import { targetPlatform, type TargetPlatform } from "./target-platform.js";
 import {
+  assertGoRoutesExecutableTargetPlatform,
   assertStagedNativeArtifactsTargetPlatform,
   pruneForeignSharpPackages,
 } from "./native-artifacts.js";
@@ -1705,8 +1706,6 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       // Runtime startup repeats this check as a skew/tamper defense, but an unsupported build
       // must fail before the adapter emits or stages any deployment artifact.
       assertSupportedNextVersion(nextVersion, "Next.js build output");
-      // Next 16.5 experimental.goRoutes: refuse before anything is staged or pushed.
-      assertNoGoRuntimeOutputs(nextOutputs);
       // Next reports export HTML as /index or /section/index. Keep the original paths
       // and add the directory URLs so the normal static manifest and resolver can serve them.
       const staticExport = nextConfig.output === "export";
@@ -1867,6 +1866,18 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         ? { ...configured, cache: { ...configured.cache, enabled: false } }
         : configured;
       const releaseName = deriveReleaseName(projectDir);
+
+      // Next 16.5 experimental.goRoutes. Refused unless the operator opted in, and decided here
+      // — the first point the adapter config is known — before any artifact is staged, minted
+      // or pushed. `proxy.go` stays refused either way: it would run in the routing tier.
+      const goRoutesEnabled = cfg.experimental?.goRoutes === true;
+      assertNoGoRuntimeOutputs(nextOutputs, { allowGoRoutes: goRoutesEnabled });
+      const goRoutes = collectGoRouteOutputs(nextOutputs);
+      // ADAPTER_K8S_SKIP_STAGING builds only feed local emulation, which runs the executable
+      // on this machine: the host's own binary is the right one there.
+      if (goRoutes.executable && !skipStaging) {
+        await assertGoRoutesExecutableTargetPlatform(goRoutes.executable, imageTargetPlatform);
+      }
 
       // This build is about to mint secret material under .k8s-adapter/ (the HMAC key and
       // the rendered internal-secret.yaml) — make sure the directory can never be committed
@@ -2414,6 +2425,27 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
       // one up. Local emulate is unaffected: it runs the servers with
       // cwd=projectDir, so loadEnvConfig reads the real project `.env` directly.
 
+      const poolOwnsGoRoute = (pool: PoolDefinition): boolean =>
+        pool.outputs.some((output) => (output as { runtime?: unknown }).runtime === "go");
+      // The staging loops below already copy every output's `filePath` and traced assets. For
+      // a Go output those are the shared executable and its traced files, so they land in
+      // exactly the pools that own a Go route. What a plain file copy does not promise is the mode:
+      // the pool can only spawn the binary if it is executable for the image's non-root user,
+      // whatever umask or checkout produced the build tree. Fail the build if it is not there:
+      // a pool image without it would pass every other check and 503 its Go routes forever.
+      const sealGoRoutesExecutable = async (contextDir: string, poolName: string) => {
+        if (!goRoutes.executable) return;
+        const staged = path.join(projectDir, contextDir, runtimeFilePath(goRoutes.executable));
+        try {
+          await chmod(staged, 0o755);
+        } catch (error) {
+          throw new Error(
+            `[adapter-k8s] The Go route executable was not staged for pool "${poolName}" ` +
+              `(${staged}): ${(error as Error).message}`,
+          );
+        }
+      };
+
       // ONE pool-manifest shape for all three branches. N50 (review, Medium): the
       // SKIP_STAGING branch built a different one (`o.id ?? o.pathname`, `runtime ?? "nodejs"`,
       // and no `filter(o => !!o.filePath)`), so `path.relative(projectDir, undefined)` threw a
@@ -2424,6 +2456,11 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
           {
             buildId,
             poolName,
+            // Only for a pool that owns a Go route: the pool server spawns this path and
+            // refuses to boot if its manifest lists Go outputs without it.
+            ...(goRoutes.executable && poolOwnsGoRoute(pool)
+              ? { goRoutesExecutable: runtimeFilePath(goRoutes.executable) }
+              : {}),
             outputs: Object.fromEntries(
               pool.outputs
                 .filter((o) => !!o.filePath)
@@ -2840,6 +2877,9 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
             );
           }
         }
+        if ([...pools.values()].some(poolOwnsGoRoute)) {
+          await sealGoRoutesExecutable(absSharedStageDir, "shared");
+        }
         const sharedExternals = path.join(distDir, "node_modules");
         await resolveAndCopyExternals(
           sharedExternals,
@@ -2991,6 +3031,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
               false,
             );
           }
+          if (poolOwnsGoRoute(pool)) await sealGoRoutesExecutable(poolStageDir, poolName);
 
           // The build's fetch-cache (`<distDir>/cache/fetch-cache`) — `next start`'s
           // filesystem cache STARTS with these entries and the FETCH seed layer mirrors

@@ -1076,7 +1076,7 @@ export async function handleWebSocketUpgrade(
     return rejectUpgradeWithMessage(socket, { status: 404, message: "Not Found" }, deadlineAt);
   }
   const output = deps.handlerLoader.get(resolution.matchedPathname);
-  if (output?.type !== "APP_ROUTE" || output.runtime === "edge") {
+  if (output?.type !== "APP_ROUTE" || output.runtime === "edge" || output.runtime === "go") {
     return rejectUpgradeWithMessage(socket, { status: 404, message: "Not Found" }, deadlineAt);
   }
 

@@ -10,6 +10,7 @@ import path from "node:path";
 import { splitCookiesString } from "next/dist/server/web/utils.js";
 import type { ResponseCacheOwner } from "next/dist/server/lib/route-cache-key.js";
 import type { HandlerLoader } from "./handler-loader.js";
+import type { GoRouteInvoker } from "./go-runtime.js";
 import type { ResolveResult } from "./resolve.js";
 import type { StaticAssetEntry } from "../types.js";
 import {
@@ -2773,6 +2774,8 @@ export interface DispatcherOptions {
   poolResponseHeadTimeouts?: Record<string, number> | undefined;
   /** Shared secret used to authenticate cluster-internal cross-pool dispatch headers. */
   internalSecret?: string | undefined;
+  /** Runs this pool's `runtime: "go"` outputs. Absent when the pool owns no Go route. */
+  goRouteInvoker?: GoRouteInvoker | undefined;
   /**
    * This build's proof-covered request headers (routing-common.ts `buildProofHeaderNames`) —
    * covered by the dispatch proof, so a cross-pool hop must sign with the same list the receiving
@@ -2865,6 +2868,7 @@ export function createDispatcher(options: DispatcherOptions) {
     handlerTimeoutMs = HANDLER_TIMEOUT_MS,
     routeExecutionTimeouts = {},
     poolResponseHeadTimeouts = {},
+    goRouteInvoker,
     trustForwardedHost = false,
     smallFileCache,
     cachePrerenderFiles = false,
@@ -4534,8 +4538,38 @@ export function createDispatcher(options: DispatcherOptions) {
             return;
           }
 
-          // Edge runtime routes: use the edge sandbox instead of the loopback HTTP server
           const outputInfo = handlerOutputInfo;
+          // Go routes (`route.go`): hand the request to the supervised Go process. This sits
+          // exactly where a Node handler would be invoked — after resolution, the middleware
+          // verdict and its request-header rewrite, and the pool-ownership check above — because
+          // the Go process authorizes nothing itself: it runs whichever handler `x-matched-path`
+          // names. The id comes from this pool's manifest entry for the resolved route (Next's
+          // output id, which carries no basePath), never from a request header.
+          if (outputInfo?.runtime === "go") {
+            if (!goRouteInvoker) {
+              // The manifest names a Go route but the pool booted without the Go runtime.
+              // Never fall through: the Node invoker below would `import()` an executable.
+              console.error(
+                `[dispatch] Go route ${handlerPathname} has no Go runtime in this pool`,
+              );
+              res.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
+              res.end("Internal Server Error");
+              return;
+            }
+            await goRouteInvoker.invoke(req, res, {
+              outputId: outputInfo.id,
+              // Next hands a Go handler the final destination URL: a rewrite's target path with
+              // the merged query, otherwise the request URL as received. Dynamic Go routes read
+              // their params from this path.
+              destinationUrl: resolution.invokePath ?? req.url ?? "/",
+              maxDurationMs: remainingExecutionMs,
+              responseHeadTimeoutMs: requestHeadTimeoutMs,
+              bufferedBody: bufferedActionBody(req),
+            });
+            return;
+          }
+
+          // Edge runtime routes: use the edge sandbox instead of the loopback HTTP server
           if (edgeRouteRunner && outputInfo?.runtime === "edge") {
             const headerObj: Record<string, string> = {};
             for (const [key, value] of Object.entries(req.headers)) {

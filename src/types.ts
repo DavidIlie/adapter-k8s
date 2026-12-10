@@ -249,6 +249,23 @@ export interface K8sAdapterConfig {
   /** Keep one previous build routable for old tabs. Disabled by default. */
   retention?: { enabled: boolean; gracePeriodSeconds?: number };
   /**
+   * Opt-in support for features that Next.js itself still marks experimental. Nothing here is
+   * enabled by default, and each flag may change or be removed with the upstream feature.
+   */
+  experimental?: {
+    /**
+     * Run `route.go` handlers (Next.js `experimental.goRoutes`, Next >= 16.5.1). Defaults to
+     * `false`, which refuses a build that contains them.
+     *
+     * When enabled, each pool that owns a Go route starts the build's shared Go executable as a
+     * supervised child process and proxies those routes to it after the normal routing, proof and
+     * middleware checks; pool readiness waits for the child. Next.js does not cross-compile the
+     * executable, so `next build` must run on a Linux host or container whose architecture is the
+     * target platform (`ADAPTER_K8S_TARGET_PLATFORM`). `proxy.go` is not covered by this flag.
+     */
+    goRoutes?: boolean;
+  };
+  /**
    * Trust an incoming `x-forwarded-host` header from an outer proxy or CDN in front of the
    * cluster's ingress. Defaults to `false`.
    *
@@ -616,9 +633,11 @@ export interface PoolManifest {
     string,
     {
       id: string;
+      /** Entrypoint module; for a `runtime: "go"` output, the shared Go executable. */
       filePath: string;
       pathname: string;
       type: string;
+      /** `"go"` outputs are never imported: the pool proxies them to the Go child process. */
       runtime?: string;
       /**
        * Next 16.5 response-cache owner (`routeModule.cacheOwner`) for Node App Router outputs,
@@ -628,6 +647,12 @@ export interface PoolManifest {
       cacheOwner?: { kind: string; sourceRoute: string };
     }
   >;
+  /**
+   * Project-relative path of the one executable serving every `runtime: "go"` output of this
+   * pool (Next compiles all `route.go` handlers of a build into a single program). Present only
+   * when the pool owns at least one Go route; the pool then supervises it as a child process.
+   */
+  goRoutesExecutable?: string;
 }
 
 export interface StaticAssetEntry {

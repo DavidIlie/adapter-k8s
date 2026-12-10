@@ -314,6 +314,11 @@ function defaultResponseCacheCtor(): new (
   }
 }
 
+/** A `route.go` output: served by the supervised Go process, never imported. */
+export function isGoOutput(output: { runtime?: string } | undefined): boolean {
+  return output?.runtime === "go";
+}
+
 export function createHandlerLoader(
   manifest: PoolManifest,
   loadModule: LoadModuleFn = (p) => import(pathToFileURL(path.resolve(process.cwd(), p)).href),
@@ -341,6 +346,17 @@ export function createHandlerLoader(
     if (!output) {
       return Promise.reject(
         new Error(`Unknown output ID: ${outputId} for pool ${manifest.poolName}`),
+      );
+    }
+    // A `runtime: "go"` output's filePath is a native executable, not a module. `import()` of
+    // it fails with a SyntaxError at best; this is the one place every load path funnels
+    // through, so no caller can reach the import by forgetting to check the runtime.
+    if (isGoOutput(output)) {
+      return Promise.reject(
+        new Error(
+          `Output ${outputId} is a Go route: it runs in the Go route process and has no ` +
+            `JavaScript module to load`,
+        ),
       );
     }
     const moduleKey = output.filePath;
@@ -418,6 +434,8 @@ export function createHandlerLoader(
       if (!manifest.outputs[outputId]) {
         throw new Error(`Unknown output ID: ${outputId} for pool ${manifest.poolName}`);
       }
+      // Go routes have no generated WebSocket entrypoint: an ordinary HTTP-only route.
+      if (isGoOutput(manifest.outputs[outputId])) return undefined;
       const module = await loadModuleForOutput(outputId);
       return resolveUpgradeHandlerExport(module);
     },
@@ -433,6 +451,8 @@ export function createHandlerLoader(
       // Precomputed at build time: the fast paths that need a storage key (seed and segment
       // serves) must not import the page module just to learn its cache owner.
       if (output.cacheOwner) return output.cacheOwner as ResponseCacheOwner;
+      // Go routes always execute dynamically and never touch Next's response cache.
+      if (isGoOutput(output)) return undefined;
       const module = (await loadModuleForOutput(outputId)) as {
         routeModule?: { cacheOwner?: ResponseCacheOwner };
         default?: { routeModule?: { cacheOwner?: ResponseCacheOwner } };
