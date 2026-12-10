@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import type { ValkeyClient } from "./client.js";
 import { assertSafeBuildId, capTags, DURABLE_TTL_SECONDS } from "./incremental-cache-handler.js";
 import { sampleValkeyClock } from "./valkey-clock.js";
@@ -333,6 +334,16 @@ export class ValkeyCacheHandler implements CacheHandler {
   }
 
   private entryKey(cacheKey: string): string {
+    // vercel/next.js#101107: a `use cache` key built from binary arguments can contain lone
+    // surrogates. The RESP client sends keys as UTF-8, which maps EVERY lone surrogate to U+FFFD,
+    // so `k\uD800x` and `k\uDC01x` became the same Valkey key — two different argument sets
+    // sharing one entry, while the in-process front kept them apart. Such keys go to a separate
+    // namespace under a digest of their UTF-16 code units (lossless); well-formed keys keep their
+    // readable form, so existing entries and debugging are unaffected.
+    if (!cacheKey.isWellFormed()) {
+      const digest = createHash("sha256").update(Buffer.from(cacheKey, "utf16le")).digest("hex");
+      return `${this.prefix}entry-u16:${digest}`;
+    }
     return `${this.prefix}entry:${cacheKey}`;
   }
 

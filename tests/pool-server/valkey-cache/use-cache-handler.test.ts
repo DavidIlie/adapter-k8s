@@ -1636,3 +1636,26 @@ describe("N92: replicas sharing one Valkey converge on one `use cache` value", (
     expect(hgetall).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("binary-argument cache keys (vercel/next.js#101107)", () => {
+  // UTF-8 maps every lone surrogate to U+FFFD, so these two keys used to be ONE Valkey key.
+  it("keeps keys that differ only in lone surrogates in separate Valkey entries", async () => {
+    const client = new FakeValkeyClient();
+    const h = new ValkeyCacheHandler({ client, buildId: "u16", now: () => 1000 });
+    const a = "args:\uD800x";
+    const b = "args:\uDC01x";
+    expect(Buffer.from(a).equals(Buffer.from(b))).toBe(true); // the collision being fixed
+    await h.set(a, Promise.resolve(makeEntry("A")));
+    await h.set(b, Promise.resolve(makeEntry("B")));
+    const keys = [...client.hashes.keys()].filter((k) => k.startsWith("k8s:u16:entry"));
+    expect(keys).toHaveLength(2);
+    expect(keys.every((k) => /^k8s:u16:entry-u16:[0-9a-f]{64}$/.test(k))).toBe(true);
+    // Well-formed keys keep their readable form.
+    await h.set("plain", Promise.resolve(makeEntry("P")));
+    expect(client.hashes.has("k8s:u16:entry:plain")).toBe(true);
+    // And each reads back its own value through a fresh replica (the stored-read path).
+    const reader = new ValkeyCacheHandler({ client, buildId: "u16", now: () => 1000 });
+    expect(await readStream((await reader.get(a, []))!.value)).toBe("A");
+    expect(await readStream((await reader.get(b, []))!.value)).toBe("B");
+  });
+});
