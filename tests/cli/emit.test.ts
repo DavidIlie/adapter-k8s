@@ -1256,6 +1256,53 @@ describe("bundle assembly", () => {
     );
   });
 
+  it("--manifests skip never runs helm and records why all.yaml is absent", async () => {
+    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      throw new Error(`unexpected exec: ${cmd} ${args.join(" ")}`);
+    });
+    await runEmit({ ...baseOptions(), firstDeploy: true, manifests: "skip" });
+    expect(
+      existsSync(path.join(projectDir, ".k8s-adapter", "gitops", "manifests", "all.yaml")),
+    ).toBe(false);
+    expect(bundleMetadata().manifests).toMatchObject({
+      skipped: true,
+      note: expect.stringContaining("--manifests skip"),
+    });
+    expect(vi.mocked(execCapture).mock.calls.some(([cmd]) => cmd === "helm")).toBe(false);
+  });
+
+  it("copies the adapter version the BUILD recorded into emit-metadata.json", async () => {
+    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    const metaPath = path.join(projectDir, ".k8s-adapter", "output", "build-metadata.json");
+    const meta = JSON.parse(readFileSync(metaPath, "utf-8"));
+    writeFileSync(metaPath, JSON.stringify({ ...meta, adapterVersion: "0.1.0-rc.3" }));
+    // An app whose installed adapter has since moved on must not change the record.
+    const pkgDir = path.join(projectDir, "node_modules", "@next-community", "adapter-k8s");
+    mkdirSync(pkgDir, { recursive: true });
+    writeFileSync(
+      path.join(pkgDir, "package.json"),
+      JSON.stringify({ name: "@next-community/adapter-k8s", version: "9.9.9" }),
+    );
+    await runEmit({ ...baseOptions(), firstDeploy: true });
+    expect(bundleMetadata().adapterVersion).toBe("0.1.0-rc.3");
+  });
+
+  it("omits adapterVersion for a build that recorded none", async () => {
+    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    await runEmit({ ...baseOptions(), firstDeploy: true });
+    expect(bundleMetadata().adapterVersion).toBeUndefined();
+  });
+
+  it("refuses to copy a malformed adapterVersion into the bundle", async () => {
+    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    const metaPath = path.join(projectDir, ".k8s-adapter", "output", "build-metadata.json");
+    const meta = JSON.parse(readFileSync(metaPath, "utf-8"));
+    writeFileSync(metaPath, JSON.stringify({ ...meta, adapterVersion: "1.0.0\nevil: yes" }));
+    await runEmit({ ...baseOptions(), firstDeploy: true });
+    expect(bundleMetadata().adapterVersion).toBeUndefined();
+  });
+
   it("a FAILING helm template is a hard error, not a skip — a bundle that cannot render must not be committed", async () => {
     writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
     vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
@@ -1570,6 +1617,24 @@ describe("emit --cutover job (the in-cluster cutover Job's bundle)", () => {
       cdnEnabled: false,
       targetPlatforms: { [BUILD]: "linux/amd64" },
     });
+  });
+
+  it("carries the build's adapterVersion into the Job's mounted metadata too", async () => {
+    writeFixture({ nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
+    const metaPath = path.join(projectDir, ".k8s-adapter", "output", "build-metadata.json");
+    writeFileSync(
+      metaPath,
+      JSON.stringify({ ...JSON.parse(readFileSync(metaPath, "utf-8")), adapterVersion: "0.1.0" }),
+    );
+    await runEmit(jobOptions());
+    const mounted = JSON.parse(
+      chartTemplate("emit-metadata-configmap.yaml")
+        .split("emit-metadata.json: |-\n")[1]!
+        .split("\n{{- end }}")[0]!
+        .replace(/^ {4}/gm, ""),
+    );
+    expect(mounted.adapterVersion).toBe("0.1.0");
+    expect(bundleMetadata().adapterVersion).toBe("0.1.0");
   });
 
   it("pins values: cutover.mode job, activeBuildId at the NEW build, selectors at the previous", async () => {

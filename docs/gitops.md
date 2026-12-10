@@ -7,12 +7,16 @@
 ├── chart/               # the chart, verbatim, minus secret templates (--secrets external, default)
 ├── values/values.yaml   # digests pinned, registry/tag set, CIDRs from config,
 │                        #   activeBuildId pinned to the PREVIOUS build (cutover.mode: none)
-├── manifests/all.yaml   # local `helm template` output (skipped, with a note, when helm is absent)
+├── manifests/all.yaml   # local `helm template` output, for raw-YAML appliers (skipped, with a
+│                        #   note, when helm is absent or with --manifests skip)
 ├── secrets/             # --secrets sops only: the secret manifests, SOPS-encrypted (*.sops.yaml)
-├── emit-metadata.json   # buildId, previousBuildId, digests, cdnTag, pool topology, platforms
+├── emit-metadata.json   # adapterVersion, buildId, previousBuildId, digests, cdnTag, pool
+│                        #   topology, platforms
 ├── renovate.json5       # update-bot fence (copy source — see "Renovate and image automation")
 └── README.md            # cutover model + required Secret names/keys + update-bot fence
 ```
+
+A Helm-based reconciler (Flux `HelmRelease`, Argo CD Helm source) reads `chart/` + `values/` and never the pre-rendered `manifests/all.yaml`, which roughly doubles every bundle PR's diff. Pass `--manifests skip` to leave it out. `emit-metadata.json` records `adapterVersion`, the `@next-community/adapter-k8s` version that ran during `next build` (stamped into `build-metadata.json` by the adapter itself), so a committed bundle says which adapter produced it.
 
 When the config sets `imagePullSecrets` (private registries—see [configuration.md](./configuration.md#registry-pull-auth)), every pod spec in the bundle references those Secrets and the README lists them as an operator prerequisite: they must exist in the target namespace before the bundle is applied, delivered by your secrets flow—the bundle never carries them.
 

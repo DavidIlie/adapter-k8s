@@ -61,6 +61,8 @@ const VALUE_FLAGS = new Set([
   "cutover",
   // Digest-pinned image the in-cluster cutover Job pulls (`--cutover job`).
   "cutover-image",
+  // emit: render (default) or skip the pre-rendered manifests/all.yaml.
+  "manifests",
 ]);
 
 export function parseArgs(argv: string[]): {
@@ -221,6 +223,9 @@ Options:
                               after its gate battery passes (emit)
   --cutover-image <ref>    Digest-pinned image the cutover Job pulls (emit --cutover job).
                               Required; name@sha256:<64 hex>. :latest is refused.
+  --manifests <mode>       render (default): also write manifests/all.yaml (helm template)
+                              for raw-YAML appliers. skip: chart/ + values/ only, for
+                              Flux HelmRelease / Argo CD Helm consumers (emit)
   --dry-run                Show what would be done without executing
 
 Flags may be given as --flag value or --flag=value. Boolean flags (e.g. --dry-run)
@@ -375,6 +380,12 @@ async function main(): Promise<void> {
         if (cutoverImage !== undefined && cutover !== "job") {
           throw new Error(`Flag --cutover-image only applies with --cutover job`);
         }
+        const manifests = flags["manifests"] as string | undefined;
+        if (manifests !== undefined && manifests !== "render" && manifests !== "skip") {
+          throw new Error(
+            `Flag --manifests must be "render" or "skip" (got ${JSON.stringify(manifests)})`,
+          );
+        }
         await runEmit({
           projectDir,
           releaseName,
@@ -391,6 +402,7 @@ async function main(): Promise<void> {
           ...(sopsConfig !== undefined ? { sopsConfig } : {}),
           ...(cutover !== undefined ? { cutover } : {}),
           ...(cutoverImage !== undefined ? { cutoverImage } : {}),
+          ...(manifests !== undefined ? { manifests } : {}),
         });
         break;
       }
