@@ -565,7 +565,12 @@ export interface RoutingManifest {
   trustForwardedHost?: true;
   middleware: {
     filePath: string;
-    runtime?: string;
+    runtime?: "nodejs" | "edge" | "go";
+    /**
+     * `runtime: "go"` only: the compiled `proxy.go` executable, relative to the app directory
+     * inside the container. Both tiers spawn it instead of importing `filePath`.
+     */
+    executablePath?: string;
     /** Compiled `config.matcher` — middleware only runs on matching requests. */
     matchers?: MiddlewareMatcher[];
   } | null;

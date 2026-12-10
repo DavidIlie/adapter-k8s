@@ -6,6 +6,7 @@ import {
   invokeNodeMiddleware,
 } from "../next-runtime/middleware-entrypoint.js";
 import { resolveNextDistDir } from "../next-runtime/dist-dir.js";
+import { enforceGoProxyTerminalResult, type GoProxyInvoker } from "../next-runtime/go-proxy.js";
 import {
   applyRewriteSignalHeaders,
   buildQueryString,
@@ -82,6 +83,11 @@ export type ResolveResult =
 export interface LocalResolverOptions {
   /** Optional route-resolver override for unit tests; defaults to `@next/routing`'s `resolveRoutes`. */
   resolveRoutes?: typeof resolveRoutes;
+  /**
+   * Runner for a `proxy.go` build (`manifest.middleware.runtime === "go"`). Without it such a
+   * manifest resolves every request to 500.
+   */
+  goProxy?: GoProxyInvoker;
 }
 
 export function createLocalResolver(
@@ -106,6 +112,7 @@ export function createLocalResolver(
   const nextConfig = manifestNextConfig(manifest);
   const i18nLocales = (manifest.i18n as { locales?: string[] } | null | undefined)?.locales;
   const hasCallableMiddleware = hasCallableMiddlewareExport(middlewareModule);
+  const goProxy = manifest.middleware?.runtime === "go" ? opts?.goProxy : undefined;
   const resolveRoutesFn = opts?.resolveRoutes ?? resolveRoutes;
   const routingEngine: RoutingEngine = (params, extraPathnames) =>
     resolveRoutesFn(
@@ -132,7 +139,14 @@ export function createLocalResolver(
       // asserted identical in tests/routing-common.tier-parity.test.ts). The same-deployment
       // rewrite continuation below already propagated it via its result merge.
       inheritedMiddlewareRequestHeaders?: Headers | undefined,
+      // The request target as the client sent it (`req.url`), for a `proxy.go` build: the proxy
+      // normalizes the URL itself, once, so it must not be handed one this resolver prepared.
+      // Callers that only hold a parsed URL omit it and the proxy gets that URL's own
+      // serialization, which differs from the wire only by WHATWG parsing — a step the proxy's
+      // normalization starts with and repeats without effect.
+      rawRequestTarget?: string | undefined,
     ): Promise<ResolveResult> {
+      const goProxyTarget = rawRequestTarget ?? url.pathname + url.search;
       let middlewareResponse: Response | null = null;
       let middlewareRewriteStatus: number | undefined;
       // Captures the mutated request headers from responseToMiddlewareResult.
@@ -171,12 +185,19 @@ export function createLocalResolver(
       // A declared middleware policy without an executable implementation is a server error,
       // never an implicit `next()`. This resolver is the security fallback when ext_proc is
       // absent/fails, so failing open here would bypass the policy in both tiers.
-      if (manifest.middleware && !edgeMiddlewareRunner && !hasCallableMiddleware) {
+      // A `proxy.go` build is the same rule with a different implementation: the manifest's
+      // runtime alone selects the Go runner, so a missing one is never papered over by a module.
+      if (
+        manifest.middleware &&
+        (manifest.middleware.runtime === "go"
+          ? !goProxy
+          : !edgeMiddlewareRunner && !hasCallableMiddleware)
+      ) {
         return { kind: "error", status: 500 };
       }
 
       const invokeMiddleware: Parameters<typeof resolveRoutes>[0]["invokeMiddleware"] =
-        middlewareModule || edgeMiddlewareRunner
+        goProxy || middlewareModule || edgeMiddlewareRunner
           ? async (ctx) => {
               // Edge sandbox invocation stays here because it is a different runtime. Node
               // shape discrimination and the measured load-bearing order live in the shared
@@ -203,8 +224,20 @@ export function createLocalResolver(
 
                 let response: Response | null = null;
 
-                // Path 0: Edge sandbox (for edge-compiled middleware)
-                if (edgeMiddlewareRunner) {
+                // `proxy.go`: a separate executable, and the only runner such a build has. It
+                // throws when it has no verdict (dead process, refused connection, timeout),
+                // which the catch below turns into a 500.
+                if (goProxy) {
+                  response = await goProxy.invoke({
+                    method,
+                    rawRequestTarget: goProxyTarget,
+                    headers: ctx.headers,
+                    host: ctx.url.host,
+                    proto: ctx.url.protocol.slice(0, -1),
+                    body: method !== "GET" && method !== "HEAD" ? ctx.requestBody : undefined,
+                  });
+                } else if (edgeMiddlewareRunner) {
+                  // Path 0: Edge sandbox (for edge-compiled middleware)
                   response = await edgeMiddlewareRunner({
                     url: ctx.url,
                     headers: ctx.headers,
@@ -249,7 +282,7 @@ export function createLocalResolver(
                     ctx.url,
                   );
                   middlewareRequestHeaders = reqHeaders;
-                  return mwResult;
+                  return goProxy ? enforceGoProxyTerminalResult(response, mwResult) : mwResult;
                 }
                 return {};
               } catch (err) {
@@ -309,6 +342,7 @@ export function createLocalResolver(
             0,
             !skippedForConfigRedirect,
             middlewareRequestHeaders ?? undefined,
+            rawRequestTarget,
           );
         }
         return {

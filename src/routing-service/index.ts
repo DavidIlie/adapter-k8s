@@ -15,6 +15,7 @@ import {
   registerInstrumentationHook,
 } from "../next-runtime/instrumentation.js";
 import { resolveNextDistDir } from "../next-runtime/dist-dir.js";
+import { startGoProxyForManifest, type GoProxyProcess } from "../next-runtime/go-proxy.js";
 import { createRequestHandler } from "./handler.js";
 import {
   createRoutingServer,
@@ -230,6 +231,7 @@ async function main() {
   if (!buildId) throw new Error("NEXT_BUILD_ID environment variable is required");
 
   const port = parseInt(process.env.PORT ?? "8443", 10);
+  const healthPort = parseInt(process.env.HEALTH_PORT ?? "8081", 10);
   const configDir = process.env.CONFIG_DIR ?? "/config";
   // Fail-open by default (preserves historical behavior). Set ROUTING_FAIL_OPEN=false
   // to fail closed (respond 500) when the routing handler throws.
@@ -289,7 +291,19 @@ async function main() {
   // configured-but-missing middleware must fail closed, not warn-and-continue, for the
   // same reason: running ext_proc without the middleware it exists to enforce is a bypass.
   let middlewareModule = null;
-  if (manifest.middleware?.runtime === "edge") {
+  let goProxy: GoProxyProcess | undefined;
+  if (manifest.middleware?.runtime === "go") {
+    // `proxy.go` is a native executable, not a module: run it beside this process and call it
+    // per request. Same fail-closed rule as the missing-module case below — a missing,
+    // misplaced or non-starting executable stops the boot here, before the listener exists.
+    goProxy = await startGoProxyForManifest({
+      appDir: process.cwd(),
+      middleware: manifest.middleware,
+      label: "routing-service",
+      reservedPorts: [port, healthPort],
+    });
+    console.log("Go proxy process ready");
+  } else if (manifest.middleware?.runtime === "edge") {
     console.log(
       "Edge middleware will be evaluated by the pool sandbox; the routing service delegates " +
         "those requests without a trusted dispatch verdict",
@@ -334,7 +348,10 @@ async function main() {
   // Create handler and server. Mint the TLS identity first so createRoutingServer sees the
   // cert files (or their deliberate absence, after a generation failure) when it picks its
   // transport.
-  const handler = createRequestHandler(manifest, middlewareModule, { timeoutMs });
+  const handler = createRequestHandler(manifest, middlewareModule, {
+    timeoutMs,
+    ...(goProxy ? { goProxy } : {}),
+  });
   ensureTlsIdentity();
   const server = createRoutingServer({
     handler,
@@ -357,8 +374,14 @@ async function main() {
     ready = false;
     console.log(`Routing readiness withdrawn; serving callouts for ${drainDelayMs}ms before drain`);
   };
-  const healthPort = parseInt(process.env.HEALTH_PORT ?? "8081", 10);
-  const health = await startHealthServer(healthPort, () => ready, listenHost, beginDrain);
+  // A crashed Go proxy answers every covered request 500 until its replacement is up. Report
+  // not-ready for exactly that window so the load balancer prefers replicas that can evaluate.
+  const health = await startHealthServer(
+    healthPort,
+    () => ready && (goProxy === undefined || goProxy.isReady()),
+    listenHost,
+    beginDrain,
+  );
 
   // Graceful shutdown
   let shuttingDown = false;
@@ -373,6 +396,8 @@ async function main() {
       delayMs: Math.max(0, Math.ceil(drainDelayMs - (performance.now() - drainStarted!))),
     });
     await health.close().catch(() => {});
+    // After the listener: callouts admitted during the drain still need the proxy.
+    await goProxy?.stop();
     console.log("Routing service drain complete");
     process.exit(0);
   };

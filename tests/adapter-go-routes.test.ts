@@ -156,12 +156,25 @@ describe("route.go builds", () => {
     expect(existsSync(output("chart"))).toBe(false);
   });
 
-  it("refuses proxy.go even with Go routes enabled", async () => {
-    const ctx = seed(elf(0x3e), {
-      middleware: { id: "/_middleware", sourcePage: "/proxy", runtime: "go" },
+  it("refuses proxy.go by default and validates its target ELF when Go routes are enabled", async () => {
+    const proxyPath = path.join(projectDir, ".next", "server", "go-proxy-deadbeef");
+    mkdirSync(path.dirname(proxyPath), { recursive: true });
+    writeFileSync(proxyPath, machO, { mode: 0o755 });
+    const goProxyCtx = seed(elf(0x3e), {
+      middleware: {
+        id: "/_middleware",
+        pathname: "/_middleware",
+        sourcePage: "/proxy",
+        runtime: "go",
+        filePath: proxyPath,
+        assets: {},
+      },
     });
-    await expect(createK8sAdapter(goConfig).onBuildComplete!(ctx)).rejects.toThrow(
-      /will not deploy: proxy\.go \(middleware\)\. proxy\.go is not supported even with/,
+    await expect(createK8sAdapter(baseConfig).onBuildComplete!(goProxyCtx)).rejects.toThrow(
+      /proxy\.go \(middleware\)/,
+    );
+    await expect(createK8sAdapter(goConfig).onBuildComplete!(goProxyCtx)).rejects.toThrow(
+      /go-proxy-deadbeef cannot run in the linux\/amd64 pool image: it is a Mach-O executable/,
     );
     expect(existsSync(output("pools"))).toBe(false);
   });

@@ -38,5 +38,6 @@ fixtures/*/config/
 .image-stage-*/
 .image-admit-stage-*/
 .instr-stage-*/
+.go-proxy-pool-stage-*/
 .draft-stage-*/
 .package-test-*/

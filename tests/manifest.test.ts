@@ -106,6 +106,62 @@ describe("buildRoutingManifest", () => {
     });
   });
 
+  describe("middleware runtime", () => {
+    const build = (middleware: Record<string, unknown>) => {
+      const outputs = mockOutputs({
+        appPages: [mockAppPage({ pathname: "/" })],
+        middleware: { pathname: "/_middleware", ...middleware } as any,
+      });
+      const pools = new Map<string, PoolDefinition>([
+        ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
+      ]);
+      return buildRoutingManifest({
+        routing: mockRouting(),
+        outputs,
+        pools,
+        buildId: "b",
+        basePath: "",
+        i18n: null,
+        trailingSlash: false,
+        nextVersion: "16.5.1",
+        projectDir: "/app",
+      } as any).middleware;
+    };
+
+    it("records a proxy.go executable relative to the app directory, matchers intact", () => {
+      const middleware = build({
+        filePath: "/app/.next/server/go-proxy-def456",
+        runtime: "go",
+        config: { matchers: [{ source: "/admin", sourceRegex: "^\\/admin$" }] },
+      });
+      expect(middleware).toEqual({
+        filePath: ".next/server/go-proxy-def456",
+        runtime: "go",
+        executablePath: ".next/server/go-proxy-def456",
+        matchers: [{ regexp: "^\\/admin$", originalSource: "/admin" }],
+      });
+    });
+
+    it.each([
+      [undefined, "nodejs"],
+      ["nodejs", "nodejs"],
+      ["edge", "edge"],
+    ])("keeps runtime %s as %s without an executable path", (runtime, expected) => {
+      const middleware = build({
+        filePath: "/app/.next/server/middleware.js",
+        ...(runtime ? { runtime } : {}),
+      });
+      expect(middleware?.runtime).toBe(expected);
+      expect(middleware).not.toHaveProperty("executablePath");
+    });
+
+    it("stops the build on a runtime it does not recognize", () => {
+      expect(() => build({ filePath: "/app/.next/server/middleware.js", runtime: "wasm" })).toThrow(
+        /Unsupported middleware runtime "wasm"/,
+      );
+    });
+  });
+
   // REGRESSION: middleware config.matcher must be carried into the routing
   // manifest (build-time sourceRegex -> regexp) so the ext_proc edge can gate
   // middleware. Without it the routing service runs middleware on every path.

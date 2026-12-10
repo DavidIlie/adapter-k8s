@@ -1,4 +1,5 @@
 // src/next-runtime/go-outputs.ts
+import { chmod, stat } from "node:fs/promises";
 
 /**
  * Next 16.5 `experimental.goRoutes` (vercel/next.js#100130, #101464, backported in #102610).
@@ -20,15 +21,46 @@
  *   - `allowGoRoutes` (adapter config `experimental: { goRoutes: true }`): the pool supervises
  *     the shared executable as a child process and proxies `runtime: "go"` App Route outputs to
  *     it. Only `outputs.appRoutes` is admitted; a Go output of any other kind has no runtime.
- *   - `allowGoProxy`: `proxy.go` runs in the routing tier, which has no Go runtime yet. It stays
- *     refused even when Go routes are allowed, because ext_proc fails closed for an app with
- *     middleware and a proxy that cannot load would take every request down with it.
+ *   - `allowGoProxy` (enabled by `experimental: { goRoutes: true }`): both the ext_proc routing
+ *     tier and pool Phase 1 supervise the `proxy.go` executable as a child process
+ *     (`next-runtime/go-proxy.ts`).
  */
 export interface GoRuntimeOutputAllowances {
   /** Admit `runtime: "go"` App Route outputs (`route.go`). */
   allowGoRoutes?: boolean;
   /** Admit a `runtime: "go"` middleware output (`proxy.go`). */
   allowGoProxy?: boolean;
+}
+
+/** The `proxy.go` middleware output of a build, when it has one. */
+export function goProxyOutput(outputs: unknown): { filePath: string } | undefined {
+  const middleware = (outputs as { middleware?: { runtime?: unknown; filePath?: unknown } } | null)
+    ?.middleware;
+  if (middleware?.runtime !== "go") return undefined;
+  if (typeof middleware.filePath !== "string" || middleware.filePath === "") {
+    throw new Error(
+      "[adapter-k8s] The build's proxy.go output has no executable path; cannot stage it.",
+    );
+  }
+  return { filePath: middleware.filePath };
+}
+
+/**
+ * Make a staged copy of the Go proxy executable runnable by the image's unprivileged user.
+ * The copy keeps whatever mode the build host gave the source, and both tiers refuse to start
+ * on a file they cannot execute — so a restrictive umask would otherwise pass the build and
+ * fail every pod at boot. Throws when the copy is not there: staging records its failures for a
+ * later report, and a proxy that did not reach the image must stop the build at this step.
+ */
+export async function markStagedGoProxyExecutable(stagedPath: string): Promise<void> {
+  const info = await stat(stagedPath).catch(() => null);
+  if (!info?.isFile()) {
+    throw new Error(
+      `[adapter-k8s] The proxy.go executable was not staged at ${stagedPath}. Refusing to emit ` +
+        `an image without the proxy the build requires.`,
+    );
+  }
+  await chmod(stagedPath, 0o755);
 }
 
 interface GoOutputRef {
@@ -89,16 +121,15 @@ export function assertNoGoRuntimeOutputs(
   }
   if (refusedProxy) {
     reasons.push(
-      `proxy.go is not supported${allowGoRoutes ? " even with `experimental: { goRoutes: true }`" : ""}: ` +
-        `the routing tier cannot execute a Go proxy, and it fails closed for an app with ` +
-        `middleware, so every request would fail. Use proxy.ts / middleware.ts, or remove ` +
-        `proxy.go.`,
+      `proxy.go is off by default: enable \`experimental: { goRoutes: true }\` in the ` +
+        `adapter-k8s config on a Linux host matching the target platform, or use proxy.ts / ` +
+        `middleware.ts instead.`,
     );
   }
   if (refusedOther) {
     reasons.push(
-      `Only App Router route.go handlers (appRoutes) can run on the Go route runtime; the ` +
-        `other Go outputs listed have no runtime in adapter-k8s.`,
+      `Only App Router route.go handlers (appRoutes) and proxy.go (middleware) can run on the ` +
+        `Go runtime; the other Go outputs listed have no runtime in adapter-k8s.`,
     );
   }
   throw new Error(

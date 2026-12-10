@@ -284,6 +284,21 @@ function customRouteSources<T extends { sourceRegex: string }>(
 // N50 (review #33): distDir is passed in (ctx.distDir) rather than assuming `.next` —
 // with a custom distDir the anchor silently missed and every regeneration re-stamped
 // Date.now().
+/**
+ * The runtime that executes the middleware output. Next reports `nodejs`, `edge`, or — for a
+ * `proxy.go` under `experimental.goRoutes` — `go`. Each selects a different execution path at
+ * both tiers, so a value this adapter does not recognize stops the build instead of being
+ * imported as a Node module.
+ */
+function middlewareRuntime(middleware: unknown): "nodejs" | "edge" | "go" {
+  const runtime = (middleware as { runtime?: unknown }).runtime ?? "nodejs";
+  if (runtime === "nodejs" || runtime === "edge" || runtime === "go") return runtime;
+  throw new Error(
+    `[adapter-k8s] Unsupported middleware runtime ${JSON.stringify(runtime)}; expected ` +
+      `"nodejs", "edge" or "go".`,
+  );
+}
+
 function stableBuiltAt(distDir: string): string {
   const sourceDateEpoch = process.env.SOURCE_DATE_EPOCH;
   if (sourceDateEpoch && /^\d+$/.test(sourceDateEpoch)) {
@@ -761,7 +776,10 @@ export function buildRoutingManifest({
     middleware: outputs.middleware
       ? {
           filePath: runtimeFilePath(outputs.middleware.filePath),
-          runtime: (outputs.middleware as any).runtime ?? "nodejs",
+          runtime: middlewareRuntime(outputs.middleware),
+          ...(middlewareRuntime(outputs.middleware) === "go"
+            ? { executablePath: runtimeFilePath(outputs.middleware.filePath) }
+            : {}),
           matchers: (
             (outputs.middleware as { config?: { matchers?: MiddlewareMatcherBuild[] } }).config
               ?.matchers ?? []
