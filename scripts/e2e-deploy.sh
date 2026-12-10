@@ -30,7 +30,14 @@ echo "[adapter-k8s] Starting on an ephemeral loopback port..." >&2
 echo "[adapter-k8s] Pool server CJS at: ${POOL_SERVER_CJS_LOCAL}" >&2
 echo "[adapter-k8s] CONFIG_DIR=${CONFIG_DIR}" >&2
 ls config/ >&2
-node "${POOL_SERVER_CJS_LOCAL}" > .adapter-server.log 2>&1 &
+# Create the log before forking: the background subshell opens it asynchronously, and the
+# ready loop's `sed` under `set -euo pipefail` aborted the deploy (leaving the server
+# orphaned) whenever it won the race to read a file that did not exist yet.
+: > .adapter-server.log
+(
+  cd "$APP_PROJECT_DIR"
+  exec node "${POOL_SERVER_CJS_LOCAL}"
+) >> .adapter-server.log 2>&1 &
 SERVER_PID=$!
 echo $SERVER_PID > .adapter-server.pid
 echo "[adapter-k8s] Server PID: ${SERVER_PID}" >&2
@@ -52,7 +59,7 @@ for i in $(seq 1 60); do
     echo "=== Config dir ===" >&2
     ls -la config/ >&2 2>&1
     echo "=== .k8s-adapter/output ===" >&2
-    ls .k8s-adapter/output/ >&2 2>&1 || echo "(no output dir)" >&2
+    ls "$APP_OUTPUT_DIR/" >&2 2>&1 || echo "(no output dir)" >&2
     exit 1
   fi
   kill -0 "$(cat .adapter-server.pid)" 2>/dev/null || {
@@ -64,4 +71,11 @@ for i in $(seq 1 60); do
 done
 
 # --- 7. URL on stdout ---
-echo "http://127.0.0.1:${PORT}"
+# Report `localhost`, not `127.0.0.1`, even though the pool binds 127.0.0.1. Next's NextURL
+# rewrites any 127.x host to `localhost` when it builds `request.url`, so with a 127.0.0.1
+# deployment URL a test that sets a cookie and then follows a redirect built from `request.url`
+# (draft mode in adapter-rsc-query-leak) crosses origins and loses the cookie, and
+# actions-allowed-origins' `localhost:$PORT` safe origin never matches. A real deployment is
+# reached by hostname, so `localhost` is also the closer stand-in. Browsers and Node >=20
+# (autoSelectFamily) fall back from ::1 to 127.0.0.1.
+echo "http://localhost:${PORT}"

@@ -8,8 +8,15 @@ import {
 import { resolveNextDistDir } from "../next-runtime/dist-dir.js";
 import {
   applyRewriteSignalHeaders,
+  buildQueryString,
   computeRewriteInvocation,
   computeRewriteSignalHeaders,
+  errorDocumentStatus,
+  evaluateBeforeMiddlewarePhase,
+  filterInternalQuery,
+  isSameDeploymentRewrite,
+  resolveRoutesWithProvenance,
+  type RoutingEngine,
   getRscConfig,
   isRscRequest,
   lookupPool,
@@ -27,6 +34,8 @@ import {
 } from "../routing-common.js";
 
 type LoadedModule = Record<string, unknown>;
+
+const NOOP_INVOKE_MIDDLEWARE = async () => ({});
 
 export function hasCallableMiddlewareExport(module: LoadedModule | null | undefined): boolean {
   return hasCallableNodeMiddlewareEntrypoint(module);
@@ -52,7 +61,12 @@ export type ResolveResult =
     }
   | { kind: "redirect"; url: URL; status: number; resolvedHeaders?: Headers | undefined }
   | { kind: "error"; status: number }
-  | { kind: "middleware-response"; response: Response }
+  | {
+      kind: "middleware-response";
+      response: Response;
+      /** next.config `headers()` for this request; the middleware's own headers win. */
+      resolvedHeaders?: Headers | undefined;
+    }
   | {
       kind: "external-rewrite";
       url: URL;
@@ -64,6 +78,11 @@ export type ResolveResult =
       resolvedHeaders?: Headers | undefined;
       middlewareRequestHeaders?: Headers | undefined;
     };
+
+export interface LocalResolverOptions {
+  /** Optional route-resolver override for unit tests; defaults to `@next/routing`'s `resolveRoutes`. */
+  resolveRoutes?: typeof resolveRoutes;
+}
 
 export function createLocalResolver(
   manifest: RoutingManifest,
@@ -80,8 +99,21 @@ export function createLocalResolver(
   // Middleware `matcher` config (source regexp + has/missing) — middleware only
   // runs when the request matches. Absent → run always.
   middlewareMatchers?: MiddlewareMatcher[] | undefined,
+  opts?: LocalResolverOptions,
 ) {
   const runtimeDistDir = resolveNextDistDir(process.cwd(), manifest.distDir).absolute;
+  const rscConfig = getRscConfig(manifest);
+  const nextConfig = manifestNextConfig(manifest);
+  const i18nLocales = (manifest.i18n as { locales?: string[] } | null | undefined)?.locales;
+  const hasCallableMiddleware = hasCallableMiddlewareExport(middlewareModule);
+  const resolveRoutesFn = opts?.resolveRoutes ?? resolveRoutes;
+  const routingEngine: RoutingEngine = (params, extraPathnames) =>
+    resolveRoutesFn(
+      extraPathnames?.length
+        ? { ...params, pathnames: [...params.pathnames, ...extraPathnames] }
+        : params,
+    );
+
   return {
     async resolve(
       url: URL,
@@ -112,6 +144,12 @@ export function createLocalResolver(
       // bypass the auth, redirects, and rewrites it implements. Mirrors Next's
       // own behavior (thrown middleware → 500) and the ext_proc edge.
       let middlewareThrew = false;
+      // The before-Proxy phase (headers()/redirects()), evaluated only when middleware is about
+      // to run — see evaluateBeforeMiddlewarePhase for why @next/routing's own ordering is not
+      // enough. `skippedForConfigRedirect` keeps a retry from inheriting a verdict that was
+      // never produced: middleware did not run in this pass.
+      let beforeMiddlewareHeaders: Headers | undefined;
+      let skippedForConfigRedirect = false;
 
       // Shared request normalization (decode-400, slash-collapse 308, locale
       // prefixing) — one sequence with the ext_proc edge (routing-common.ts).
@@ -124,110 +162,120 @@ export function createLocalResolver(
       // the build-scoped /_next/data protocol; accepting it on an arbitrary
       // document URL makes middleware redirects lose Location.
       const routingHeaders = new Headers(headers);
-      if (prep.isDataRequest) routingHeaders.set("x-nextjs-data", "1");
-      else routingHeaders.delete("x-nextjs-data");
+      if (prep.isDataRequest) {
+        routingHeaders.set("x-nextjs-data", "1");
+      } else {
+        routingHeaders.delete("x-nextjs-data");
+      }
 
       // A declared middleware policy without an executable implementation is a server error,
       // never an implicit `next()`. This resolver is the security fallback when ext_proc is
       // absent/fails, so failing open here would bypass the policy in both tiers.
-      if (
-        manifest.middleware &&
-        !edgeMiddlewareRunner &&
-        !hasCallableMiddlewareExport(middlewareModule)
-      ) {
+      if (manifest.middleware && !edgeMiddlewareRunner && !hasCallableMiddleware) {
         return { kind: "error", status: 500 };
       }
 
-      const resolution = await resolveRoutes({
-        url,
-        buildId: manifest.buildId,
-        basePath: manifest.basePath,
-        requestBody,
-        headers: routingHeaders,
-        pathnames: manifest.pathnames,
-        i18n: (manifest.i18n as any) ?? undefined,
-        routes: manifest.routeGraph,
-        // invokeMiddleware MUST always be a function — resolveRoutes calls it
-        // unconditionally (no null guard). When no middleware exists, return empty result.
-        invokeMiddleware:
-          middlewareModule || edgeMiddlewareRunner
-            ? async (ctx) => {
-                // Edge sandbox invocation stays here because it is a different runtime. Node
-                // shape discrimination and the measured load-bearing order live in the shared
-                // next-runtime/middleware-entrypoint module used by both Node tiers.
+      const invokeMiddleware: Parameters<typeof resolveRoutes>[0]["invokeMiddleware"] =
+        middlewareModule || edgeMiddlewareRunner
+          ? async (ctx) => {
+              // Edge sandbox invocation stays here because it is a different runtime. Node
+              // shape discrimination and the measured load-bearing order live in the shared
+              // next-runtime/middleware-entrypoint module used by both Node tiers.
 
-                try {
-                  // A same-origin middleware rewrite continues route resolution internally. It
-                  // is still the same request and middleware has already produced its verdict;
-                  // invoking it again both violates Next's single-pass middleware contract and
-                  // attempts to consume the same POST body stream twice (`ReadableStream is
-                  // locked`). Config rewrites continue to resolve normally through @next/routing.
-                  if (middlewareAlreadyRan) return {};
-                  // Honor the middleware `matcher` config: skip middleware for
-                  // requests it doesn't match (has/missing conditions, source).
-                  if (!matchesMiddleware(middlewareMatchers, ctx.url, ctx.headers)) {
-                    return {};
-                  }
-
-                  let response: Response | null = null;
-
-                  // Path 0: Edge sandbox (for edge-compiled middleware)
-                  if (edgeMiddlewareRunner) {
-                    response = await edgeMiddlewareRunner({
-                      url: ctx.url,
-                      headers: ctx.headers,
-                      method,
-                      body: method !== "GET" && method !== "HEAD" ? ctx.requestBody : undefined,
-                    });
-                  }
-
-                  // Node middleware paths (only if no edge runner or edge didn't produce a response)
-                  if (!response && middlewareModule) {
-                    const invoked = await invokeNodeMiddleware(middlewareModule, {
-                      url: ctx.url,
-                      headers: ctx.headers,
-                      method,
-                      requestBody: ctx.requestBody,
-                      nextConfig: manifestNextConfig(manifest),
-                      distDir: runtimeDistDir,
-                      getCloneableBody: getCloneableBody ?? null,
-                      logBackgroundError(error) {
-                        console.error("[pool-server] middleware background work failed:", error);
-                      },
-                    });
-                    // The startup guard above normally makes this unreachable. Keep it explicit:
-                    // a declared policy never degrades into an implicit next().
-                    if (invoked.kind === "unsupported") {
-                      throw invoked.error;
-                    }
-                    if (invoked.kind === "invalid-result") {
-                      throw invoked.error;
-                    }
-                    response = invoked.response;
-                  } // end if (!response && middlewareModule)
-
-                  if (response) {
-                    middlewareResponse = response;
-                    if (response.headers.has("x-middleware-rewrite") && response.status !== 200)
-                      middlewareRewriteStatus = response.status;
-                    const reqHeaders = new Headers(ctx.headers);
-                    const mwResult = responseToMiddlewareResult(
-                      response.clone(),
-                      reqHeaders,
-                      ctx.url,
-                    );
-                    middlewareRequestHeaders = reqHeaders;
-                    return mwResult;
-                  }
+              try {
+                // A same-origin middleware rewrite continues route resolution internally. It
+                // is still the same request and middleware has already produced its verdict;
+                // invoking it again both violates Next's single-pass middleware contract and
+                // attempts to consume the same POST body stream twice (`ReadableStream is
+                // locked`). Config rewrites continue to resolve normally through @next/routing.
+                if (middlewareAlreadyRan) return {};
+                // Honor the middleware `matcher` config: skip middleware for
+                // requests it doesn't match (has/missing conditions, source).
+                if (!matchesMiddleware(middlewareMatchers, ctx.url, ctx.headers)) {
                   return {};
-                } catch (err) {
-                  console.error("[pool-server] Middleware execution failed:", err);
-                  middlewareThrew = true;
-                  return { bodySent: true };
                 }
+                const phase = await evaluateBeforeMiddlewarePhase(url, routingHeaders, manifest);
+                beforeMiddlewareHeaders = phase.resolvedHeaders;
+                if (phase.terminalRedirect) {
+                  skippedForConfigRedirect = true;
+                  return {};
+                }
+
+                let response: Response | null = null;
+
+                // Path 0: Edge sandbox (for edge-compiled middleware)
+                if (edgeMiddlewareRunner) {
+                  response = await edgeMiddlewareRunner({
+                    url: ctx.url,
+                    headers: ctx.headers,
+                    method,
+                    body: method !== "GET" && method !== "HEAD" ? ctx.requestBody : undefined,
+                  });
+                }
+
+                // Node middleware paths (only if no edge runner or edge didn't produce a response)
+                if (!response && middlewareModule) {
+                  const invoked = await invokeNodeMiddleware(middlewareModule, {
+                    url: ctx.url,
+                    headers: ctx.headers,
+                    method,
+                    requestBody: ctx.requestBody,
+                    nextConfig,
+                    distDir: runtimeDistDir,
+                    getCloneableBody: getCloneableBody ?? null,
+                    logBackgroundError(error) {
+                      console.error("[pool-server] middleware background work failed:", error);
+                    },
+                  });
+                  // The startup guard above normally makes this unreachable. Keep it explicit:
+                  // a declared policy never degrades into an implicit next().
+                  if (invoked.kind === "unsupported") {
+                    throw invoked.error;
+                  }
+                  if (invoked.kind === "invalid-result") {
+                    throw invoked.error;
+                  }
+                  response = invoked.response;
+                } // end if (!response && middlewareModule)
+
+                if (response) {
+                  middlewareResponse = response;
+                  if (response.headers.has("x-middleware-rewrite") && response.status !== 200)
+                    middlewareRewriteStatus = response.status;
+                  const reqHeaders = new Headers(ctx.headers);
+                  const mwResult = responseToMiddlewareResult(
+                    response.clone(),
+                    reqHeaders,
+                    ctx.url,
+                  );
+                  middlewareRequestHeaders = reqHeaders;
+                  return mwResult;
+                }
+                return {};
+              } catch (err) {
+                console.error("[pool-server] Middleware execution failed:", err);
+                middlewareThrew = true;
+                return { bodySent: true };
               }
-            : async () => ({}),
-      });
+            }
+          : NOOP_INVOKE_MIDDLEWARE;
+
+      const { result: resolution, provenance } = await resolveRoutesWithProvenance(
+        {
+          url,
+          buildId: manifest.buildId,
+          basePath: manifest.basePath,
+          requestBody,
+          headers: routingHeaders,
+          pathnames: manifest.pathnames,
+          i18n: (manifest.i18n as any) ?? undefined,
+          routes: manifest.routeGraph,
+          // invokeMiddleware MUST always be a function — resolveRoutes calls it
+          // unconditionally (no null guard). When no middleware exists, return empty result.
+          invokeMiddleware,
+        },
+        routingEngine,
+      );
 
       if (middlewareThrew) {
         return { kind: "error", status: 500 };
@@ -259,7 +307,7 @@ export function createLocalResolver(
             method,
             requestBody,
             0,
-            true,
+            !skippedForConfigRedirect,
             middlewareRequestHeaders ?? undefined,
           );
         }
@@ -271,9 +319,25 @@ export function createLocalResolver(
         };
       }
 
+      // Invariant 2 (fail closed): middleware was skipped because the before-Proxy
+      // phase (evaluateBeforeMiddlewarePhase) said a config redirect finishes this request — yet
+      // the main resolution ended in something else. The two evaluations disagree, and serving
+      // the route now would serve it without middleware. Answer 500 instead; never bypass.
+      if (skippedForConfigRedirect) {
+        console.error(
+          "[pool-server] before-Proxy phase reported a terminal config redirect the main " +
+            "resolution did not reach; refusing to serve the route without middleware (500)",
+        );
+        return { kind: "error", status: 500 };
+      }
+
       // 2. Middleware short-circuit
       if (resolution.middlewareResponded && middlewareResponse) {
-        return { kind: "middleware-response", response: middlewareResponse };
+        return {
+          kind: "middleware-response",
+          response: middlewareResponse,
+          resolvedHeaders: beforeMiddlewareHeaders,
+        };
       }
 
       // 3. External rewrite
@@ -295,6 +359,7 @@ export function createLocalResolver(
           if (rewritten.kind !== "route") return rewritten;
 
           const rewriteQuery = queryFromUrl(resolution.externalRewrite);
+          const continuationQuery = mergeInvocationQuery(rewriteQuery, rewritten.invocationQuery);
           const resolvedHeaders =
             mergeHeaders(resolution.resolvedHeaders ?? undefined, rewritten.resolvedHeaders) ??
             (prep.isDataRequest ? new Headers() : undefined);
@@ -304,6 +369,20 @@ export function createLocalResolver(
               pagesRewriteSignalPath(resolution.externalRewrite, manifest),
             );
           }
+          const isRscReq = isRscRequest(headers, rscConfig);
+          // Match computeRewriteInvocation: for RSC requests filter internal query keys (`_rsc`,
+          // `nxtP*`) before forming/comparing the fallback invokePath so same-origin loopback
+          // continuations (e.g. 127.0.0.1 → localhost) agree with direct same-origin rewrites.
+          const fallbackInvokePath = (() => {
+            const qs = isRscReq
+              ? buildQueryString(continuationQuery)
+              : resolution.externalRewrite.search;
+            const candidate = resolution.externalRewrite.pathname + qs;
+            const originalSearch = isRscReq
+              ? buildQueryString(filterInternalQuery(queryFromUrl(prep.originalUrl)))
+              : prep.originalUrl.search;
+            return candidate !== prep.originalUrl.pathname + originalSearch ? candidate : undefined;
+          })();
           return {
             ...rewritten,
             responseStatus: middlewareRewriteStatus ?? rewritten.responseStatus,
@@ -311,13 +390,12 @@ export function createLocalResolver(
             middlewareRequestHeaders:
               rewritten.middlewareRequestHeaders ?? middlewareRequestHeaders ?? undefined,
             // A data request must keep its public /_next/data URL so the Pages
-            // entrypoint emits JSON. Document requests use invocation metadata
+            // entrypoint emits JSON. Document and RSC requests use invocation metadata
             // to render the internal target while preserving req.url.
             invokePath: prep.isDataRequest
               ? undefined
-              : (rewritten.invokePath ??
-                resolution.externalRewrite.pathname + resolution.externalRewrite.search),
-            invocationQuery: mergeInvocationQuery(rewriteQuery, rewritten.invocationQuery),
+              : (rewritten.invokePath ?? fallbackInvokePath),
+            invocationQuery: continuationQuery,
           };
         }
         return {
@@ -335,7 +413,6 @@ export function createLocalResolver(
       // Both resolvedPathname and matchedPathname are checked with trailing slash variants
       // because the pool assignment keys may differ from what @next/routing returns
       // depending on the app's trailingSlash config.
-      const i18nLocales = (manifest.i18n as any)?.locales as string[] | undefined;
       const pool = lookupPool(
         manifest.poolAssignments,
         resolution.resolvedPathname,
@@ -367,7 +444,6 @@ export function createLocalResolver(
       // For RSC requests, resolve to the .rsc / segment-prefetch output variant so the handler
       // returns a flight payload instead of HTML. Shared with the ext_proc edge path
       // (routing-service/handler.ts) so both resolvers map RSC identically.
-      const rscConfig = getRscConfig(manifest);
       const finalMatchedPathname = resolveRscOutput(
         baseMatchedPathname,
         headers,
@@ -383,15 +459,12 @@ export function createLocalResolver(
       // non-rewrite behavior). Only set when it differs from the original
       // request so normal requests dispatch exactly as before.
       //
-      // A middleware/config rewrite is handled two ways depending on request
-      // kind. For a plain document request we override the handler URL
-      // (invokePath) so params/query render correctly. For an RSC request the
-      // routing already resolved the right handler+params (the flight renders
-      // correctly), but the client router needs the x-nextjs-rewritten-path /
-      // -query response headers to reconcile its URL state — without them
-      // router.query reflects the ORIGINAL request path. This is the core of
-      // "middleware rewrites work behind a CDN": the client-transition (flight)
-      // path must carry the rewrite signal, not just the direct render.
+      // A middleware/config rewrite reaches the handler via invocation metadata
+      // (invokePath / invocationQuery → requestMeta.resolvedPathname, params, query)
+      // while dispatch.ts keeps the loopback req.url as the public URL verbatim —
+      // matching `next start` for both document and RSC requests. On RSC requests we
+      // additionally emit x-nextjs-rewritten-path / -query response headers below so
+      // the client router reconciles its URL state and client-parsed params.
       // ONE derivation with the ext_proc edge, which transports the same two values over
       // x-invoke-path / x-invoke-query (routing-common.ts computeRewriteInvocation). The pool
       // used to carry a hand-mirrored copy of this block plus private copies of every helper
@@ -406,6 +479,7 @@ export function createLocalResolver(
         resolvedQuery: resolution.resolvedQuery,
         invocationTarget: resolution.invocationTarget,
         resolvedPathname: resolution.resolvedPathname,
+        provenance,
       });
 
       // Middleware/config rewrites must be signalled to the client on the
@@ -443,7 +517,12 @@ export function createLocalResolver(
         kind: "route",
         pool,
         matchedPathname: finalMatchedPathname,
-        responseStatus: middlewareRewriteStatus,
+        responseStatus:
+          middlewareRewriteStatus ??
+          errorDocumentStatus(baseMatchedPathname, manifest, {
+            isDataRequest: prep.isDataRequest,
+            isRscRequest: isRscReq,
+          }),
         routeMatches: sanitizeRouteMatches(resolution.routeMatches),
         resolvedHeaders,
         middlewareRequestHeaders: middlewareRequestHeaders ?? undefined,
@@ -489,19 +568,6 @@ function mergeHeaders(
   const merged = new Headers(first);
   for (const [key, value] of second ?? []) merged.set(key, value);
   return merged;
-}
-
-function isSameDeploymentRewrite(requestUrl: URL, rewriteUrl: URL): boolean {
-  if (requestUrl.origin === rewriteUrl.origin) return true;
-  const loopback = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
-  const effectivePort = (url: URL) =>
-    url.port || (url.protocol === "https:" ? "443" : url.protocol === "http:" ? "80" : "");
-  return (
-    requestUrl.protocol === rewriteUrl.protocol &&
-    effectivePort(requestUrl) === effectivePort(rewriteUrl) &&
-    loopback.has(requestUrl.hostname) &&
-    loopback.has(rewriteUrl.hostname)
-  );
 }
 
 export type LocalResolver = ReturnType<typeof createLocalResolver>;

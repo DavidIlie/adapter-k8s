@@ -25,6 +25,7 @@ import { describe, it, expect, vi } from "vitest";
 import {
   assertValidRoutingManifest,
   collapseSlashesRedirect,
+  errorDocumentStatus,
   fitsPoolHeaderBudget,
   grantsSharedCacheFreshness,
   headerBlockBytes,
@@ -44,11 +45,66 @@ import {
   prepareRequest,
   queryFromUrl,
   resolveOutputPathname,
+  restoreRepeatedRewriteQuery,
   rscParentCandidates,
   stripAddedLocale,
   stripBasePath,
+  substituteDestinationOnce,
   templateOutputCandidates,
+  withoutRewriteMarkerParams,
+  computeRewriteSignalHeaders,
+  rewriteMarkerKey,
 } from "../src/routing-common.js";
+
+// Contract audit G14: `nextInternalLocale` and `nxtI*` interception markers transport routing
+// state into Next's entrypoint, which strips them itself; the client-facing rewritten-query
+// signal must not carry them (`next start` never appends `nextInternalLocale` at all).
+describe("computeRewriteSignalHeaders — Next transport query keys", () => {
+  it("keeps nextInternalLocale and nxtI* out of x-nextjs-rewritten-query", () => {
+    expect(
+      computeRewriteSignalHeaders({
+        originalUrl: new URL("http://x/source"),
+        addedLocale: null,
+        isRscRequest: true,
+        invocationTarget: { pathname: "/target" },
+        invocationQuery: { q: "1", nextInternalLocale: "en", nxtIlocale: "en", nxtI: "kept" },
+      }),
+    ).toEqual({ rewrittenPath: "/target", rewrittenQuery: "q=1&nxtI=kept" });
+  });
+
+  it("emits no query signal when only transport keys differ", () => {
+    expect(
+      computeRewriteSignalHeaders({
+        originalUrl: new URL("http://x/source"),
+        addedLocale: null,
+        isRscRequest: true,
+        invocationTarget: { pathname: "/target" },
+        invocationQuery: { nextInternalLocale: "en" },
+      }),
+    ).toEqual({ rewrittenPath: "/target" });
+  });
+});
+
+// @next/routing 16.5 replaceDestination (vercel/next.js#98584), mirrored for the adapter's own
+// re-derivation of rewrite destinations (Next 16.5 e2e app-dir/adapter-route-navigation).
+describe("substituteDestinationOnce", () => {
+  it("reads $10 as the tenth capture, not $1 followed by 0", () => {
+    const match = "abcdefghijk".match(/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)/)!;
+    expect(substituteDestinationOnce("/$1/$10/$11", match)).toBe("/a/j/k");
+  });
+
+  it("never substitutes text a capture inserted", () => {
+    const match = "/cash$2/east".match(/^\/([^/]+)\/([^/]+)$/)!;
+    expect(substituteDestinationOnce("/t/$1/r/$2", match)).toBe("/t/cash$2/r/east");
+    const named = "/cash$region/east".match(/^\/(?<team>[^/]+)\/(?<region>[^/]+)$/)!;
+    expect(substituteDestinationOnce("/$team/$region", named)).toBe("/cash$region/east");
+  });
+
+  it("substitutes an unmatched optional group with an empty string", () => {
+    const match = "/order".match(/^\/order(?:\/(.+))?$/)!;
+    expect(substituteDestinationOnce("/api?path=$1", match)).toBe("/api?path=");
+  });
+});
 
 const I18N = { locales: ["en", "fr", "sv"], defaultLocale: "en" };
 
@@ -572,9 +628,9 @@ describe("prepareRequest / normalizeResolvedRedirect (shared orchestration)", ()
   });
 
   // N15: rule redirects from next.config `redirects()` compile to a ROUTE carrying a Location
-  // header and no destination. Upstream carries the REQUEST query onto such a target when the
-  // target has none (@next/routing >= 16.3 resolveRedirectLocationWithRequestQuery); we depend on
-  // 16.2.x, which does not, so routing-common mirrors it.
+  // header and no destination. `next start` MERGES the request query into such a target
+  // (prepareDestination: request query first, the destination's own keys win); @next/routing
+  // only appends it when the target has none, so routing-common restores the merge.
   //
   // Measured against `next start` (Next 16.3.0-canary.84, app-dir/rsc-query-routing fixture,
   // `redirects()` /redirect/source → /redirect/dest):
@@ -614,9 +670,20 @@ describe("prepareRequest / normalizeResolvedRedirect (shared orchestration)", ()
       );
     });
 
-    it("does NOT overwrite a target that already carries a query", () => {
+    // Next 16.5 e2e routing-server/router/docs-router-contract: `/preserve/temporary/:slug` →
+    // `/api/echo?slug=:slug` must keep `?original=preserved`.
+    it("merges the request query into a target that carries its own query", () => {
       expect(normalize("/redirect/source?foo=1", "/redirect/dest?keep=me")).toBe(
-        "/redirect/dest?keep=me",
+        "/redirect/dest?foo=1&keep=me",
+      );
+    });
+
+    it("lets the target's own value win for a key both carry, keeping request key order", () => {
+      expect(normalize("/redirect/source?keep=client&foo=1", "/redirect/dest?keep=me")).toBe(
+        "/redirect/dest?keep=me&foo=1",
+      );
+      expect(normalize("/redirect/source?a=1&a=2&b=3", "/redirect/dest?b=x&c=y")).toBe(
+        "/redirect/dest?a=1&a=2&b=x&c=y",
       );
     });
 
@@ -1116,5 +1183,164 @@ describe("isForwardableMiddlewareResponseHeader (next start resolve-routes parit
     ]) {
       expect(isForwardableMiddlewareResponseHeader(h)).toBe(true);
     }
+  });
+});
+
+// Next 16.5 e2e 404-page / 404-page-custom-error / 500-page: `next start` answers a direct visit
+// to the Pages error documents with their own status (base-server.ts is404Page), while the
+// adapter served the prerendered files as plain 200s.
+describe("errorDocumentStatus", () => {
+  const doc = { isDataRequest: false, isRscRequest: false };
+
+  it("maps the /404 and /500 outputs to their statuses", () => {
+    expect(errorDocumentStatus("/404", { basePath: "" }, doc)).toBe(404);
+    expect(errorDocumentStatus("/500", { basePath: "" }, doc)).toBe(500);
+  });
+
+  it("strips the basePath and a leading locale", () => {
+    const i18n = { locales: ["en", "nl-NL"], defaultLocale: "en" };
+    expect(errorDocumentStatus("/docs/404", { basePath: "/docs" }, doc)).toBe(404);
+    expect(errorDocumentStatus("/docs/nl-NL/500", { basePath: "/docs", i18n }, doc)).toBe(500);
+    expect(errorDocumentStatus("/en/404", { basePath: "", i18n }, doc)).toBe(404);
+  });
+
+  it("leaves every other output, and RSC requests, alone", () => {
+    expect(errorDocumentStatus("/", { basePath: "" }, doc)).toBeUndefined();
+    expect(errorDocumentStatus("/blog/404", { basePath: "" }, doc)).toBeUndefined();
+    // Not under the basePath: this is not the app's /404 page.
+    expect(errorDocumentStatus("/404", { basePath: "/docs" }, doc)).toBeUndefined();
+    expect(errorDocumentStatus("/docs404", { basePath: "/docs" }, doc)).toBeUndefined();
+    expect(
+      errorDocumentStatus("/404", { basePath: "" }, { isDataRequest: false, isRscRequest: true }),
+    ).toBeUndefined();
+  });
+
+  // Measured on `next start` 16.5.0 (/tmp/k8s-impl-scripts/next-probe3.log): data URLs for the
+  // error documents answer 404, except `500.json` in an app with middleware/Proxy, which keeps 500.
+  it("gives the error documents' data URLs next start's statuses", () => {
+    const data = { isDataRequest: true, isRscRequest: false };
+    const proxy = { basePath: "", middleware: { filePath: "proxy.js" } };
+    expect(errorDocumentStatus("/404", { basePath: "" }, data)).toBe(404);
+    expect(errorDocumentStatus("/500", { basePath: "" }, data)).toBe(404);
+    expect(errorDocumentStatus("/500", proxy, data)).toBe(500);
+    expect(errorDocumentStatus("/404", proxy, data)).toBe(404);
+    expect(errorDocumentStatus("/_next/data/b1/500.json", proxy, data)).toBe(500);
+    expect(errorDocumentStatus("/docs/_next/data/b1/404.json", { basePath: "/docs" }, data)).toBe(
+      404,
+    );
+  });
+});
+
+// restoreRepeatedRewriteQuery's guards and per-manifest plan. The values themselves are pinned
+// end to end against `next start` in tests/routing-phase-order.real-routing.test.ts, where the
+// provenance comes from the real @next/routing.
+describe("restoreRepeatedRewriteQuery — guards and plan", () => {
+  const graph = (fallback: Record<string, unknown>[]) =>
+    ({
+      beforeMiddleware: [],
+      beforeFiles: [],
+      afterFiles: [],
+      dynamicRoutes: [],
+      onMatch: [],
+      fallback,
+    }) as never;
+  const catchAll = "^\\/order(?:\\/((?:[^\\/]+?)(?:\\/(?:[^\\/]+?))*))?(?:\\/)?$";
+  const implicit = {
+    source: "/order/:path*",
+    sourceRegex: catchAll,
+    destination: "/api/echo?path=$1",
+    appendedArrayParams: ["path"],
+  };
+  const ran = { startPathname: "/order/a/b", startQuery: {}, applied: [0] };
+  const url = new URL("http://x/order/a/b");
+
+  it("rebuilds the value of a rewrite that ran", () => {
+    expect(restoreRepeatedRewriteQuery(url, graph([implicit]), { path: "a/b" }, ran)).toEqual({
+      path: ["a", "b"],
+    });
+  });
+
+  it("changes nothing without provenance (no rewrite is assumed to have run)", () => {
+    expect(restoreRepeatedRewriteQuery(url, graph([implicit]), { path: "a/b" })).toEqual({
+      path: "a/b",
+    });
+  });
+
+  it("changes nothing when the replay cannot reproduce the recorded match", () => {
+    expect(
+      restoreRepeatedRewriteQuery(
+        url,
+        graph([implicit]),
+        { path: "a/b" },
+        {
+          startPathname: "/elsewhere",
+          startQuery: {},
+          applied: [0],
+        },
+      ),
+    ).toEqual({ path: "a/b" });
+  });
+
+  it("never replaces a value middleware or the client changed", () => {
+    expect(restoreRepeatedRewriteQuery(url, graph([implicit]), { path: "other" }, ran)).toEqual({
+      path: "other",
+    });
+  });
+
+  it("keeps an untagged capture a string (explicit `?path=:path*`)", () => {
+    const { appendedArrayParams: _tag, ...explicit } = implicit;
+    expect(restoreRepeatedRewriteQuery(url, graph([explicit]), { path: "a/b" }, ran)).toEqual({
+      path: "a/b",
+    });
+  });
+
+  it("rebuilds its cached plan when a route bucket is replaced", () => {
+    const routes = graph([]) as { fallback: unknown[] };
+    expect(restoreRepeatedRewriteQuery(url, routes as never, { path: "a/b" }, ran)).toEqual({
+      path: "a/b",
+    });
+    routes.fallback = [implicit];
+    expect(restoreRepeatedRewriteQuery(url, routes as never, { path: "a/b" }, ran)).toEqual({
+      path: ["a", "b"],
+    });
+  });
+
+  it("does no work for a route graph without repairable rewrites", () => {
+    const query = { a: "1" };
+    const out = restoreRepeatedRewriteQuery(
+      new URL("http://x/x"),
+      graph([{ source: "/x", sourceRegex: "^\\/x$", destination: "/y" }]),
+      query,
+      { startPathname: "/x", startQuery: {}, applied: [0] },
+    );
+    expect(out).toEqual(query);
+    expect(out).not.toBe(query);
+  });
+});
+
+// The provenance markers must never reach a client Location, and removing them must not reparse
+// the URL: `/.//evil.example` normalizes to a `//evil.example` path, which a browser reads as
+// another host (automated security review of the marker change).
+describe("withoutRewriteMarkerParams", () => {
+  const marker = (index: number) => `${rewriteMarkerKey(index)}=1`;
+
+  it("drops only marker parameters and keeps every other byte", () => {
+    expect(withoutRewriteMarkerParams(`/a?x=1&${marker(0)}&y=%2F#h`)).toBe("/a?x=1&y=%2F#h");
+    expect(withoutRewriteMarkerParams(`/a?${marker(3)}`)).toBe("/a");
+    expect(withoutRewriteMarkerParams(`https://e.example/a?${marker(0)}&b=2`)).toBe(
+      "https://e.example/a?b=2",
+    );
+  });
+
+  it("never normalizes the path", () => {
+    expect(withoutRewriteMarkerParams(`/.//evil.example?${marker(0)}`)).toBe("/.//evil.example");
+    expect(withoutRewriteMarkerParams("/.//evil.example")).toBe("/.//evil.example");
+  });
+
+  // markers are per-process random, so a client parameter that merely looks like
+  // one (the old fixed `_nxtRw<n>` spelling) is ordinary query data, as `next start` treats it.
+  it("keeps a client parameter shaped like a marker", () => {
+    expect(withoutRewriteMarkerParams("/a?_nxtRw0=1&_nxtRw999=1")).toBe("/a?_nxtRw0=1&_nxtRw999=1");
+    expect(rewriteMarkerKey(0)).toMatch(/^_nxtRw[0-9a-f]{24}x0$/);
   });
 });

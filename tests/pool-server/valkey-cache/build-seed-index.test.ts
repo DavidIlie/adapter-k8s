@@ -144,6 +144,26 @@ describe("filesystem-mirror seeds (PPR shells, segments — sub-shell-generation
     expect(entry!.tags).toContain("_N_T_/layout");
   });
 
+  it("resolves a Next 16.5 route-cache key under server/, where the build wrote it", async () => {
+    // 16.5 IncrementalCache asks the handler for `/route-cache/<kind>/<sha256>/$<path>` and the
+    // build writes the prerender at `server/route-cache/...` (FileSystemCache.getFilePath roots
+    // these keys at serverDistDir). Joining them under server/app missed every seed.
+    writeManifest([]);
+    const key = "/route-cache/APP_PAGE/abc123/$/en/catalog/t1/items/b1";
+    stage(`.next/server${key}.html`, "<html>seeded</html>");
+    stage(`.next/server${key}.rsc`, "rsc-payload");
+    stage(`.next/server${key}.meta`, JSON.stringify({ status: 200, headers: {} }));
+    const lookup = createBuildSeedLookup({ appRoot });
+
+    const entry = await lookup(key, { kind: "APP_PAGE" });
+
+    expect(entry).not.toBeNull();
+    expect(String(entry!.value.html)).toContain("seeded");
+    expect(String(entry!.value.rscData)).toBe("rsc-payload");
+    // A plain pathname keeps the pre-16.5 server/app root.
+    expect(await lookup("/en/catalog/t1/items/b1", { kind: "APP_PAGE" })).toBeNull();
+  });
+
   it("collects segmentData from the .segments directory like the fs cache", async () => {
     // Filenames mirror a REAL build artifact (`<key>.segments/_tree.segment.rsc`,
     // nested `<key>.segments/<path>/__PAGE__.segment.rsc` — RSC_SEGMENT_SUFFIX is

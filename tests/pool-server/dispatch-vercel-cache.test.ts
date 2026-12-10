@@ -352,10 +352,12 @@ describe("x-vercel-cache iteration 7: platform response store for fully-keyed en
   // stored bytes on a seen key (on Vercel that replay lives in the edge cache, not the
   // lambda LRU — which the per-request x-invocation-id correctly scopes away). Partial keys
   // ('nothing'/partial regions) must keep re-rendering.
+  // Handlers below model MINIMAL renders of an SSG entry, which carry `x-next-cache-tags`
+  // (app-page-runtime sets it in minimal mode); only those are replayable.
   function storeDispatcher(bodyCounter: { n: number }, allowQuery: string[]) {
     const handler: NodeHandler = (_req, res) => {
       bodyCounter.n++;
-      res.writeHead(200, { "content-type": "text/html" });
+      res.writeHead(200, { "content-type": "text/html", "x-next-cache-tags": "_N_T_/layout" });
       res.end(`<p>render-${bodyCounter.n}</p>`);
     };
     return createDispatcher({
@@ -396,6 +398,135 @@ describe("x-vercel-cache iteration 7: platform response store for fully-keyed en
     expect(r2._headers["x-vercel-cache"]).toBe("HIT");
   });
 
+  it("keys concrete-prerender siblings by their own params when routing has no captures", async () => {
+    // Routing matches a concrete prerender (`/m/es/one`) statically, so routeMatches is null and
+    // only the handler template is dynamic. The key must still carry es/one, or every sibling
+    // collapses onto one fully-keyed slot (param-matching-routing: `/es/...` replayed `en`).
+    const counter = { n: 0 };
+    const handler: NodeHandler = (_req, res) => {
+      counter.n++;
+      res.writeHead(200, { "content-type": "text/html", "x-next-cache-tags": "_N_T_/layout" });
+      res.end(`<p>render-${counter.n}</p>`);
+    };
+    const d = createDispatcher({
+      handlerLoader: {
+        load: vi.fn().mockResolvedValue(handler),
+        has: vi.fn((p: string) => p === "/m/[lang]/[id]"),
+        get: vi.fn().mockReturnValue({ runtime: "nodejs", type: "APP_PAGE", filePath: "x.js" }),
+      } as any,
+      poolName: "ssr",
+      buildId: "test123",
+      staticAssets: [],
+      outputIds: ["/m/[lang]/[id]"],
+      pprCapableRoutes: {
+        "/m/[lang]/[id]": { rootParams: [], allowQuery: ["nxtPlang", "nxtPid"] },
+      },
+      emulatePlatformCache: true,
+    } as any);
+    const concrete = (pathname: string) =>
+      ({
+        kind: "route",
+        pool: "ssr",
+        matchedPathname: pathname,
+        routeMatches: null,
+        resolvedHeaders: undefined,
+      }) as any;
+    const en = mockRes();
+    await d.dispatch(mockReq("/m/en/one"), en, concrete("/m/en/one"));
+    const es = mockRes();
+    await d.dispatch(mockReq("/m/es/one"), es, concrete("/m/es/one"));
+    expect(en._body).toBe("<p>render-1</p>");
+    expect(es._body).toBe("<p>render-2</p>");
+    expect(es._headers["x-vercel-cache"]).not.toBe("HIT");
+    const enAgain = mockRes();
+    await d.dispatch(mockReq("/m/en/one"), enAgain, concrete("/m/en/one"));
+    expect(enAgain._body).toBe("<p>render-1</p>");
+    expect(counter.n).toBe(2);
+  });
+
+  it("never stores a tag-less response (Next's own cache answered it)", async () => {
+    // A non-minimal serve omits x-next-cache-tags and is already cached — and invalidated — by
+    // Next's incremental cache; a replayed copy could never be invalidated.
+    const counter = { n: 0 };
+    const handler: NodeHandler = (_req, res) => {
+      counter.n++;
+      res.writeHead(200, { "content-type": "text/html", "x-nextjs-cache": "HIT" });
+      res.end(`<p>render-${counter.n}</p>`);
+    };
+    const d = createDispatcher({
+      handlerLoader: {
+        load: vi.fn().mockResolvedValue(handler),
+        has: vi.fn((p: string) => p === "/m/[lang]/[id]"),
+        get: vi.fn().mockReturnValue({ runtime: "nodejs", type: "APP_PAGE", filePath: "x.js" }),
+      } as any,
+      poolName: "ssr",
+      buildId: "test123",
+      staticAssets: [],
+      pprCapableRoutes: {
+        "/m/[lang]/[id]": { rootParams: [], allowQuery: ["nxtPlang", "nxtPid"] },
+      },
+      emulatePlatformCache: true,
+    } as any);
+    for (let i = 0; i < 2; i++) {
+      await d.dispatch(mockReq("/m/en/one"), mockRes(), matchRes("en", "one"));
+    }
+    expect(counter.n).toBe(2);
+  });
+
+  it("drops a tag-invalidated stored entry and re-captures the next render", async () => {
+    // revalidatePath/revalidateTag must reach the harness platform store the way they reach
+    // the edge cache: by the entry's own x-next-cache-tags. Replaying forever kept build-era
+    // bytes after an on-demand revalidation (param-matching-routing revalidation cases).
+    const counter = { n: 0 };
+    const handler: NodeHandler = (_req, res) => {
+      counter.n++;
+      res.writeHead(200, {
+        "content-type": "text/html",
+        "x-next-cache-tags": "_N_T_/layout,_N_T_/m/en/one",
+      });
+      res.end(`<p>render-${counter.n}</p>`);
+    };
+    const invalidated = new Set<string>();
+    const isPlatformEntryInvalidated = vi.fn((tags: string[]) =>
+      tags.some((tag) => invalidated.has(tag)),
+    );
+    const d = createDispatcher({
+      handlerLoader: {
+        load: vi.fn().mockResolvedValue(handler),
+        has: vi.fn((p: string) => p === "/m/[lang]/[id]"),
+        get: vi.fn().mockReturnValue({ runtime: "nodejs", type: "APP_PAGE", filePath: "x.js" }),
+      } as any,
+      poolName: "ssr",
+      buildId: "test123",
+      staticAssets: [],
+      pprCapableRoutes: {
+        "/m/[lang]/[id]": { rootParams: [], allowQuery: ["nxtPlang", "nxtPid"] },
+      },
+      emulatePlatformCache: true,
+      isPlatformEntryInvalidated,
+    } as any);
+    const serve = async () => {
+      const r = mockRes();
+      await d.dispatch(mockReq("/m/en/one"), r, matchRes("en", "one"));
+      return r;
+    };
+    expect((await serve())._body).toBe("<p>render-1</p>");
+    const replay = await serve();
+    expect(replay._body).toBe("<p>render-1</p>");
+    expect(replay._headers["x-next-cache-tags"]).toBeUndefined();
+    expect(isPlatformEntryInvalidated).toHaveBeenCalledWith(
+      ["_N_T_/layout", "_N_T_/m/en/one"],
+      expect.any(Number),
+    );
+
+    invalidated.add("_N_T_/m/en/one");
+    expect((await serve())._body).toBe("<p>render-2</p>");
+    invalidated.clear();
+    // The fresh render was re-captured and now replays.
+    expect((await serve())._body).toBe("<p>render-2</p>");
+    expect(counter.n).toBe(2);
+  });
+
   it("keeps re-rendering when the key excludes a param (partial region)", async () => {
     const counter = { n: 0 };
     const d = storeDispatcher(counter, ["nxtPlang"]); // id excluded → entry not fully static
@@ -406,6 +537,70 @@ describe("x-vercel-cache iteration 7: platform response store for fully-keyed en
     expect(counter.n).toBe(2); // re-rendered
     expect(r2._headers["x-vercel-cache"]).toBe("HIT"); // sharing still visible via header
     expect(r2._body).toBe("<p>render-2</p>");
+  });
+});
+
+// the harness store replays stored bytes to anyone, so it takes the same
+// HTML-limited-bot decision as every other stored-HTML serve: a bot's render is never captured
+// as the entry later visitors get, and an entry marked `x-next-prelude-metadata: 0` is not
+// replayed to a bot.
+describe("x-vercel-cache iteration 7b: the response store and HTML-limited bots", () => {
+  function botAwareStore(counter: { n: number }) {
+    const handler: NodeHandler = (req, res) => {
+      counter.n++;
+      // A minimal render's own cache tags: what makes an entry replayable at all.
+      res.writeHead(200, {
+        "content-type": "text/html",
+        "x-next-prelude-metadata": "0",
+        "x-next-cache-tags": "_N_T_/m/[lang]/[id]",
+      });
+      res.end(`<p>render-${counter.n} for ${req.headers["user-agent"]}</p>`);
+    };
+    return createDispatcher({
+      handlerLoader: {
+        load: vi.fn().mockResolvedValue(handler),
+        has: vi.fn((p: string) => p === "/m/[lang]/[id]"),
+        get: vi.fn().mockReturnValue({ runtime: "nodejs", type: "APP_PAGE", filePath: "x.js" }),
+      } as any,
+      poolName: "ssr",
+      buildId: "test123",
+      staticAssets: [],
+      pprCapableRoutes: {
+        "/m/[lang]/[id]": { rootParams: [], allowQuery: ["nxtPlang", "nxtPid"] },
+      },
+      emulatePlatformCache: true,
+      isHtmlLimitedBot: (ua: string | undefined) => typeof ua === "string" && /bot/i.test(ua),
+    } as any);
+  }
+  const matchRes = () =>
+    ({
+      kind: "route",
+      pool: "ssr",
+      matchedPathname: "/m/[lang]/[id]",
+      routeMatches: { lang: "en", id: "one" },
+      resolvedHeaders: undefined,
+    }) as any;
+
+  it("never stores a bot's render for later visitors", async () => {
+    const counter = { n: 0 };
+    const d = botAwareStore(counter);
+    await d.dispatch(mockReq("/m/en/one", { "user-agent": "Discordbot" }), mockRes(), matchRes());
+    const browser = mockRes();
+    await d.dispatch(mockReq("/m/en/one", { "user-agent": "Mozilla" }), browser, matchRes());
+    expect(browser._body).toBe("<p>render-2 for Mozilla</p>");
+  });
+
+  it("does not replay a metadata-less stored entry to a bot", async () => {
+    const counter = { n: 0 };
+    const d = botAwareStore(counter);
+    await d.dispatch(mockReq("/m/en/one", { "user-agent": "Mozilla" }), mockRes(), matchRes());
+    const bot = mockRes();
+    await d.dispatch(mockReq("/m/en/one", { "user-agent": "Discordbot" }), bot, matchRes());
+    expect(bot._body).toBe("<p>render-2 for Discordbot</p>");
+    const browser = mockRes();
+    await d.dispatch(mockReq("/m/en/one", { "user-agent": "Mozilla" }), browser, matchRes());
+    expect(browser._body).toBe("<p>render-1 for Mozilla</p>");
+    expect(counter.n).toBe(2);
   });
 });
 
@@ -509,7 +704,11 @@ describe("platform response store is E2E-only (production must never byte-replay
   function dispatcherFor(counter: { n: number }, options: Record<string, unknown>) {
     const handler: NodeHandler = (_req, res) => {
       counter.n++;
-      res.writeHead(200, { "content-type": "text/html", "set-cookie": `sid=user-${counter.n}` });
+      res.writeHead(200, {
+        "content-type": "text/html",
+        "set-cookie": `sid=user-${counter.n}`,
+        "x-next-cache-tags": "_N_T_/layout",
+      });
       res.end(`<p>render-${counter.n}</p>`);
     };
     return createDispatcher({

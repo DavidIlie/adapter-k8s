@@ -1,13 +1,14 @@
 // src/pool-server/dispatch.ts
 import { handOffStaticAsset } from "./middle-cache.js";
 import { Agent, createServer, request as httpRequest } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { AsyncResource } from "node:async_hooks";
-import { createReadStream, readFileSync, existsSync, statSync } from "node:fs";
+import { readFileSync, existsSync, promises as fsPromises } from "node:fs";
 import { pipeline } from "node:stream";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { splitCookiesString } from "next/dist/server/web/utils.js";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import type { ResponseCacheOwner } from "next/dist/server/lib/route-cache-key.js";
 import type { HandlerLoader } from "./handler-loader.js";
 import type { ResolveResult } from "./resolve.js";
 import type { StaticAssetEntry } from "../types.js";
@@ -15,12 +16,15 @@ import {
   INTERNAL_EXECUTION_DEADLINE_HEADER,
   INTERNAL_DISPATCH_HEADERS,
   INTERNAL_DISPATCH_PROOF_HEADER,
+  INTERNAL_FORWARDED_HOST_HEADER,
   INTERNAL_SECRET_HEADER,
   PRERENDER_REVALIDATE_REQUEST_HEADERS,
   computeDispatchProof,
+  getRequestForwardedHostTrust,
   isForwardableMiddlewareResponseHeader,
   dispatchProofInputsFromRequest,
   encodeNodeOutgoingDispatchHeaders,
+  resolvePublicAuthority,
   timingSafeStringEqual,
   localeAlignedRouteParamPathname,
   queryFromUrl,
@@ -29,14 +33,18 @@ import {
   stripBasePath,
   templateOutputCandidates,
   trailingSlashVariants,
+  validatedForwardedProtocolValue,
+  validatedHostToken,
+  type PublicRequestAuthority,
   type RscConfig,
 } from "../routing-common.js";
 import { cdnCacheTag } from "../cdn-tags.js";
+import { STATIC_STREAM_THRESHOLD_BYTES, staticAssetEtagForFileAsync } from "./http-cache.js";
 import {
-  ifNoneMatchMatches,
-  STATIC_STREAM_THRESHOLD_BYTES,
-  staticAssetEtagForFileAsync,
-} from "./http-cache.js";
+  isByteRangeEligibleStaticAsset,
+  sendStaticFileResponse,
+  type SmallFileCache,
+} from "./static-file-index.js";
 // The pool-server bundle is esbuild-bundled, so cross-importing the emit-side sanitizer
 // is fine — and REQUIRED: this module previously carried a local copy that stripped
 // trailing hyphens BEFORE truncating to 63 chars, so a >63-char name with a hyphen at
@@ -45,6 +53,7 @@ import {
 import { sanitizeK8sName } from "../emit/templates/utils.js";
 import { decodeNextPathname } from "../next-runtime/pathname.js";
 import { createStaticAssetIndex, type StaticAssetIndex } from "./static-asset-index.js";
+import { runWithIncrementalCacheRequestContext } from "./valkey-cache/request-context.js";
 
 const NEXT_REQUEST_META = Symbol.for("NextInternalRequestMeta");
 const PRERENDER_DEPLOY_CACHE_CONTROL = "public, max-age=0, must-revalidate";
@@ -65,19 +74,14 @@ interface LocalHandlerLoopback {
 }
 
 let localHandlerLoopbackPromise: Promise<LocalHandlerLoopback> | undefined;
-// Bodyless reads cannot leave a partially-consumed request parser behind. Reuse their connection
-// to remove the remaining TCP handshake from ordinary page/RSC traffic, while mutation and PPR
-// resume invocations keep a private agent below. Bound idle sockets so burst concurrency cannot
-// turn into a permanent per-process fd floor.
-const localReadLoopbackAgent = new Agent({ keepAlive: true, maxFreeSockets: 64 });
 
 /**
  * One loopback listener per pool process. Generated Next entrypoints require real Node
- * IncomingMessage/ServerResponse objects, but allocating and closing a TCP listener for every
- * render adds measurable fixed latency. An opaque header selects the per-invocation closure; the
- * listener removes it before user code runs. Connections carrying a body remain invocation-scoped:
- * generated action entrypoints may attach parser state, and sharing one of those sockets across
- * renders broke Server Actions. Proven-bodyless GET/HEAD requests may use the bounded read agent.
+ * IncomingMessage/ServerResponse objects, so we keep a single process-level loopback HTTP
+ * listener and dispatch via an opaque per-invocation header (removed before user code runs).
+ * Each invocation owns a private http.Agent destroyed when the invocation settles, so sockets
+ * are never shared across requests (eliminating response-queue poisoning, handler timeout
+ * leaks, and socket-listener accumulation by construction).
  */
 function localHandlerLoopback(): Promise<LocalHandlerLoopback> {
   localHandlerLoopbackPromise ??= new Promise<LocalHandlerLoopback>((resolve, reject) => {
@@ -97,12 +101,6 @@ function localHandlerLoopback(): Promise<LocalHandlerLoopback> {
       // become pinned to that first request and leak into every later render in this process.
       invocation.asyncResource.runInAsyncScope(invocation.handler, undefined, req, res);
     });
-    // This listener and its clients live in the same process. Let the agents own idle
-    // connection lifetime: reads retain at most 64 free sockets; mutation/PPR agents are
-    // destroyed after their invocation. Node's default server idle timer raced reuse at
-    // six-second probe gaps during live cutovers, resetting requests before their handler
-    // ran (ECONNRESET -> 500). Removing that timer avoids the race without replaying handlers
-    // or imposing an inactivity timeout on legitimate response streams.
     server.keepAliveTimeout = 0;
     const startupError = (error: Error): void => {
       localHandlerLoopbackPromise = undefined;
@@ -170,6 +168,54 @@ export function classifyPprRequest({
     : "noncapturable-document";
 }
 
+export interface ExpiredPprSignalBypassInput {
+  method: string | undefined;
+  rsc: string | string[] | undefined;
+  routerPrefetch: string | string[] | undefined;
+  segmentPrefetch: string | string[] | undefined;
+  nextAction: string | string[] | undefined;
+  contentType: string | string[] | undefined;
+}
+
+/**
+ * Whether a request must NOT receive the incremental cache's `lastModified: -1` "expired, render
+ * fresh" signal for a hard-expired concrete PPR entry (it gets `null` instead).
+ *
+ * Dynamic-RSC navigations/runtime prefetches and Server Actions never take `app-page-runtime`'s
+ * `isFallback` template branch (`!isRSCRequest || isStaticPrefetchRequest`). Since Next 16.3.8
+ * (with cacheComponents), handing them an expired entry makes Next resume from that entry's
+ * postponed RDC and serve the purged data; `null` matches `next start`. Documents, bots, and
+ * static prefetches (`next-router-prefetch: 1`, matching `app-page-runtime.ts`'s
+ * `isStaticPrefetchRequest` definition) keep `-1` so they re-render the concrete page instead of
+ * the empty blocking template. A segment-prefetch header WITHOUT `next-router-prefetch: 1` is
+ * classified by Next as a dynamic RSC navigation, so it MUST bypass `-1`.
+ * Server Actions are POST-only, as Next requires: a GET carrying a forged `Next-Action` header is
+ * not an action (mirrors isPossibleServerActionRequest below, which takes a Node request rather
+ * than header fields).
+ */
+export function bypassesExpiredConcretePprSignal({
+  method,
+  rsc,
+  routerPrefetch,
+  segmentPrefetch,
+  nextAction,
+  contentType,
+}: ExpiredPprSignalBypassInput): boolean {
+  const type = Array.isArray(contentType) ? contentType[0] : contentType;
+  const isPossibleServerAction =
+    method?.toUpperCase() === "POST" &&
+    (typeof nextAction === "string" ||
+      type === "application/x-www-form-urlencoded" ||
+      type?.startsWith("multipart/form-data") === true);
+  // Match Next's `app-page-runtime.ts` (`isStaticPrefetchRequest`): static prefetches require
+  // `next-router-prefetch: 1` alone. A `next-router-segment-prefetch` header without it (e.g.
+  // matching no build file, or paired with `next-router-prefetch: 2`) is treated by Next as a
+  // dynamic RSC request and would otherwise resume from a refused entry's postponed RDC.
+  void segmentPrefetch;
+  const isStaticPrefetchRequest = routerPrefetch === "1";
+  return (rsc === "1" && !isStaticPrefetchRequest) || isPossibleServerAction;
+}
+
 export interface PprInvocationDecisionInput {
   routeKind: PprRouteKind;
   requestKind: PprRequestKind;
@@ -177,6 +223,11 @@ export interface PprInvocationDecisionInput {
   entrypointOwnsPprShell: boolean;
   partialPrefetching: boolean;
   platformFullyKeyed: boolean;
+  /** The build's cache key (`allowQuery`) leaves out some of the route's params. Next 16.5 does
+   * this for blocking (`fallback: null`) PPR entries whose params `generateStaticParams` can
+   * never supply: such a param "must be stripped from the request instead, which defers it to a
+   * per-request resume" (build/adapter/build-complete.ts). Absent on older manifests. */
+  deferredParams?: boolean;
   shellInjected: boolean;
   staleStoredEntry: boolean;
 }
@@ -197,6 +248,7 @@ export function decidePprInvocation({
   entrypointOwnsPprShell,
   partialPrefetching,
   platformFullyKeyed,
+  deferredParams = false,
   shellInjected,
   staleStoredEntry,
 }: PprInvocationDecisionInput): {
@@ -209,6 +261,16 @@ export function decidePprInvocation({
   const needsNextShellOwner = routeKind === "build-shell" || routeKind === "root-params";
   const forceNonMinimal =
     (routeKind === "runtime-capture" && !capturableDocument) ||
+    // A minimal render receives every routed param concretely, so a 16.5 blocking shell whose
+    // cache key strips never-prerenderable params rendered them INTO the page: one complete
+    // document per value, no shell to share (partial-fallback-shell-upgrade, cached-navigations
+    // required-fallback-params). The platform half of that contract — call the origin with
+    // `[param]` placeholders for the stripped params, cache the shell under the allowQuery key,
+    // resume per request — is exactly what the non-minimal entrypoint already does with its own
+    // incremental cache (`shellCacheKey` such as `/blocking/c/[two]`, app-page-runtime.ts
+    // "`next start` defers them in this branch"), and that cache is the shared Valkey handler in
+    // production, so the shell is shared across replicas and revalidatePath/Tag reach it.
+    (routeKind === "runtime-capture" && deferredParams) ||
     (partialPrefetching && sharedCache && routeKind === "runtime-capture" && platformFullyKeyed) ||
     (needsNextShellOwner &&
       (entrypointOwnsPprShell ||
@@ -225,6 +287,38 @@ export function decidePprInvocation({
         routeKind === "runtime-capture"),
     forceNonMinimal,
   };
+}
+
+/**
+ * Whether the page entry owning this `.rsc` build file has since been stored PARTIAL: Next's
+ * FileSystemCache rewrites `<key>.meta` (with postponed state) and `<key>.html` on
+ * regeneration but keeps no rscData for a postponed entry, so a build `.rsc` beside a postponed
+ * `.meta` is stale (FileSystemCache.get reads `.rsc` only when meta.postponed == null). Harness
+ * only — production regenerations live in Valkey, never in the image's files.
+ */
+function rscEntryIsPostponed(rscFilePath: string): boolean {
+  if (!rscFilePath.endsWith(".rsc")) return false;
+  try {
+    const meta = JSON.parse(
+      readFileSync(`${rscFilePath.slice(0, -".rsc".length)}.meta`, "utf8"),
+    ) as {
+      postponed?: unknown;
+    };
+    return typeof meta.postponed === "string";
+  } catch {
+    return false;
+  }
+}
+
+/** Next's getServerActionRequestMetadata().isPossibleServerAction for a Node request. */
+function isPossibleServerActionRequest(req: IncomingMessage): boolean {
+  if (req.method?.toUpperCase() !== "POST") return false;
+  const contentType = req.headers["content-type"] ?? "";
+  return (
+    typeof req.headers["next-action"] === "string" ||
+    contentType === "application/x-www-form-urlencoded" ||
+    contentType.startsWith("multipart/form-data")
+  );
 }
 
 // The request body buffered under Next's request-meta symbol (set by the action-body
@@ -248,12 +342,28 @@ function toNodeHeaders(req: IncomingMessage): Record<string, string | string[]> 
 // Server Action to another worker. The pool invokes entrypoints directly, so it must supply that
 // missing parity step itself. Node fetch replaces Host with __NEXT_PRIVATE_ORIGIN's loopback
 // authority on the worker hop; x-forwarded-host is the value Next's CSRF check deliberately keeps.
-// Missing-only matches upstream and preserves an ingress- or middleware-supplied public host.
-function preserveServerActionAuthority(req: IncomingMessage): void {
+//
+// Always derive the value through the shared forwarding-host trust boundary:
+//   • On requests that crossed `applyIncomingRequestTrustBoundary`, `x-forwarded-host` was already
+//     normalized at ingress (to `Host` on the fail-safe path, or to the verified/opted-in
+//     `x-forwarded-host`).
+//   • On direct dispatcher calls (unit tests), this enforces the exact same fail-closed default
+//     so an untrusted client `x-forwarded-host` cannot override `Host` and break Next's CSRF check.
+//   • If middleware explicitly authored `x-forwarded-host` via `NextResponse.next({ request: { headers } })`,
+//     preserve that middleware-authored header.
+function preserveServerActionAuthority(
+  req: IncomingMessage,
+  opts: { trustForwardedHost?: boolean; middlewareAuthoredForwardedHost?: boolean } = {},
+): void {
   if (req.headers["next-action"] === undefined) return;
-  if (req.headers["x-forwarded-host"] !== undefined) return;
-  if (typeof req.headers.host === "string" && req.headers.host.length > 0) {
-    req.headers["x-forwarded-host"] = req.headers.host;
+  if (opts.middlewareAuthoredForwardedHost && req.headers["x-forwarded-host"] !== undefined) {
+    return;
+  }
+  const { host } = requestPublicAuthority(req, opts);
+  if (host !== undefined) {
+    req.headers["x-forwarded-host"] = host;
+  } else {
+    delete req.headers["x-forwarded-host"];
   }
 }
 
@@ -282,115 +392,76 @@ function webHeadersToNodeHeaders(webHeaders: Headers): Record<string, string | s
   return headers;
 }
 
-// Client-supplied forwarding headers are only a hint. x-forwarded-host is honored solely when it
-// is a plain host[:port] token — anything else (URL syntax, whitespace, empty) falls back to the
-// Host header so a malformed value can neither throw during URL construction nor smuggle an
-// attacker-chosen origin into the relative-vs-absolute Location comparison below.
-const FORWARDED_HOST_RE = /^[a-zA-Z0-9.-]+(:[0-9]{1,5})?$/;
-
 // The client's real scheme as witnessed by x-forwarded-proto, or undefined when the header is
 // absent or carries anything other than one of the two real schemes (e.g. a spoofed
-// `javascript:`). Exported so websocket-upgrade.ts derives the handshake's same-origin authority
-// from the same witness this file uses — an https site behind the TLS-terminating load balancer
-// must compare a browser's `Origin: https://…` against `https://…`, not against the plain-http
-// scheme of the pool's own socket.
-//
-// S25. The LEFTMOST value wins, and pinning that down is the whole reason the parse is
-// centralized here. Both supported topologies OVERWRITE, so a single element is what actually
-// arrives and every reading of it is byte-identical; element order only decides what happens in a
-// topology that APPENDS, and there the leftmost element is the client-facing one:
-//   • RFC 7239 §4 — the standardized form of this field, and the equivalent MDN points at —
-//     orders its element list client-first, so the `proto` of the connection the client actually
-//     made is the FIRST element. De-facto `x-forwarded-proto` follows the `X-Forwarded-For`
-//     convention it was cloned from, which is client-first for the same reason: each proxy
-//     appends what it saw on the connection IT received. The hop that terminates TLS is the
-//     OUTERMOST one, so it contributes the LEFTMOST element, while an appending intermediary
-//     between it and this pool saw the already-decrypted plaintext leg and contributes the
-//     rightmost. "The last hop to write it" and "the trusted edge" are therefore opposite ends of
-//     an appended chain — reading the rightmost element derives `http` for an https site behind a
-//     TLS-terminating outer LB, which is a 403 on every browser `wss://` handshake against the
-//     app's own origin (webSocketRequestAuthority), an `http://` initURL, and a same-origin
-//     middleware redirect emitted absolute with the wrong scheme.
-//   • Leftmost is also what the ecosystem reads and what operators configure against: Express's
-//     `req.protocol` takes the substring before the first comma.
-//
-// What a leftmost read gives up is a client PREPENDING an element of its own in an appending
-// topology (client sends `https`, a hop appends `http`, leftmost → https). That buys an attacker
-// nothing reachable. The value is load-bearing only for this request's own derived scheme, and
-// the single security decision it feeds — websocket-upgrade.ts's same-origin `Origin` check —
-// exists to stop a hostile WEB PAGE, which cannot put a request header on a WebSocket handshake
-// at all (the browser WebSocket API admits no custom headers) and cannot get one past CORS
-// preflight elsewhere. A non-browser client is not constrained by `Origin` in the first place, so
-// moving the scheme gains it nothing either. An unreachable spoof does not justify a permanent
-// 403 for a legitimate topology, so the fail-safe direction here is the ecosystem's ordering.
-//
-// Both EMITTED topologies overwrite, which is why any of this is only a requirement on
-// operator-supplied ingress (docs/targets.md):
-//   • Generic provider (Envoy Gateway / the emitted Envoy in front of the pool): Envoy's HCM
-//     documents that downstream `x-forwarded-proto` headers are trusted only when
-//     `xff_num_trusted_hops` is non-zero, and that when it is zero the downstream
-//     `x-forwarded-proto` and `:scheme` are SET from whether the downstream connection is TLS.
-//     Nothing the adapter emits configures that knob (see client-traffic-policy.ts: the only
-//     ClientTrafficPolicy knob emitted is escapedSlashesAction) and integration/envoy.yaml sets
-//     no XFF knob either, so the zero default applies and Envoy overwrites with a single value.
-//   • GKE / GXLB: the load-balancer header documentation is explicit that X-Forwarded-For is
-//     appended to and specifies X-Forwarded-Proto as a single `[http | https]` value, but it does
-//     NOT state overwrite-vs-append for it. That is the same gap routing-common.ts's
-//     PROOF_COVERED_CONTEXT_HEADERS operational note already records for this header.
-//
-// A garbage leftmost element yields undefined rather than falling further right: junk in the
-// client-facing position means there is no witness, and an https site must not be derived from a
-// hop that only ever saw the plaintext leg. Empty elements are skipped (no hop writes an empty
-// scheme). Comparison is case-insensitive because URI schemes are (RFC 3986 §3.1) and treating
-// `HTTPS` as unknown silently downgrades the derived scheme; it grants nothing extra, since a
-// client that can write `HTTPS` can write `https`. The proof binds the RAW wire bytes
-// (routing-common.ts), so none of this parsing is part of the covered value.
-//
-// One asymmetry no reading here can fix, which docs/targets.md states as the operator
-// requirement instead: Next's own base-server derives `isHttps` from
-// `xForwardedProto === "https"` — an EXACT single value (node_modules/next/dist/server/
-// base-server.js) — so on ANY comma-joined chain Next itself reads http regardless of which
-// element this picks. A multi-valued chain is a misconfigured ingress for the whole app, not
-// just for this witness.
+// `javascript:`). Delegates to the shared S25 parser in routing-common.ts so both tiers and
+// every pool consumer (HTTP routing, initURL, middleware redirects, WebSocket same-origin) read
+// the exact same witness.
 export function validatedForwardedProtocol(req: IncomingMessage): "http" | "https" | undefined {
-  const forwardedProto = req.headers["x-forwarded-proto"];
-  // Repeated header instances are semantically one comma-joined list (RFC 9110 §5.3). Node
-  // already joins them for this field; joining an array shape too keeps both identical.
-  const chain = Array.isArray(forwardedProto) ? forwardedProto.join(",") : forwardedProto;
-  if (!chain) return undefined;
-  for (const element of chain.split(",")) {
-    const value = element.trim().toLowerCase();
-    if (!value) continue;
-    return value === "https" || value === "http" ? value : undefined;
+  return validatedForwardedProtocolValue(req.headers["x-forwarded-proto"]);
+}
+
+/**
+ * Derive the authoritative public `{ host, protocol }` for a request that reached this pool.
+ *
+ * Single shared derivation consumed by pool-server/index.ts (request URL), dispatch.ts
+ * (middlewareRedirectLocation, initURL, preserveServerActionAuthority), and
+ * websocket-upgrade.ts (same-origin Origin check and publicRequestUrl).
+ *
+ * When `req` crossed `applyIncomingRequestTrustBoundary`, the per-request trust verdict
+ * (`proofVerified || optInTrustForwardedHost`) governs whether `x-forwarded-host` may override
+ * `Host`; direct callers without the trust boundary fail closed unless `trustForwardedHost: true`
+ * is passed explicitly.
+ */
+export function requestPublicAuthority(
+  req: IncomingMessage,
+  opts?: { trustForwardedHost?: boolean | undefined },
+): PublicRequestAuthority {
+  const boundary = getRequestForwardedHostTrust(req);
+  const trustForwardedHost = boundary
+    ? boundary.trustedForwardedHost
+    : (opts?.trustForwardedHost ?? false);
+  const encrypted = Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+  return resolvePublicAuthority({
+    host: req.headers.host,
+    forwardedHost: req.headers["x-forwarded-host"],
+    forwardedProto: req.headers["x-forwarded-proto"],
+    fallbackScheme: encrypted ? "https" : undefined,
+    defaultProtocol: "http",
+    trustForwardedHost,
+  });
+}
+
+function requestPublicHostname(
+  req: IncomingMessage,
+  opts?: { trustForwardedHost?: boolean | undefined },
+): string {
+  const { host } = requestPublicAuthority(req, opts);
+  if (host) {
+    try {
+      return new URL(`http://${host}`).hostname;
+    } catch {
+      // Fall through to loopback default below.
+    }
   }
-  return undefined;
+  return "127.0.0.1";
 }
 
-// Effective public scheme of a request that reached this pool. TLS terminates at the load
-// balancer (GXLB) which stamps x-forwarded-proto, so the pool's own socket is always plain
-// http — the forwarded value is the only witness of the client's real scheme.
-function requestProtocol(req: IncomingMessage): "http" | "https" {
-  return validatedForwardedProtocol(req) ?? "http";
-}
-
-function middlewareRedirectLocation(req: IncomingMessage, target: URL): string {
-  const forwardedHost = req.headers["x-forwarded-host"];
-  const forwardedHostValue = Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost;
-  const host =
-    (forwardedHostValue && FORWARDED_HOST_RE.test(forwardedHostValue)
-      ? forwardedHostValue
-      : undefined) ??
-    req.headers.host ??
-    "localhost";
-  const protocol = requestProtocol(req);
+function middlewareRedirectLocation(
+  req: IncomingMessage,
+  target: URL,
+  trustForwardedHost?: boolean,
+): string {
+  const authority = requestPublicAuthority(req, { trustForwardedHost });
+  const host = authority.host ?? "localhost";
+  const protocol = authority.protocol ?? "http";
   try {
     const requestOrigin = new URL(`${protocol}://${host}`).origin;
     return target.origin === requestOrigin
       ? `${target.pathname}${target.search}${target.hash}`
       : target.toString();
   } catch {
-    // The port group above admits out-of-range ports (e.g. :99999), which the URL parser
-    // rejects. A bad forwarded value must never turn a middleware redirect into a 500 —
+    // A bad forwarded value must never turn a middleware redirect into a 500 —
     // the absolute target is always a valid Location.
     return target.toString();
   }
@@ -731,6 +802,15 @@ export function mergeResponseHeaders(
 // next.config headers() and explicit middleware response headers are the final
 // public response policy in Next's router-server — adapter defaults (including
 // static/public cache-control) must not silently win over that app-owned value.
+// `Link` is COMBINED instead (APPENDABLE_RESOLVED_HEADERS): `next start` sets the routing
+// value on the response first and React then APPENDS its preload hints (app-render's
+// onHeaders → appendHeader), so both reach the client. Replacing dropped next/font's
+// `rel=preload` whenever middleware set its own `Link` (Next 16.5 e2e
+// app-dir/proxy-link-header-cache-revalidation). `Vary` is a token UNION for the same reason:
+// base-server APPENDS its RSC negotiation tokens to whatever Vary the response already has
+// (base-server.ts setVaryHeader → appendHeader), so a middleware `Vary: Accept-Language` must
+// not strip `rsc, next-router-state-tree, …` — without them a shared cache may answer a document
+// request with a flight payload or the reverse.
 // Name comparison is case-insensitive (Node and Web Headers normalize differently).
 export function mergeResolvedHeadersIntoHeadersArg(
   resolvedHeaders: Headers,
@@ -756,6 +836,19 @@ export function mergeResolvedHeadersIntoHeadersArg(
     }
     for (const [key, value] of resolvedHeaders.entries()) {
       if (key.toLowerCase() === "set-cookie") continue;
+      if (APPENDABLE_RESOLVED_HEADERS.has(key.toLowerCase())) {
+        const handlerValues = pairs
+          .filter(([name]) => name.toLowerCase() === key.toLowerCase())
+          .flatMap(([, existing]) => (Array.isArray(existing) ? existing : [existing]))
+          .map(String);
+        for (let i = pairs.length - 1; i >= 0; i--) {
+          if (pairs[i]![0].toLowerCase() === key.toLowerCase()) pairs.splice(i, 1);
+        }
+        for (const combined of combineResolvedHeader(key, value, handlerValues)) {
+          pairs.push([key, combined]);
+        }
+        continue;
+      }
       for (let i = pairs.length - 1; i >= 0; i--) {
         if (pairs[i]![0].toLowerCase() === key.toLowerCase()) pairs.splice(i, 1);
       }
@@ -770,10 +863,18 @@ export function mergeResolvedHeadersIntoHeadersArg(
     const handlerHeaders = headersArg as Record<string, string | string[]>;
     for (const [key, value] of resolvedHeaders.entries()) {
       if (key.toLowerCase() === "set-cookie") continue;
+      const handlerValues: string[] = [];
       for (const existingKey of Object.keys(handlerHeaders)) {
         if (existingKey.toLowerCase() === key.toLowerCase()) {
+          const existing = handlerHeaders[existingKey];
+          handlerValues.push(...(Array.isArray(existing) ? existing : [String(existing)]));
           delete handlerHeaders[existingKey];
         }
+      }
+      if (APPENDABLE_RESOLVED_HEADERS.has(key.toLowerCase())) {
+        const combined = combineResolvedHeader(key, value, handlerValues);
+        handlerHeaders[key] = combined.length === 1 ? combined[0]! : combined;
+        continue;
       }
       handlerHeaders[key] = value;
     }
@@ -794,6 +895,37 @@ export function mergeResolvedHeadersIntoHeadersArg(
   }
 
   return headersArg;
+}
+
+/** Response headers the routing verdict extends rather than replaces (see the merge above). */
+const APPENDABLE_RESOLVED_HEADERS = new Set(["link", "vary"]);
+
+/**
+ * `Link`: the routing value first, then each handler value it does not already carry, so a
+ * revalidated render cannot repeat the routing tier's links. `Vary`: one value, the
+ * case-insensitive union of both token lists in first-seen order; `*` already varies on
+ * everything, so it stands alone.
+ */
+function combineResolvedHeader(
+  name: string,
+  resolvedValue: string,
+  handlerValues: string[],
+): string[] {
+  if (name.toLowerCase() === "vary") {
+    const tokens = new Map<string, string>();
+    for (const list of [resolvedValue, ...handlerValues]) {
+      for (const raw of list.split(",")) {
+        const token = raw.trim();
+        if (token && !tokens.has(token.toLowerCase())) tokens.set(token.toLowerCase(), token);
+      }
+    }
+    return [tokens.has("*") ? "*" : [...tokens.values()].join(", ")];
+  }
+  const out = [resolvedValue];
+  for (const value of handlerValues) {
+    if (value && !out.includes(value)) out.push(value);
+  }
+  return out;
 }
 
 const WEBSOCKET_FALLBACK_REPLACED_HEADERS = new Set([
@@ -917,6 +1049,7 @@ export function applyMiddlewareRequestHeaders(
 ): void {
   if (!middlewareRequestHeaders) return;
   const originalHost = req.headers.host;
+  const originalForwardedProto = req.headers["x-forwarded-proto"];
   const nextHeaders: IncomingMessage["headers"] = {};
   for (const [key, value] of middlewareRequestHeaders.entries()) {
     if (key === "x-middleware-set-cookie") {
@@ -943,6 +1076,14 @@ export function applyMiddlewareRequestHeaders(
     nextHeaders[key] = value;
   }
   if (!nextHeaders.host && originalHost) nextHeaders.host = originalHost;
+  // the pool's protocol witness must come solely
+  // from the LB's wire `x-forwarded-proto` header or its own socket — never from a value
+  // carried inside `x-mw-request-headers`, nor dropped when middleware overrides request headers.
+  if (originalForwardedProto !== undefined) {
+    nextHeaders["x-forwarded-proto"] = originalForwardedProto;
+  } else {
+    delete nextHeaders["x-forwarded-proto"];
+  }
   req.headers = nextHeaders;
 }
 
@@ -980,6 +1121,81 @@ export function installResolvedResponseHeaders(
 // fully-keyed platform entry can be replayed byte-identically on later serves. Patches the
 // live response object in place (per-request; same technique as the trust boundary wrapper).
 // An over-budget body abandons recording — the serve itself is never affected.
+/**
+ * Stored entry headers plus the RSC negotiation Vary, merged case-insensitively. Every App Router
+ * response the pool writes from a cache entry carries the same Vary as Next's own responses; the
+ * document and the flight data share one URL.
+ */
+function storedHeadersWithRscVary(
+  headers: Record<string, string> | undefined,
+  rscVary: string,
+): Record<string, string> {
+  const out = sanitizeStoredEntryHeaders(headers);
+  const varyTokens = new Set<string>();
+  for (const [name, headerValue] of Object.entries(out)) {
+    if (name.toLowerCase() !== "vary") continue;
+    delete out[name];
+    for (const token of String(headerValue).split(",")) {
+      if (token.trim()) varyTokens.add(token.trim().toLowerCase());
+    }
+  }
+  for (const token of rscVary.split(",")) {
+    if (token.trim()) varyTokens.add(token.trim().toLowerCase());
+  }
+  out.vary = [...varyTokens].join(", ");
+  return out;
+}
+
+export interface StaleResponse {
+  status: number;
+  headers: Record<string, string | string[]>;
+  body: Buffer;
+}
+
+/**
+ * Turn a retained incremental-cache value into the response the platform would serve when the
+ * entry's regeneration fails: the last good page, marked STALE, under the same deploy-facing
+ * cache policy as every prerender response (the CDN must revalidate, so the next request retries
+ * the regeneration). Only COMPLETE entries qualify: a postponed shell would need a resume, and a
+ * document entry without its flight data cannot answer an RSC request.
+ */
+export function staleResponseFromEntry(
+  value: unknown,
+  isRscRequest: boolean,
+  // The RSC negotiation Vary every App Router response carries. The document and the flight
+  // data share one URL, so without it a shared cache could hand one to the other.
+  rscVary: string,
+): StaleResponse | null {
+  const entry = value as
+    | {
+        kind?: string;
+        html?: unknown;
+        rscData?: unknown;
+        postponed?: unknown;
+        headers?: Record<string, string>;
+        status?: number;
+      }
+    | null
+    | undefined;
+  if (entry?.kind !== "APP_PAGE" || typeof entry.postponed === "string") return null;
+  const status = typeof entry.status === "number" && entry.status < 500 ? entry.status : 200;
+  const toBuffer = (data: unknown): Buffer | null =>
+    data == null ? null : Buffer.isBuffer(data) ? data : Buffer.from(String(data));
+  const body = toBuffer(isRscRequest ? entry.rscData : entry.html);
+  if (!body) return null;
+  return {
+    status,
+    headers: {
+      ...storedHeadersWithRscVary(entry.headers, rscVary),
+      "content-type": isRscRequest ? "text/x-component" : "text/html; charset=utf-8",
+      "cache-control": PRERENDER_DEPLOY_CACHE_CONTROL,
+      "x-nextjs-cache": "STALE",
+      "x-vercel-cache": "STALE",
+    },
+    body,
+  };
+}
+
 function captureResponseForStore(res: ServerResponse, maxBytes: number) {
   let status = 200;
   let total = 0;
@@ -1018,7 +1234,13 @@ function captureResponseForStore(res: ServerResponse, maxBytes: number) {
   };
   return {
     finish():
-      | { status: number; headers: Record<string, string | string[]>; body: Buffer }
+      | {
+          status: number;
+          headers: Record<string, string | string[]>;
+          body: Buffer;
+          tags: string[];
+          storedAt: number;
+        }
       | undefined {
       if (over) return undefined;
       const merged: Record<string, string | string[]> = {
@@ -1027,10 +1249,27 @@ function captureResponseForStore(res: ServerResponse, maxBytes: number) {
       };
       // The stored copy replays under its own verdict; drop the first serve's.
       delete merged["x-vercel-cache"];
-      return { status, headers: merged, body: Buffer.concat(chunks) };
+      const rawTags = (res as ServerResponse & { [ENTRY_CACHE_TAGS]?: string })[ENTRY_CACHE_TAGS];
+      return {
+        status,
+        headers: merged,
+        body: Buffer.concat(chunks),
+        tags: rawTags
+          ? rawTags
+              .split(",")
+              .map((tag) => tag.trim())
+              .filter(Boolean)
+          : [],
+        storedAt: Date.now(),
+      };
     },
   };
 }
+
+// writeInnerResponse strips `x-next-cache-tags` before the client sees the head, but the
+// harness platform store needs the entry's tags to honor revalidatePath/revalidateTag. Stashed
+// on the outer response under a private symbol, never serialized.
+const ENTRY_CACHE_TAGS = Symbol("adapter-k8s.entryCacheTags");
 
 async function writeInnerResponse(
   outerRes: ServerResponse,
@@ -1052,7 +1291,20 @@ async function writeInnerResponse(
   // Seen-key registry verdict — a repeat serve of a known platform cache key is HIT
   // regardless of how the bytes were produced.
   platformCacheSeen?: boolean,
+  // Stale-if-error: the last good response for this ISR entry, consulted only when the
+  // entrypoint answers 5xx (see staleOnErrorFor in createDispatcher).
+  staleOnError?: () => Promise<StaleResponse | null>,
 ): Promise<void> {
+  if (staleOnError && !prefix && !resumeSuffix && (innerRes.statusCode ?? 200) >= 500) {
+    const stale = await staleOnError().catch(() => null);
+    if (stale) {
+      // The failed render's own body is discarded; drain it so the loopback socket closes.
+      innerRes.resume();
+      outerRes.writeHead(stale.status, stale.headers);
+      outerRes.end(stale.body);
+      return;
+    }
+  }
   // A direct adapter entrypoint can produce either of two valid shapes from postponed state:
   // a resume tail (which needs the persisted shell prepended), or a complete HTML document (the
   // partial-fallback chain already replayed its prelude). Peek at the first chunk before committing
@@ -1064,9 +1316,10 @@ async function writeInnerResponse(
   // `next start` sends the head at +14 ms (so an EventSource/SSE consumer connects immediately
   // instead of hanging until the first event). Nothing else in this function needs the chunk:
   // `handlerRenderedDocument` is already gated on `!!prefix`.
-  const iterator = innerRes[Symbol.asyncIterator]();
+  let iterator: AsyncIterator<unknown> | undefined;
   let firstChunk: Buffer | undefined;
   if (prefix) {
+    iterator = innerRes[Symbol.asyncIterator]();
     const first = await iterator.next();
     firstChunk = first.done ? undefined : Buffer.from(first.value as Buffer);
   }
@@ -1078,6 +1331,29 @@ async function writeInnerResponse(
     );
   const effectivePrefix = handlerRenderedDocument ? undefined : prefix;
   const headers = mergeResponseHeaders(effectivePrefix?.headers, innerRes.headers);
+  // The loopback response's hop-by-hop fields describe the pool-internal invocation connection,
+  // not the client's — the same rule stripHopByHopHeaders applies at the proxy boundaries. Relayed,
+  // the loopback's `Connection: keep-alive` overrode a client's own `Connection: close` (Node
+  // honors an explicitly set Connection field), so the pool held that socket open and llhttp
+  // rejected the client's next request on it with a bare `400` ("data after Connection: close").
+  // It went unseen while the client's close was also forwarded to the loopback hop, which then
+  // answered close too; keeping the client's close off the shared read connection exposed it
+  // (every second router-act request in the Next e2e suites, which force `connection: close`).
+  // Node restates the client hop's own Connection and framing for the outer response.
+  //
+  // Two exceptions keep next start parity:
+  //  - RFC 9110 §15.5.22: a 426 must name the required protocol in `Upgrade` (the WebSocket
+  //    rejection path keeps it for the same reason, websocket-upgrade.ts).
+  //  - An app's own `Connection: close` (shedding/rebalancing keep-alive connections) is honoured,
+  //    as next start does. Only the `close` token is carried: on a bodyless read the loopback says
+  //    close only when the app did, and elsewhere it is the app's or the client's own request.
+  const requiredUpgrade = innerRes.statusCode === 426 ? headers["upgrade"] : undefined;
+  const innerConnection = headers["connection"];
+  const innerAsksClose =
+    typeof innerConnection === "string" && /(?:^|,)\s*close\s*(?:,|$)/i.test(innerConnection);
+  for (const name of HOP_BY_HOP_HEADERS) delete headers[name];
+  if (requiredUpgrade !== undefined) headers["upgrade"] = requiredUpgrade;
+  if (innerAsksClose) headers["connection"] = "close";
   // The same HTTP field must not be forwarded twice. On a shared-cache MISS, Next's generated
   // app-page template appends the freshly captured cache-entry headers onto a response whose
   // streaming render already set them (React's onHeaders `link` preload budget being the
@@ -1100,6 +1376,11 @@ async function writeInnerResponse(
   // Next uses this header to transport cache tags between its entrypoint and incremental cache.
   // It is internal bookkeeping, can expose route/tag structure, and `next start` removes it before
   // the public response. The adapter owns that server boundary, so never forward it to clients.
+  const entryCacheTags = headers["x-next-cache-tags"];
+  if (typeof entryCacheTags === "string") {
+    (outerRes as ServerResponse & { [ENTRY_CACHE_TAGS]?: string })[ENTRY_CACHE_TAGS] =
+      entryCacheTags;
+  }
   delete headers["x-next-cache-tags"];
   // Platform cache status (plans/prerender-matrix-catchup.md Phase 1). The pool IS the
   // platform in the deploy harness and in production, and upstream's prerender-matrix suite
@@ -1162,11 +1443,18 @@ async function writeInnerResponse(
   // on a real 16.5 Pages ISR draft render that reported `x-nextjs-cache: HIT`,
   // which the normalization below would otherwise have made `public` (CDN-storable). It wins over
   // every normalization branch. `outerRes.req` is the client request (Node sets it on every
-  // ServerResponse); the in-process revalidate loopback also verifies, harmlessly — its response
-  // never reaches a client or a cache.
-  const draftRender =
-    (outerRes as { req?: IncomingMessage }).req !== undefined &&
-    isVerifiedPreviewRequest((outerRes as { req: IncomingMessage }).req);
+  // ServerResponse). The in-process `res.revalidate()` loopback writes into Next's
+  // MockedResponse, whose `req` getter THROWS ("Method not implemented.") — reading it
+  // unguarded failed every on-demand revalidation with a 500 (partial-fallback-shell-upgrade,
+  // param-matching-routing). That response never reaches a client or a cache, so it is simply
+  // not a draft render.
+  let clientRequest: IncomingMessage | undefined;
+  try {
+    clientRequest = (outerRes as { req?: IncomingMessage }).req;
+  } catch {
+    clientRequest = undefined;
+  }
+  const draftRender = clientRequest !== undefined && isVerifiedPreviewRequest(clientRequest);
   if (draftRender) {
     headers["cache-control"] = DRAFT_MODE_CACHE_CONTROL;
     delete headers["cache-tag"];
@@ -1179,14 +1467,67 @@ async function writeInnerResponse(
     headers["cache-control"] = PRERENDER_DEPLOY_CACHE_CONTROL;
     delete headers["cache-tag"];
   }
-  outerRes.writeHead(forceStatus ?? effectivePrefix?.status ?? innerRes.statusCode ?? 200, headers);
+  const statusCode = forceStatus ?? effectivePrefix?.status ?? innerRes.statusCode ?? 200;
+  // Fast path for already-complete small responses (e.g. JSON API routes): when the entire
+  // loopback body arrived with the headers, drain it synchronously and send head + body in
+  // one writeHead/end pair — skipping flushHeaders() (which splits a 2nd TCP segment) and
+  // skipping Symbol.asyncIterator's extra event-loop turns, which otherwise expose cheap
+  // responses to head-of-line queuing behind synchronous CPU handlers on the same event loop.
+  let initialChunks: Buffer[] | undefined;
+  if (
+    !effectivePrefix &&
+    !resumeSuffix &&
+    !iterator &&
+    typeof innerRes.read === "function" &&
+    typeof innerRes.complete === "boolean"
+  ) {
+    // Node fires 'response' from llhttp's parserOnHeadersComplete, BEFORE parserOnBody and
+    // parserOnMessageComplete run in the SAME synchronous onread callback. Yield one microtask
+    // (zero I/O poll) so llhttp pushes the body and sets `innerRes.complete = true` synchronously
+    // (note: `readableEnded` flips only on a later nextTick after `'end'`, so `complete` is the
+    // synchronous EOF signal). Streaming responses stay incomplete and still flush immediately.
+    if (!innerRes.complete) await Promise.resolve();
+    const drained: Buffer[] = [];
+    let part: unknown;
+    while ((part = innerRes.read()) !== null) {
+      drained.push(Buffer.isBuffer(part) ? part : Buffer.from(part as Uint8Array | string));
+    }
+    if (innerRes.complete && innerRes.readableLength === 0) {
+      outerRes.writeHead(statusCode, headers);
+      if (drained.length === 0) {
+        outerRes.end();
+      } else if (drained.length === 1) {
+        outerRes.end(drained[0]);
+      } else {
+        outerRes.end(Buffer.concat(drained));
+      }
+      // Response is already on the wire. Let IncomingMessage emit 'end' (one nextTick) so
+      // http.Agent returns the keep-alive loopback socket to freeSockets before the next call.
+      if (!innerRes.readableEnded) {
+        await new Promise<void>((resolve) => {
+          innerRes.once("end", resolve);
+          innerRes.once("close", resolve);
+          innerRes.resume();
+        });
+      }
+      return;
+    }
+    if (drained.length > 0) initialChunks = drained;
+  }
+
+  outerRes.writeHead(statusCode, headers);
   // N36: writeHead alone does not put the head on the wire — Node holds the header bytes until
   // the first body write, so a stream whose first chunk is seconds away still had its head
   // withheld even after the peek was removed. In `next start` the app's own `res.flushHeaders()`
   // acts on the socket response directly; here the app flushed the LOOPBACK response, so the
-  // adapter has to carry that flush across the boundary. (No-op when a prefix body follows
-  // immediately below, and harmless for fixed-length responses beyond one extra small segment.)
-  if (typeof (outerRes as { flushHeaders?: unknown }).flushHeaders === "function") {
+  // adapter has to carry that flush across the boundary. Skip when a prefix or initial body
+  // chunk writes immediately below, so headers + first body travel in one segment.
+  if (
+    !effectivePrefix &&
+    !firstChunk &&
+    !initialChunks &&
+    typeof (outerRes as { flushHeaders?: unknown }).flushHeaders === "function"
+  ) {
     outerRes.flushHeaders();
   }
   if (effectivePrefix && !(await writeChunkSafely(outerRes, effectivePrefix.body))) {
@@ -1197,6 +1538,15 @@ async function writeInnerResponse(
     innerRes.destroy();
     return;
   }
+  if (initialChunks) {
+    for (const chunk of initialChunks) {
+      if (!(await writeChunkSafely(outerRes, chunk))) {
+        innerRes.destroy();
+        return;
+      }
+    }
+  }
+  iterator ??= innerRes[Symbol.asyncIterator]();
   for (;;) {
     const next = await iterator.next();
     if (next.done) break;
@@ -1267,6 +1617,7 @@ export async function invokeLocalHandlerOverHttp({
   matchedPathname,
   routeMatches,
   bufferedBody,
+  distDir,
   invocationPath,
   routeParamPathname,
   invocationQuery,
@@ -1287,6 +1638,8 @@ export async function invokeLocalHandlerOverHttp({
   capturePostponedState = false,
   buildFallbackBacked = false,
   platformCacheSeen,
+  staleOnError,
+  trustForwardedHost,
 }: {
   handler: HandlerLoader extends { load(outputId: string): Promise<infer T> } ? T : never;
   req: IncomingMessage;
@@ -1294,6 +1647,7 @@ export async function invokeLocalHandlerOverHttp({
   matchedPathname: string;
   routeMatches: Record<string, string> | null;
   bufferedBody: Buffer | undefined;
+  distDir?: string;
   /** Concrete internal rewrite target. The loopback request keeps the public URL; this target is
    * supplied through documented request metadata for route params/query resolution. */
   invocationPath?: string;
@@ -1334,6 +1688,8 @@ export async function invokeLocalHandlerOverHttp({
   render404?: Render404;
   /** Adapter-provided error renderer used when an entrypoint throws before sending a response. */
   renderError?: RenderError;
+  /** Opt in to trusting `x-forwarded-host` when invoked directly without the HTTP trust boundary. */
+  trustForwardedHost?: boolean;
   /** In-process on-demand revalidation, matching Next's documented requestMeta contract. */
   revalidate?: Revalidate;
   /** Pages i18n locale prefixes are protocol routing state, not dynamic page params. */
@@ -1357,6 +1713,8 @@ export async function invokeLocalHandlerOverHttp({
   buildFallbackBacked?: boolean;
   /** Seen-key registry verdict: this platform cache key was served before (→ HIT). */
   platformCacheSeen?: boolean;
+  /** Stale-if-error source for this request's ISR entry; see staleOnErrorFor. */
+  staleOnError?: (() => Promise<StaleResponse | null>) | undefined;
 }): Promise<void> {
   // Option D applies only to MINIMAL invocations: a non-minimal render is resumed inline by
   // Next itself (app-page.ts:2038), so capturing there would only risk a duplicate resume.
@@ -1391,25 +1749,17 @@ export async function invokeLocalHandlerOverHttp({
     };
     const invocationId = randomUUID();
     const invocationAsyncResource = new AsyncResource("adapter-k8s:local-handler");
-    const method = req.method?.toUpperCase() ?? "GET";
-    const bodylessRead =
-      (method === "GET" || method === "HEAD") &&
-      bufferedBody === undefined &&
-      req.headers["content-length"] === undefined &&
-      req.headers["transfer-encoding"] === undefined &&
-      req.headers["next-action"] === undefined &&
-      !captureActive;
-    // Generated action entrypoints can attach request-body state to a socket. A global agent here
-    // caused a successful multipart action to poison the following render and hang until timeout.
-    // Reuse is therefore limited to provably bodyless reads. PPR capture also stays private so its
-    // shell and POST resume share one connection without exposing that connection to another
-    // logical invocation.
-    const invocationAgent = bodylessRead ? localReadLoopbackAgent : new Agent({ keepAlive: true });
+    // Every invocation uses its own http.Agent (destroyed in unregister()), so loopback sockets
+    // are never shared across requests. Within a single invocation (e.g. PPR capture + resume),
+    // keep-alive stays active until the invocation completes.
+    const invocationAgent = new Agent({ keepAlive: true });
     const innerResponseClosures = new Set<Promise<void>>();
+    let invocationTimedOut = false;
+    let executionTimedOut = false;
     let finished = false;
     const unregister = (): void => {
       if (loopback.handlers.delete(invocationId)) invocationAsyncResource.emitDestroy();
-      if (!bodylessRead) invocationAgent.destroy();
+      invocationAgent.destroy();
     };
     const finishResolve = (): void => {
       if (finished) return;
@@ -1458,13 +1808,14 @@ export async function invokeLocalHandlerOverHttp({
               ((req as IncomingMessage & { [NEXT_REQUEST_META]?: { postponed?: string } })[
                 NEXT_REQUEST_META
               ] as { postponed?: string } | undefined) ?? {};
-            // The scheme must come from the validated x-forwarded-proto witness: TLS terminates
-            // at the load balancer, so hardcoding `http://` here made every absolute redirect a
-            // generated App Route entry derives from request.url/nextUrl (initURL below) escape
-            // to `http://` on an https deployment (live 307 form-redirect regression).
+            // Derive both the public scheme and public host through the shared trust boundary:
+            // TLS terminates at the load balancer (so hardcoding `http://` escaped to `http://`
+            // on https deployments), and an opted-in upstream proxy or verified dispatch proof
+            // may supply the public host in `x-forwarded-host`.
+            const publicAuthority = requestPublicAuthority(req, { trustForwardedHost });
             const publicRequestUrl = new URL(
               req.url ?? "/",
-              `${requestProtocol(req)}://${req.headers.host ?? "localhost"}`,
+              `${publicAuthority.protocol ?? "http"}://${publicAuthority.host ?? "localhost"}`,
             );
             const publicRequestPathname = publicRequestUrl.pathname;
             const concreteInvocationPath = manifestPathname(
@@ -1477,6 +1828,9 @@ export async function invokeLocalHandlerOverHttp({
               matchedPathname,
               routeMatches,
               routeParamPathname ?? concreteInvocationPath,
+              // Both are manifest-form: routing reports prerender outputs by Next's decoded key,
+              // and concreteInvocationPath went through manifestPathname above.
+              "manifest",
             );
             let invocationMeta: Record<string, unknown> = {
               // Always provide the concrete decoded/interpolated target. Direct dynamic requests do
@@ -1500,7 +1854,10 @@ export async function invokeLocalHandlerOverHttp({
               invocationMeta.isNextDataReq = true;
             }
             if (invocationPath) {
-              const target = new URL(invocationPath, `http://${req.headers.host ?? "localhost"}`);
+              const target = new URL(
+                invocationPath,
+                `http://${publicAuthority.host ?? "localhost"}`,
+              );
               const targetPathname = manifestPathname(target.pathname);
               // Shared with both resolvers (routing-common.ts) — this was a byte-identical
               // third copy of the repeated-key accumulation, the same duplication class that
@@ -1522,13 +1879,21 @@ export async function invokeLocalHandlerOverHttp({
               },
               requestMeta: {
                 relativeProjectDir: ".",
-                hostname: req.headers.host?.split(":")[0] ?? "127.0.0.1",
+                // Next otherwise uses the distDir baked into the compiled handler, which
+                // points outside the image for a workspace build with a sibling distDir.
+                distDir,
+                hostname: publicAuthority.host ? publicRequestUrl.hostname : "127.0.0.1",
                 minimalMode,
                 outputId: matchedPathname,
                 matchedPathname,
                 routeMatches,
                 ...invocationMeta,
-                ...(outerMeta.postponed ? { postponed: outerMeta.postponed } : {}),
+                // An EMPTY string is a distinct contract value (request-meta.ts: "a resume
+                // request without postponed state ... perform a full dynamic render"), so
+                // forward any string, not just a truthy one.
+                ...(typeof outerMeta.postponed === "string"
+                  ? { postponed: outerMeta.postponed }
+                  : {}),
                 // Cache Components entrypoints use the presence of the documented V2 callback to
                 // select adapter/minimal-mode cache semantics (including RDC generation). Returning
                 // false means the adapter observed the entry but did not write the HTTP response.
@@ -1584,6 +1949,11 @@ export async function invokeLocalHandlerOverHttp({
     // Besides preserving the trust boundary, this keeps decoded Unicode control values away
     // from Node's latin1-only loopback HTTP client.
     for (const header of INTERNAL_DISPATCH_HEADERS) delete reqHeaders[header];
+    // Strip client connection-management headers from the internal loopback hop so `Connection:
+    // close` stays scoped to the client↔pool connection; writeInnerResponse strips the loopback
+    // hop's keep-alive while honoring an app's own `Connection: close` and `426 Upgrade`.
+    delete reqHeaders["connection"];
+    delete reqHeaders["keep-alive"];
     Object.assign(reqHeaders, invocationHeaders);
     reqHeaders[LOCAL_INVOCATION_HEADER] = invocationId;
     // Matrix B-cluster: canary's ResponseCache grew a minimal-mode LRU keyed
@@ -1646,8 +2016,6 @@ export async function invokeLocalHandlerOverHttp({
     // a legitimately long stream is untouched. On expiry the loopback request is destroyed
     // (which releases this invocation's slot in the shared listener through the error path
     // below) and the client gets a 504 if nothing has been written yet.
-    let invocationTimedOut = false;
-    let executionTimedOut = false;
     let activeClientRes: IncomingMessage | undefined;
     const invocationDeadline = setTimeout(() => {
       invocationTimedOut = true;
@@ -1734,24 +2102,30 @@ export async function invokeLocalHandlerOverHttp({
             resumeReq.end(stateBody);
           });
         }
-        void writeInnerResponse(
-          res,
-          clientRes,
-          forceStatus,
-          responsePrefix
+        void (async () => {
+          const prefixPayload = responsePrefix
             ? {
-                body: responsePrefix.content ?? readFileSync(responsePrefix.filePath!),
+                body:
+                  responsePrefix.content ?? (await fsPromises.readFile(responsePrefix.filePath!)),
                 ...(responsePrefix.headers ? { headers: responsePrefix.headers } : {}),
                 ...(responsePrefix.status ? { status: responsePrefix.status } : {}),
               }
-            : undefined,
-          normalizePrerenderCacheControl,
-          resumeSuffix,
-          buildFallbackBacked,
-          platformCacheSeen,
-        )
+            : undefined;
+          await writeInnerResponse(
+            res,
+            clientRes,
+            forceStatus,
+            prefixPayload,
+            normalizePrerenderCacheControl,
+            resumeSuffix,
+            buildFallbackBacked,
+            platformCacheSeen,
+            staleOnError,
+          );
+        })()
           .then(() => closeThenSettle(finishReject))
           .catch((error) => {
+            if (!clientRes.destroyed) clientRes.destroy();
             if (executionTimedOut) finishResolve();
             else finishReject(error);
           });
@@ -1813,9 +2187,9 @@ export async function invokeLocalHandlerOverHttp({
     // detached background work (E2E PPR shell fill) that shares the outer res
     // object and must outlive the client response.
     if (!discardResponse) {
-      abortOnClientClose(res, () =>
-        clientReq.destroy(new Error("client disconnected during handler invocation")),
-      );
+      abortOnClientClose(res, () => {
+        clientReq.destroy(new Error("client disconnected during handler invocation"));
+      });
     }
 
     if (bufferedBody && bufferedBody.length > 0) {
@@ -1826,10 +2200,24 @@ export async function invokeLocalHandlerOverHttp({
   });
 }
 
+// decodeNextPathname (the manifest form of a pathname) decodes every segment once and then
+// re-escapes only path delimiters (`/`, `#`, `?`) and the literal text of their escapes
+// (`%2F` -> `%252F`). Undo exactly that, never a second full decode: Next keys prerender outputs
+// by this form, so a generated slug whose TEXT is `literal%20value` reaches us as
+// `/en/closed/literal%20value`, and decodeURIComponent turned it into `literal value` — a value
+// the closed matcher never generated, so the entrypoint 404'd an admitted path
+// (param-matching-routing `/en/closed/literal%2520value`).
+const MANIFEST_DELIMITER_ESCAPE_RE = /%25(?:2f|23|3f|5c)|%(?:2f|23|3f)/gi;
+function decodeManifestSegment(segment: string): string {
+  return segment.replace(MANIFEST_DELIMITER_ESCAPE_RE, (escape) => decodeURIComponent(escape));
+}
+
 export function extractRouteParams(
   matchedPathname: string,
   routeMatches: Record<string, string> | null,
   concretePathname?: string,
+  /** `manifest` when `concretePathname` already went through decodeNextPathname. */
+  concretePathnameForm: "raw" | "manifest" = "raw",
 ): Record<string, string | string[]> | undefined {
   const params: Record<string, string | string[]> = {};
   for (const match of matchedPathname.matchAll(/\[\[?\.\.\.([^\]]+)\]\]?|\[([^\]]+)\]/g)) {
@@ -1880,25 +2268,33 @@ export function extractRouteParams(
       ? matchedPathname.slice(0, -".rsc".length)
       : matchedPathname;
     for (const rawSegment of templatePathname.split("/").slice(1)) {
-      // Interception markers select a route-tree branch but do not consume a public URL segment.
-      // `/[locale]/(.)[username]/p/[id].rsc` therefore matches `/en/foo/p/1`; treating `(.)` or
-      // the `.rsc` output suffix as pathname text prevents recovery of the otherwise-missing
-      // `locale` param and makes the generated App entrypoint throw an invariant error.
-      const segment = rawSegment.replace(/^(?:\(\.{1,3}\))+/, "");
+      // Interception markers select a route-tree branch and do not consume a public URL segment,
+      // so a public concrete path omits them (`/en/foo/p/1`) while an interception-rewritten
+      // invocation path carries them (`/(.)x/y/z/item`, `/[this-is-my-route]/(.)some-page`).
+      // Match the marker optionally OUTSIDE the param capture group so both forms match without
+      // leaking `(.)` into a dynamic param or failing to match a static intercepted segment.
+      // Known ambiguity: on a public path (no marker), a param VALUE that itself begins with the
+      // marker text (`(.)foo`) loses that prefix. Interception rewrites always carry an
+      // invokePath now, so that public form is not reached in practice.
+      const interceptionPrefix = /^(?:\(\.{1,3}\))+/.exec(rawSegment)?.[0] ?? "";
+      const segment = interceptionPrefix ? rawSegment.slice(interceptionPrefix.length) : rawSegment;
+      const prefixPattern = interceptionPrefix
+        ? `(?:${interceptionPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})?`
+        : "";
       const optionalCatchAll = /^\[\[\.\.\.(.+)\]\]$/.exec(segment);
       const catchAll = /^\[\.\.\.(.+)\]$/.exec(segment);
       const dynamic = /^\[(.+)\]$/.exec(segment);
       if (optionalCatchAll) {
         names.push({ name: optionalCatchAll[1]!, catchAll: true, optional: true });
-        pattern += "(?:/(.*))?";
+        pattern += `(?:/${prefixPattern}(.*))?`;
       } else if (catchAll) {
         names.push({ name: catchAll[1]!, catchAll: true });
-        pattern += "/(.+)";
+        pattern += `/${prefixPattern}(.+)`;
       } else if (dynamic) {
         names.push({ name: dynamic[1]!, catchAll: false });
-        pattern += "/([^/]+)";
+        pattern += `/${prefixPattern}([^/]+)`;
       } else {
-        pattern += "/" + segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        pattern += `/${prefixPattern}${segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`;
       }
     }
     const concreteMatch = new RegExp(`^${pattern}/?$`).exec(concretePathname);
@@ -1913,6 +2309,7 @@ export function extractRouteParams(
         // values: explicit routeMatches above and encoded client values stay intact.
         if (optional && raw.replace(/\/+$/, "") === `[[...${name}]]`) return;
         const decode = (value: string) => {
+          if (concretePathnameForm === "manifest") return decodeManifestSegment(value);
           try {
             return decodeURIComponent(value);
           } catch {
@@ -2026,6 +2423,32 @@ const NON_HTML_SEC_FETCH_DESTS = new Set([
   "xslt",
 ]);
 
+/**
+ * The prerender-manifest route key a dispatched handler pathname belongs to: basePath, a
+ * leading locale, the Pages `/_next/data/<buildId>/….json` wrapper and the App Router RSC
+ * suffixes are all stripped, so a document, data or flight request for one route compares equal
+ * to that route's `dynamicRoutes` key.
+ */
+export function strictRouteTemplate(
+  handlerPathname: string,
+  basePath: string,
+  buildId: string,
+  i18nLocales: string[],
+): string {
+  let pathname = stripBasePath(handlerPathname, basePath);
+  const dataPrefix = `/_next/data/${buildId}/`;
+  if (pathname.startsWith(dataPrefix) && pathname.endsWith(".json")) {
+    pathname = `/${pathname.slice(dataPrefix.length, -".json".length)}`;
+    if (pathname === "/index") pathname = "/";
+  }
+  pathname = pathname.replace(/\.segments\/.*$/, "").replace(/(?:\.prefetch)?\.rsc$/, "");
+  const firstSegment = pathname.split("/", 2)[1]?.toLowerCase();
+  if (firstSegment && i18nLocales.some((locale) => locale.toLowerCase() === firstSegment)) {
+    pathname = pathname.slice(firstSegment.length + 1) || "/";
+  }
+  return pathname;
+}
+
 function isNonHtmlSecFetchDest(req: IncomingMessage): boolean {
   const dest = req.headers["sec-fetch-dest"];
   return typeof dest === "string" && NON_HTML_SEC_FETCH_DESTS.has(dest);
@@ -2042,6 +2465,8 @@ async function serveNotFound(
   notFoundIsPrerendered = false,
   distDir = path.join(process.cwd(), ".next"),
   runPreparedUseCache: RunPreparedUseCache = async (callback) => callback(),
+  renderEdgeNotFound?: RenderEdgeNotFound,
+  routeCacheKey?: (pathname: string, owner: ResponseCacheOwner) => string,
 ): Promise<void> {
   // Deploy contract (upstream not-found-non-document, canary.97): for non-HTML subresource
   // requests (sec-fetch-dest: image/font/manifest/…) the deployed routing layer serves the
@@ -2064,6 +2489,18 @@ async function serveNotFound(
     );
     const candidates = [
       ...(prerenderedNotFound ? [path.resolve(process.cwd(), prerenderedNotFound.filePath)] : []),
+      // Next 16.5 writes the injected not-found prerender under its route-cache key
+      // (build/index.ts moveExportedAppNotFoundTo404: owner `/_not-found/page`), not under
+      // server/app — so the legacy path alone always missed there (G12).
+      ...(routeCacheKey
+        ? [
+            path.join(
+              distDir,
+              "server",
+              `${routeCacheKey("/_not-found", { kind: "APP_PAGE" as ResponseCacheOwner["kind"], sourceRoute: "/_not-found/page" })}.html`,
+            ),
+          ]
+        : []),
       path.join(distDir, "server", "app", "_not-found.html"),
     ];
     for (const fullPath of candidates) {
@@ -2092,11 +2529,16 @@ async function serveNotFound(
   ];
   for (const notFoundPath of notFoundPaths) {
     if (!handlerLoader.has(notFoundPath)) continue;
+    if (handlerLoader.get(notFoundPath)?.runtime === "edge") {
+      if (renderEdgeNotFound && (await renderEdgeNotFound(req, res, notFoundPath))) return;
+      continue;
+    }
     try {
       await runPreparedUseCache(async () => {
         const handler = await handlerLoader.load(notFoundPath);
         await localHandlerInvoker({
           handler,
+          distDir,
           req,
           res,
           matchedPathname: notFoundPath,
@@ -2142,6 +2584,7 @@ async function serveNotFound(
         const handler = await handlerLoader.load("/_error");
         await localHandlerInvoker({
           handler,
+          distDir,
           req,
           res,
           matchedPathname: "/_error",
@@ -2161,6 +2604,13 @@ async function serveNotFound(
     res.end("Not Found");
   }
 }
+
+/** Renders an edge-runtime not-found entrypoint with a 404; false when it could not. */
+type RenderEdgeNotFound = (
+  req: IncomingMessage,
+  res: ServerResponse,
+  notFoundPath: string,
+) => Promise<boolean>;
 
 // Edge route runner: uses Next.js's edge sandbox to execute edge-compiled route handlers.
 // Returns a web Response which we convert back to Node's ServerResponse.
@@ -2183,6 +2633,9 @@ export interface DispatcherOptions {
    * I/O at this boundary instead. */
   prepareUseCache?: PrepareUseCache;
   edgeRouteRunner?: EdgeRouteRunner | null;
+  /** Next's own HTML-limited bot test with the build's configured `htmlLimitedBots`
+   * (`!shouldServeStreamingMetadata`). Absent: no request is treated as such a bot. */
+  isHtmlLimitedBot?: (userAgent: string | undefined) => boolean;
   pprRoutes?: Record<
     string,
     {
@@ -2253,20 +2706,58 @@ export interface DispatcherOptions {
       ctx?: { kind?: string },
     ) => Promise<{ lastModified?: number | undefined; value: unknown } | null>;
   };
+  /**
+   * Next 16.5 `getRouteCacheKey` from the app's own `next` (undefined before 16.5). Every
+   * non-FETCH incremental-cache entry is stored under
+   * `/route-cache/<kind>/<sha256(sourceRoute)>/$<pathname>`, so the pool's direct
+   * platformCache reads must speak the same key or they never see a stored regeneration.
+   */
+  routeCacheKey?: ((pathname: string, owner: ResponseCacheOwner) => string) | undefined;
+  /**
+   * Harness platform store only: whether any of an entry's tags were revalidated after
+   * `storedAt` (Next's in-process tags manifest, which revalidatePath/revalidateTag update).
+   */
+  isPlatformEntryInvalidated?: ((tags: string[], storedAt: number) => boolean) | undefined;
+  /**
+   * Stale-if-error source: the last successfully stored value for an incremental-cache key,
+   * even after its tags expired (Valkey getRetained, or the filesystem entry in the harness).
+   * Absent (or `serveStaleOnError: false`) keeps today's behavior: a failed regeneration answers
+   * with Next's error response.
+   */
+  readRetainedEntry?: ((storageKey: string) => Promise<{ value: unknown } | null>) | undefined;
+  serveStaleOnError?: boolean;
   rscConfig?: RscConfig | undefined;
   /** All output ids in this pool's manifest — used to map concrete prerender
    * paths back to their dynamic-route template handler (outputs of dynamic
    * routes are keyed by template, e.g. "/blog/[slug]"). */
   outputIds?: string[];
   /** Dynamic routes with fallback:false / dynamicParams:false — a matching path
-   * not in prerenderedPaths must 404 (mirrors `next start`). */
-  strictDynamicRoutes?: { pageRegex: RegExp }[];
+   * not in prerenderedPaths must 404 (mirrors `next start`). `template` is the route's
+   * prerender-manifest key; when present the 404 applies only while that route is the one being
+   * dispatched (see the gate in dispatch). */
+  strictDynamicRoutes?: { pageRegex: RegExp; template?: string }[];
+  /** Every prerender-manifest dynamic route in manifest order, keyed by the executable route it
+   * belongs to (`fallbackSourceRoute`, or its own template). Next 16.5 param matching emits a
+   * closed source route (`fallback: false`) together with more specific open shells beneath it
+   * (`/en/catalog/t1/items/[bottom]` under `/[lang]/catalog/[top]/items/[bottom]`); the
+   * entrypoint's PrerenderManifestMatcher picks the FIRST entry of the handler's own group that
+   * matches, and only that entry's fallback mode decides the 404. See strictDynamicMiss. */
+  prerenderDynamicRoutes?: {
+    sourceRoute: string;
+    pageRegex: RegExp;
+    strict: boolean;
+    /** The entry's own prerender-manifest key (a shell such as `/en/[slug]`). */
+    template?: string;
+  }[];
   /** App route TEMPLATES whose prerender-manifest entry has `fallback: null` — Next may
    * statically GENERATE never-prerendered concrete paths at runtime. Under a shared cache
    * these render non-minimal so Next's own response-cache write materializes them
    * (`next start` parity; a minimal render never writes). */
   runtimeStaticTemplates?: Set<string>;
   prerenderedPaths?: Set<string>;
+  /** prerender-manifest `routes[path].srcRoute`: the route that generated each concrete
+   * prerender (basePath-free keys and values, like the manifest). */
+  prerenderSourceRoutes?: Map<string, string>;
   buildIdForData?: string;
   /** Build timestamp (ISO) from the routing manifest — anchors the ISR seed-freshness
    * window to build time rather than pod start. Absent in older manifests → pod start. */
@@ -2311,6 +2802,24 @@ export interface DispatcherOptions {
   distDir?: string;
   /** Configured Pages Router locales, used to keep locale protocol prefixes out of route params. */
   i18nLocales?: string[];
+  /** Opt in to trusting `x-forwarded-host` from an upstream proxy/CDN. Defaults to false. */
+  trustForwardedHost?: boolean;
+  /**
+   * Bounded in-memory LRU cache for small immutable build/static files. Prerender build seeds
+   * are ONLY cached when `cachePrerenderFiles` is true and neither `emulatePlatformCache` nor
+   * `entrypointOwnsPprShell` is active, because the cache has no mtime validation and relies on
+   * the production container's `readOnlyRootFilesystem: true` guarantee that `.next/server/**`
+   * cannot be rewritten in place.
+   */
+  smallFileCache?: SmallFileCache;
+  /**
+   * Allow `smallFileCache` to cache build-time prerender files (`.html`, `.rsc`, `.segment.rsc`).
+   * Set true only when `<distDir>/server` is read-only (production pods); in writable harnesses
+   * Next's filesystem incremental cache rewrites these files in place. Defaults to `false` (the
+   * safe choice for any caller that can't vouch for a read-only rootfs); the pool server passes
+   * it explicitly. Ignored when `emulatePlatformCache || entrypointOwnsPprShell`.
+   */
+  cachePrerenderFiles?: boolean;
 }
 
 export function createDispatcher(options: DispatcherOptions) {
@@ -2323,13 +2832,16 @@ export function createDispatcher(options: DispatcherOptions) {
     localHandlerInvoker = invokeLocalHandlerOverHttp,
     prepareUseCache,
     edgeRouteRunner = null,
+    isHtmlLimitedBot,
     pprRoutes = {},
     pprCapableRoutes: pprCapableRouteMap = {},
     rscConfig,
     outputIds = [],
     strictDynamicRoutes = [],
+    prerenderDynamicRoutes = [],
     runtimeStaticTemplates = new Set<string>(),
     prerenderedPaths = new Set<string>(),
+    prerenderSourceRoutes = new Map<string, string>(),
     buildIdForData = "",
     internalSecret,
     proofHeaderNames,
@@ -2340,6 +2852,10 @@ export function createDispatcher(options: DispatcherOptions) {
     notFoundIsPrerendered = false,
     partialPrefetching = false,
     platformCache,
+    routeCacheKey,
+    isPlatformEntryInvalidated,
+    readRetainedEntry,
+    serveStaleOnError = true,
     revalidate,
     basePath = "",
     distDir = path.join(process.cwd(), ".next"),
@@ -2349,8 +2865,151 @@ export function createDispatcher(options: DispatcherOptions) {
     handlerTimeoutMs = HANDLER_TIMEOUT_MS,
     routeExecutionTimeouts = {},
     poolResponseHeadTimeouts = {},
+    trustForwardedHost = false,
+    smallFileCache,
+    cachePrerenderFiles = false,
   } = options;
+  const canCachePrerenderFiles =
+    Boolean(smallFileCache) &&
+    cachePrerenderFiles &&
+    !emulatePlatformCache &&
+    !entrypointOwnsPprShell;
   const staticAssetIndex = options.staticAssetIndex ?? createStaticAssetIndex(staticAssets);
+  // Group the prerender matchers by executable route once; per request only the handler's own
+  // group is scanned, in manifest (= specificity) order.
+  const prerenderMatcherGroups = new Map<string, { pageRegex: RegExp; strict: boolean }[]>();
+  // Every route the prerender manifest names, as a group key or as an entry's own key.
+  const prerenderManifestTemplates = new Set<string>();
+  for (const { sourceRoute, pageRegex, strict, template } of prerenderDynamicRoutes) {
+    let group = prerenderMatcherGroups.get(sourceRoute);
+    if (!group) {
+      group = [];
+      prerenderMatcherGroups.set(sourceRoute, group);
+    }
+    group.push({ pageRegex, strict });
+    prerenderManifestTemplates.add(sourceRoute);
+    if (template !== undefined) prerenderManifestTemplates.add(template);
+  }
+  // Whether `pagePath` hits a closed (fallback: false / dynamicParams: false) matcher of the
+  // handler about to run. Mirrors the entrypoint's PrerenderManifestMatcher (next 16.5
+  // server/route-modules/app-page/helpers/prerender-manifest-matcher.ts): only entries whose
+  // fallbackSourceRoute is the handler's route participate, and the first one that matches wins.
+  // Before 16.5's `unstable_paramMatching` every dynamic route had one entry, so "any strict
+  // regex matches" was equivalent. Under 16.5 it 404s every open suffix beneath a closed
+  // prefix — `/en/catalog/t1/items/novel-bottom` matched the closed source regex even though
+  // routing had already selected the open `/en/catalog/t1/items/[bottom]` shell.
+  //
+  // The groups are authoritative when supplied: a handler the prerender manifest does not
+  // describe has no fallback mode, exactly as its entrypoint sees no prerenderInfo. The
+  // any-match rule 404'd such a handler whenever ANOTHER route's closed regex overlapped the
+  // path — `/overlap/unlisted` belongs to the `[...rest]` catch-all after Next rejects the
+  // closed `/overlap/[slug]` (dynamic-params-request-modes). It remains only for callers that
+  // supply no groups.
+  // Stale-if-error (Vercel's documented ISR behaviour: "if an error is thrown while attempting
+  // to revalidate data, the last successfully generated data will continue to be served"). When
+  // an App Router read for a cached entry answers 5xx — a failed blocking or on-demand
+  // regeneration — serve the last good entry instead and log the failure; Next has already
+  // reported the error through onRequestError and never stores it. A path with no entry (its
+  // first render) still answers with the error, and the next request retries the regeneration.
+  // Next itself (`next start`) answers 500 for a failed blocking regeneration
+  // (revalidation-sync-io's non-deploy branch); this is the platform contract instead.
+  const staleOnErrorFor = (
+    req: IncomingMessage,
+    handlerTemplate: string,
+    concretePathname: string,
+    isRscRequest: boolean,
+    // A retained entry this request must not be answered from — the HTML-limited bot rule
+    // (needsCompleteDocument): a stored document whose head lacks the metadata such a bot needs
+    // must not reach it through the stale-if-error replay either. G1 added the rule to every
+    // other stored-HTML serve; this replay is G2's, so the merge carries it here explicitly.
+    refuse?: (headers: Record<string, string | string[]>) => boolean,
+  ): (() => Promise<StaleResponse | null>) | undefined => {
+    if (!serveStaleOnError || !readRetainedEntry) return undefined;
+    return async () => {
+      const storageKey = await platformStorageKey(
+        concretePathname === "/" ? "/index" : concretePathname,
+        handlerTemplate,
+      );
+      const retained = await readRetainedEntry(storageKey);
+      const candidate = retained
+        ? staleResponseFromEntry(retained.value, isRscRequest, CONFIGURED_RSC_VARY)
+        : null;
+      // Refused: answer with the error, as if nothing were retained.
+      const stale = candidate && refuse?.(candidate.headers) ? null : candidate;
+      if (stale) {
+        console.error(
+          `[pool-server] regeneration of ${requestTargetPathname(req.url ?? "/")} failed; ` +
+            "serving the last good entry (stale-if-error)",
+        );
+      }
+      return stale;
+    };
+  };
+
+  // Handler candidates from the prerender manifest's srcRoute for a concrete output pathname
+  // (and the page of its `.rsc` variant), basePath restored. Not under i18n: Pages expands one
+  // route into per-locale outputs whose locale alignment the template ranking already owns (N9),
+  // and App Router has no i18n config.
+  const prerenderSourceCandidates = (outputPathname: string): string[] => {
+    if (prerenderSourceRoutes.size === 0 || i18nLocales.length > 0) return [];
+    const candidates: string[] = [];
+    for (const candidate of [outputPathname, ...rscParentCandidates(outputPathname, rscConfig)]) {
+      const src = prerenderSourceRoutes.get(stripBasePath(manifestPathname(candidate), basePath));
+      if (src === undefined) continue;
+      const routed = `${basePath}${src === "/" && basePath ? "" : src}`;
+      if (candidate !== outputPathname) candidates.push(`${routed}.rsc`);
+      candidates.push(routed);
+    }
+    return candidates;
+  };
+  //
+  // `handlerTemplate` may be an RSC variant: Next 16.5 emits a separate `/blog/[slug].rsc`
+  // app-page output and routing sends client navigations and prefetches to it. Normalize it (and
+  // a variant-shaped page path) to the page before the lookup — looking up the `.rsc` id found no
+  // group, skipped the guard, and the minimal render (Next enforces closed routes only when
+  // !isMinimalMode) answered `/blog/nope` 200 with slug "nope".
+  //
+  // A handler whose normalized id the manifest names, yet has no group under that spelling, is a
+  // lookup miss rather than an unconstrained route, so it keeps the conservative any-match rule.
+  //
+  // `selected` (G1) narrows the any-match rule to the strict route routing actually selected; it
+  // applies on EVERY any-match path (no groups, and a manifest-named handler without a group).
+  const strictDynamicMiss = (
+    pagePath: string,
+    handlerTemplate: string,
+    selected: (route: { template?: string }) => boolean = () => true,
+  ): boolean => {
+    const variantParent = rscParentCandidates(handlerTemplate, rscConfig)[0];
+    const handlerRoute = variantParent ?? handlerTemplate;
+    const routePagePath =
+      variantParent !== undefined
+        ? (rscParentCandidates(pagePath, rscConfig)[0] ?? pagePath)
+        : pagePath;
+    const anyStrictMatch = () =>
+      strictDynamicRoutes.some((r) => selected(r) && r.pageRegex.test(routePagePath));
+    if (prerenderMatcherGroups.size === 0) return anyStrictMatch();
+    const group = prerenderMatcherGroups.get(handlerRoute);
+    if (group) return group.find((entry) => entry.pageRegex.test(routePagePath))?.strict === true;
+    return prerenderManifestTemplates.has(handlerRoute) ? anyStrictMatch() : false;
+  };
+  // G1 (Next 16.5 route-cache layout): the incremental cache no longer stores responses under
+  // their pathname. IncrementalCache.get/set wrap every non-FETCH key with getRouteCacheKey and
+  // the owning route module's cacheOwner (incremental-cache/index.ts), and the build writes its
+  // prerenders to the same keys under server/route-cache/. The pool reads the shared cache
+  // directly for stored-supersedes-seed serving; with plain pathnames every such read missed
+  // on 16.5, so a revalidated page kept serving its build artifact forever. Next keys the root
+  // as `/` (normalizePagePath adds `/index`), so undo the pool's own `/index` spelling first.
+  // Older releases (no routeCacheKey) and loaders without an owner keep the plain key.
+  // Next keys by resolvedPathname, which never carries basePath; a basePath-prefixed request or
+  // rewrite target would miss every direct read.
+  const platformStorageKey = async (plainKey: string, outputId: string): Promise<string> => {
+    const unprefixed = stripBasePath(plainKey, basePath);
+    const legacyKey = unprefixed === "/" ? "/index" : unprefixed;
+    if (!routeCacheKey || typeof handlerLoader.cacheOwner !== "function") return legacyKey;
+    const owner = await handlerLoader.cacheOwner(outputId).catch(() => undefined);
+    if (!owner) return legacyKey;
+    return routeCacheKey(legacyKey === "/index" ? "/" : legacyKey, owner);
+  };
 
   // Anchor the ISR seed-freshness window to BUILD time, not pod start: a pod
   // (re)started long after the build must not re-serve a stale seed as "fresh" for
@@ -2365,6 +3024,9 @@ export function createDispatcher(options: DispatcherOptions) {
   // The Vary header every RSC-flavored platform response carries (mirrors the entrypoints).
   const RSC_VARY_HEADER =
     "rsc, next-router-state-tree, next-router-prefetch, next-router-segment-prefetch";
+  // The same Vary with the build's configured RSC header name, for responses the pool writes
+  // from cache entries.
+  const CONFIGURED_RSC_VARY = RSC_VARY_HEADER.replace(/^rsc\b/, rscConfig?.header ?? "rsc");
   // N16: every shell-less PPR template (used only to recognize the route as PPR), and the
   // root-param subset that must actually run NON-minimal. Splitting these was the fix for
   // app-dir/fallback-shells: treating ALL shell-less PPR templates as non-minimal made Next
@@ -2398,14 +3060,16 @@ export function createDispatcher(options: DispatcherOptions) {
   // re-render).
   const PLATFORM_STORE_CAP = 500;
   const PLATFORM_STORE_MAX_BODY = 2 * 1024 * 1024;
-  const platformResponseStore = new Map<
-    string,
-    { status: number; headers: Record<string, string | string[]>; body: Buffer }
-  >();
-  function storePlatformResponse(
-    key: string,
-    entry: { status: number; headers: Record<string, string | string[]>; body: Buffer },
-  ): void {
+  type PlatformStoreEntry = {
+    status: number;
+    headers: Record<string, string | string[]>;
+    body: Buffer;
+    /** The entry's `x-next-cache-tags` (implicit path tags + fetch/cache tags). */
+    tags: string[];
+    storedAt: number;
+  };
+  const platformResponseStore = new Map<string, PlatformStoreEntry>();
+  function storePlatformResponse(key: string, entry: PlatformStoreEntry): void {
     if (entry.body.length > PLATFORM_STORE_MAX_BODY) return;
     if (platformResponseStore.size >= PLATFORM_STORE_CAP) {
       const oldest = platformResponseStore.keys().next().value;
@@ -2497,25 +3161,82 @@ export function createDispatcher(options: DispatcherOptions) {
   // notFound. In a custom adapter there is no Next router-server above the entrypoint, so provide
   // that missing layer explicitly and render into the SAME response. This also preserves request
   // metadata (locale, original URL, cookies) already attached by the calling pages entrypoint.
+  // An App Router root layout that exports `runtime = "edge"` compiles the injected
+  // `/_not-found` into the EDGE sandbox, like every page under it. Both not-found paths only knew
+  // the Node loader, which cannot import an edge chunk ("Could not find a valid handler export"),
+  // so an unmatched URL fell through to a bare text 404 instead of the app's not-found page inside
+  // its root layout (Next 16.5 e2e app-dir/not-found/conflict-route "with edge runtime"). Run it
+  // through the same edge runner the route dispatch below uses, forcing the 404 status.
+  const renderEdgeNotFound: RenderEdgeNotFound = async (req, res, notFoundPath) => {
+    const outputInfo = handlerLoader.get(notFoundPath);
+    if (!edgeRouteRunner || outputInfo?.runtime !== "edge" || res.writableEnded) return false;
+    const headers: Record<string, string> = {};
+    for (const [key, value] of Object.entries(req.headers)) {
+      if (typeof value === "string") headers[key] = value;
+      else if (Array.isArray(value)) headers[key] = value.join(", ");
+    }
+    const waitUntil = (waitable: Promise<unknown>): void => {
+      void Promise.resolve(waitable).catch((error) => {
+        console.error(`Edge background work failed for ${notFoundPath}:`, error);
+      });
+    };
+    const edgeNotFoundAuthority = requestPublicAuthority(req, { trustForwardedHost });
+    try {
+      const result = await edgeRouteRunner({
+        name: notFoundPath,
+        paths: [path.resolve(process.cwd(), outputInfo.filePath)],
+        request: {
+          url: new URL(
+            req.url ?? "/",
+            `${edgeNotFoundAuthority.protocol ?? "http"}://${edgeNotFoundAuthority.host ?? "localhost"}`,
+          ).toString(),
+          // A not-found document is a read; never hand a write's semantics (or body) to it.
+          method: req.method === "HEAD" ? "HEAD" : "GET",
+          headers,
+          page: { name: notFoundPath },
+          waitUntil,
+        },
+      });
+      await writeWebResponseToNode(res, result.response, 404);
+      waitUntil(result.waitUntil);
+      return true;
+    } catch (error) {
+      console.error(`[pool-server] failed to render edge not-found ${notFoundPath}:`, error);
+      return false;
+    }
+  };
+
   const render404FromEntrypoint: Render404 = async (req, res) => {
     if (res.writableEnded) return;
 
     const renderHandler = async (notFoundPath: string): Promise<boolean> => {
       if (!handlerLoader.has(notFoundPath)) return false;
+      if (handlerLoader.get(notFoundPath)?.runtime === "edge") {
+        return renderEdgeNotFound(req, res, notFoundPath);
+      }
       try {
         const handler = await handlerLoader.load(notFoundPath);
         res.statusCode = 404;
+        // Next 16.5's Pages handler marks this hop with `postponed: ""` when Cache Components is
+        // on (pages-handler.ts render404): the App not-found output cannot be resumed from a
+        // direct route-module invocation, so it must render fully dynamically. The entrypoint
+        // REPLACES the request meta with ctx.requestMeta, so carry the marker across explicitly.
+        const callerPostponed = (
+          req as IncomingMessage & { [NEXT_REQUEST_META]?: { postponed?: unknown } }
+        )[NEXT_REQUEST_META]?.postponed;
         const maybeResult = await (handler as any)(req, res, {
           waitUntil(waitable: Promise<unknown>) {
             void waitable.catch(() => undefined);
           },
           requestMeta: {
             relativeProjectDir: ".",
-            hostname: req.headers.host?.split(":")[0] ?? "127.0.0.1",
+            distDir,
+            hostname: requestPublicHostname(req, { trustForwardedHost }),
             outputId: notFoundPath,
             matchedPathname: notFoundPath,
             routeMatches: null,
             invokeStatus: 404,
+            ...(typeof callerPostponed === "string" ? { postponed: callerPostponed } : {}),
           },
         });
         if (maybeResult instanceof Response) {
@@ -2577,7 +3298,8 @@ export function createDispatcher(options: DispatcherOptions) {
           },
           requestMeta: {
             relativeProjectDir: ".",
-            hostname: req.headers.host?.split(":")[0] ?? "127.0.0.1",
+            distDir,
+            hostname: requestPublicHostname(req, { trustForwardedHost }),
             outputId: errorPath,
             matchedPathname: errorPath,
             routeMatches: null,
@@ -2744,6 +3466,12 @@ export function createDispatcher(options: DispatcherOptions) {
           // Pages Router's root function output is keyed as `/index`, while
           // public requests and prerenders use `/`.
           ...(handlerPathname === "/" ? ["/index"] : []),
+          // A concrete prerender belongs to the route that generated it. The template-shape
+          // guess below ranks `/[slug]` above `/optional/[[...parts]]` for `/optional` (fewer
+          // brackets, no catch-all), so the optional catch-all's own `parts: []` prerender was
+          // rendered by `[slug]` (partial-fallback-shell-upgrade, Next 16.5). The manifest's
+          // srcRoute is what Next itself uses (isRouteCacheOwner).
+          ...prerenderSourceCandidates(handlerPathname),
           ...rscParentCandidates(handlerPathname, rscConfig),
           // Concrete prerender paths (e.g. "/blog/hello") map back to their
           // dynamic-route template handler ("/blog/[slug]") — ISR regeneration
@@ -2759,6 +3487,25 @@ export function createDispatcher(options: DispatcherOptions) {
       }
       const hasHandler = resolution.kind === "route" && handlerLoader.has(handlerPathname);
       const handlerOutputInfo = hasHandler ? handlerLoader.get(handlerPathname) : undefined;
+      // HTML-limited bots must get metadata in the document HEAD. A prerender Next marked
+      // `x-next-prelude-metadata: 0` has a shell whose head lacks it, so for such a bot the pool
+      // must not answer from that stored HTML or resume onto it: it leaves the render to the
+      // entrypoint, which renders exactly these bots a complete document (app-page-runtime
+      // shouldForceDynamicPPRRender, same configured htmlLimitedBots). Browsers keep the shell.
+      // This is the reference platform's cache bypass (adapter-vercel "HTML Limited Bots": bot UA
+      // AND cached `x-next-prelude-metadata: 0`). Only with a handler to fall to; never for RSC.
+      // Every stored-HTML serve checks it: the concrete seed, a stored APP_PAGE entry, the PPR
+      // build or stored shell, a complete materialized entry, and the harness platform store.
+      const userAgent = req.headers["user-agent"];
+      const needsCompleteDocument = (headers: Record<string, unknown> | undefined): boolean =>
+        hasHandler &&
+        req.headers[rscConfig?.header ?? "rsc"] !== "1" &&
+        !!isHtmlLimitedBot &&
+        Object.entries(headers ?? {}).some(
+          ([name, value]) =>
+            name.toLowerCase() === "x-next-prelude-metadata" && String(value) === "0",
+        ) &&
+        isHtmlLimitedBot(userAgent);
 
       // Pages Router marks speculative middleware data requests explicitly. A
       // dynamic page must not run GSSP during that prefetch: Next returns an
@@ -2863,9 +3610,9 @@ export function createDispatcher(options: DispatcherOptions) {
             : [];
         let seedTagsStale = false;
         if (seedWithinRevalidateWindow && checkShellStale && seedTags.length > 0) {
-          await prepareUseCacheOnce();
-          seedTagsStale = await checkShellStale(seedTags);
+          seedTagsStale = await runPreparedUseCache(() => checkShellStale(seedTags));
         }
+        // HTML-limited bots: see needsCompleteDocument above.
         const serveConcretePrerenderSeed =
           isReadMethod &&
           !isPagesDataRequest &&
@@ -2873,6 +3620,7 @@ export function createDispatcher(options: DispatcherOptions) {
           !!staticAsset?.prerender &&
           seedWithinRevalidateWindow &&
           !seedTagsStale &&
+          !needsCompleteDocument(staticAsset.headers) &&
           !staticAsset.ppr &&
           // In NEXT_ENABLE_ADAPTER's no-Valkey harness, let the generated entrypoint load this
           // build seed into Next's filesystem incremental cache. That supported cache owns later
@@ -2916,9 +3664,17 @@ export function createDispatcher(options: DispatcherOptions) {
         // RSC requests can run, but a segment-prefetch request must still read its exact seeded
         // entry. Sending it to the parent with a document postponed token makes the app-page
         // entrypoint reject the request (404) and loses the Resume Data Cache payload.
+        //
+        // Never for a verified draft request: a draft client navigation was
+        // answered with PUBLISHED flight data — the build `.rsc`, or since the Valkey read the
+        // published current entry — so a CMS preview showed published content after the first
+        // client-side navigation. Same rule as serveConcretePrerenderSeed; the platform bypasses a
+        // prerender and every variant of it for the bypass cookie, and the handler runs a
+        // verified preview non-minimal, where Next renders the draft itself.
         const serveRscPrerenderVariant =
           isReadMethod &&
           isRSC &&
+          !isPreviewRequest &&
           !!staticAsset?.prerender &&
           handlerPathname !== mp &&
           resolution.pool === poolName;
@@ -2949,11 +3705,119 @@ export function createDispatcher(options: DispatcherOptions) {
         // must not fan out one document render per prefetch — one attempt per URL per
         // window is enough (the upgrade is idempotent; Next's own gates make a no-op of
         // routes with nothing left to specialize).
+        // RSC prerender variants are build files, but the entry they belong to can move on:
+        //   - a TEMPLATE fallback (`[slug].segments/...`, `[slug].rsc`) answers a concrete
+        //     request only until the upgrade writes that concrete page (Next 16.5 partial
+        //     fallbacks: the client keeps retrying the `f: true` shell until it gets one);
+        //   - a concrete page built fully static can regenerate PARTIAL (revalidatePath on
+        //     static-to-partial-rsc). Next then stores no rscData (FileSystemCache reads `.rsc`
+        //     only when `.meta` has no postponed state), and the build `.rsc` is stale.
+        // The platform serves these variants from the CURRENT entry. When the pool cannot,
+        // the request falls through to the entrypoint, which renders from that entry.
+        const rscVariant = (() => {
+          const segDirSuffix = rscConfig?.prefetchSegmentDirSuffix ?? ".segments";
+          const pagePathOf = (pathname: string): string => {
+            const segIdx = pathname.indexOf(`${segDirSuffix}/`);
+            const page =
+              segIdx > 0
+                ? pathname.slice(0, segIdx)
+                : pathname.endsWith(".rsc")
+                  ? pathname.slice(0, -".rsc".length)
+                  : pathname;
+            return page || "/";
+          };
+          const assetPagePath = staticAsset ? pagePathOf(staticAsset.pathname) : "";
+          const requestPagePath = pagePathOf(
+            manifestPathname(
+              new URL(resolution.invokePath ?? req.url ?? "/", "http://localhost").pathname,
+            ),
+          );
+          return {
+            assetPagePath,
+            requestPagePath,
+            isSegment:
+              typeof req.headers[
+                rscConfig?.prefetchSegmentHeader ?? "next-router-segment-prefetch"
+              ] === "string",
+            templateForConcrete:
+              /\[[^/]+\]/.test(assetPagePath) && assetPagePath !== requestPagePath,
+          };
+        })();
+        let rscVariantSuperseded = false;
+        if (serveRscPrerenderVariant && staticAsset) {
+          if (
+            rscVariant.templateForConcrete &&
+            (entrypointOwnsPprShell || incrementalCacheShared)
+          ) {
+            // Next's incremental cache (the filesystem stand-in in the harness, Valkey through
+            // the registered handler in production) owns the entries a concrete request can
+            // move on to: the upgraded concrete page, keyed by the concrete path, and a
+            // root-param shell such as `/en/uk/posts/[id]`, keyed by its completed shell key.
+            // Its static-prefetch path serves the template fallback (flagged upgradeable) only
+            // while neither exists and schedules the upgrade — `next start` behavior. Serving
+            // the build file instead kept the client retrying the `f: true` fallback forever
+            // (prefetch-fallback-static) and never showed the root-specific shell
+            // (app-shell-root-params). Without a shared cache nothing newer can exist.
+            rscVariantSuperseded = true;
+          } else if (!rscVariant.isSegment && !rscVariant.templateForConcrete) {
+            if (incrementalCacheShared && platformCache) {
+              // The current entry is the stored regeneration when there is one, else the build
+              // seed — and either can be tag-expired. read() (the handler's serving peek) applies
+              // that expiry to both, so `null` means the build `.rsc` is no longer current
+              // (revalidatePath before anything stored a newer page) and the entrypoint must
+              // regenerate (review M2). readStored() alone returned null for both "never
+              // stored" and "expired", and the stale build file kept answering navigations.
+              const current = await platformCache
+                .read(
+                  await platformStorageKey(
+                    rscVariant.requestPagePath === "/" ? "/index" : rscVariant.requestPagePath,
+                    handlerPathname,
+                  ),
+                  { kind: "APP_PAGE" },
+                )
+                .catch(() => null);
+              const sv = current?.value as
+                | {
+                    kind?: string;
+                    postponed?: unknown;
+                    rscData?: unknown;
+                    headers?: Record<string, string>;
+                  }
+                | undefined;
+              if (
+                sv?.kind !== "APP_PAGE" ||
+                typeof sv.postponed === "string" ||
+                (current as { isStale?: boolean } | null)?.isStale
+              ) {
+                rscVariantSuperseded = true;
+              } else if (sv.rscData != null && !res.writableEnded) {
+                // Keep the entry's own headers: `x-nextjs-stale-time` drives the client's cache
+                // lifetime for this payload.
+                res.writeHead(200, {
+                  ...storedHeadersWithRscVary(sv.headers, CONFIGURED_RSC_VARY),
+                  "content-type": "text/x-component",
+                  "cache-control": "no-store",
+                });
+                res.end(Buffer.isBuffer(sv.rscData) ? sv.rscData : Buffer.from(String(sv.rscData)));
+                return;
+              }
+            } else if (entrypointOwnsPprShell) {
+              rscVariantSuperseded = rscEntryIsPostponed(
+                path.resolve(process.cwd(), staticAsset.filePath),
+              );
+            }
+          }
+        }
+
         const productionOwnsShellFill = incrementalCacheShared && !!platformCache;
         if (
           (entrypointOwnsPprShell ||
             (productionOwnsShellFill && shellFillCooldownAllows(req.url ?? "/"))) &&
           serveRscPrerenderVariant &&
+          // When the entrypoint answers this request itself it also schedules the upgrade; a
+          // second, detached document render of the same URL joins that upgrade and made the
+          // static prefetch wait for the concrete page instead of getting the fallback.
+          !rscVariantSuperseded &&
           typeof req.headers["next-router-segment-prefetch"] === "string"
         ) {
           // Next's deploy E2E has no Cloud CDN/Valkey platform layer. A real platform serves this
@@ -2975,11 +3839,24 @@ export function createDispatcher(options: DispatcherOptions) {
             const handler = await handlerLoader.load(handlerPathname);
             await localHandlerInvoker({
               handler,
+              distDir,
               req: backgroundReq,
               res,
               matchedPathname: handlerPathname,
               routeMatches: resolution.routeMatches,
               bufferedBody: undefined,
+              ...(resolution.invokePath
+                ? {
+                    invocationPath: (() => {
+                      const u = new URL(resolution.invokePath, "http://localhost");
+                      const base = rscParentCandidates(u.pathname, rscConfig)[0];
+                      return base ? `${base}${u.search}` : resolution.invokePath;
+                    })(),
+                  }
+                : {}),
+              ...(resolution.invocationQuery
+                ? { invocationQuery: resolution.invocationQuery }
+                : {}),
               discardResponse: true,
               render404: render404Prepared,
               renderError: renderErrorPrepared,
@@ -3012,7 +3889,10 @@ export function createDispatcher(options: DispatcherOptions) {
           const storedConcrete = manifestPathname(
             new URL(resolution.invokePath ?? req.url ?? "/", "http://localhost").pathname,
           );
-          const storedKey = storedConcrete === "/" ? "/index" : storedConcrete;
+          const storedKey = await platformStorageKey(
+            storedConcrete === "/" ? "/index" : storedConcrete,
+            handlerPathname,
+          );
           const stored = await platformCache
             .readStored(storedKey, { kind: "APP_PAGE" })
             .catch(() => null);
@@ -3022,7 +3902,8 @@ export function createDispatcher(options: DispatcherOptions) {
           if (
             (sv?.kind === "PAGES" || sv?.kind === "APP_PAGE") &&
             sv.html !== undefined &&
-            sv.html !== null
+            sv.html !== null &&
+            !needsCompleteDocument(sv.headers)
           ) {
             res.writeHead(sv.status ?? 200, {
               "content-type": "text/html; charset=utf-8",
@@ -3047,6 +3928,7 @@ export function createDispatcher(options: DispatcherOptions) {
         // without this segment) falls through to the seeded file unchanged.
         if (
           serveRscPrerenderVariant &&
+          !rscVariantSuperseded &&
           staticAsset &&
           incrementalCacheShared &&
           platformCache?.readStored &&
@@ -3055,7 +3937,10 @@ export function createDispatcher(options: DispatcherOptions) {
           const segDirSuffix = rscConfig?.prefetchSegmentDirSuffix ?? ".segments";
           const segIdx = staticAsset.pathname.indexOf(`${segDirSuffix}/`);
           if (segIdx > 0) {
-            const pageKey = staticAsset.pathname.slice(0, segIdx) || "/index";
+            const pageKey = await platformStorageKey(
+              staticAsset.pathname.slice(0, segIdx) || "/index",
+              handlerPathname,
+            );
             const storedSeg = await platformCache
               .readStored(pageKey, { kind: "APP_PAGE" })
               .catch(() => null);
@@ -3090,10 +3975,26 @@ export function createDispatcher(options: DispatcherOptions) {
             serveHandlerlessPrerender ||
             serveConcretePrerenderSeed ||
             servePagesDynamicFallbackShell ||
-            serveRscPrerenderVariant)
+            (serveRscPrerenderVariant && !rscVariantSuperseded))
         ) {
           const fullPath = path.resolve(process.cwd(), staticAsset.filePath);
-          if (existsSync(fullPath)) {
+          // Warm hit in the bounded small-file LRU skips stat/readFile completely (zero syscalls
+          // and zero libuv threadpool yield, preventing head-of-line queuing behind synchronous
+          // CPU handlers). Prerender artifacts are cached ONLY when the server output tree is
+          // read-only and Next's filesystem cache cannot rewrite them in place.
+          const fileCache =
+            staticAsset.prerender && !canCachePrerenderFiles ? undefined : smallFileCache;
+          let cachedSmall = fileCache?.peek(fullPath);
+          let staticStat: { size: number; mtimeMs: number } | undefined;
+          if (!cachedSmall) {
+            try {
+              const st = await fsPromises.stat(fullPath);
+              if (st.isFile()) staticStat = st;
+            } catch {
+              staticStat = undefined;
+            }
+          }
+          if (cachedSmall || staticStat) {
             if (servePagesDynamicFallbackShell && emulatePlatformCache) {
               // NEXT_ENABLE_ADAPTER's deploy harness has no Valkey. Model one platform cache miss
               // per concrete URL; after the data request materializes the page, later documents
@@ -3112,7 +4013,10 @@ export function createDispatcher(options: DispatcherOptions) {
               const fallbackConcrete = manifestPathname(
                 new URL(resolution.invokePath ?? req.url ?? "/", "http://localhost").pathname,
               );
-              const fallbackKey = fallbackConcrete === "/" ? "/index" : fallbackConcrete;
+              const fallbackKey = await platformStorageKey(
+                fallbackConcrete === "/" ? "/index" : fallbackConcrete,
+                handlerPathname,
+              );
               const stored = await platformCache!.readStored!(fallbackKey, {
                 kind: "PAGES",
               }).catch(() => null);
@@ -3134,7 +4038,6 @@ export function createDispatcher(options: DispatcherOptions) {
                 return;
               }
             }
-            const staticStat = statSync(fullPath);
             const assetHeaders = staticAsset.headers;
             const headers: Record<string, string | string[]> = Object.assign(
               {
@@ -3190,6 +4093,14 @@ export function createDispatcher(options: DispatcherOptions) {
               );
               if (handOffStaticAsset(req, res, staticAsset, headers)) return;
             }
+            if (
+              !cachedSmall &&
+              fileCache &&
+              staticStat &&
+              staticStat.size <= fileCache.maxFileBytes
+            ) {
+              cachedSmall = (await fileCache.getOrLoadPath(fullPath)) ?? undefined;
+            }
             // Next's generated service-worker chunks are deliberately mutable and revalidated.
             // Static files bypass the Next server in this adapter, so the adapter must supply the
             // validator that Next's normal static-file server would have emitted. App-provided
@@ -3206,7 +4117,9 @@ export function createDispatcher(options: DispatcherOptions) {
             // then decide 304/HEAD before allocating or opening the response body.
             const etag =
               ownedEtag === null || ownedEtag === undefined
-                ? await staticAssetEtagForFileAsync(fullPath, staticStat)
+                ? cachedSmall
+                  ? cachedSmall.etag
+                  : await staticAssetEtagForFileAsync(fullPath, staticStat!)
                 : String(ownedEtag);
             if (manifestEtagKey && manifestEtagKey !== "etag") delete headers[manifestEtagKey];
             if (etag !== null) headers.etag = etag;
@@ -3231,32 +4144,30 @@ export function createDispatcher(options: DispatcherOptions) {
               headers,
               cdnCacheTag(String(headers["cache-control"] ?? staticAsset.cacheControl), buildId),
             );
-            if (etag !== null && ifNoneMatchMatches(req.headers["if-none-match"], etag)) {
-              res.writeHead(304, headers);
-              res.end();
-              return;
-            }
-            // N31: REQUIRED for HEAD — Node marks a HEAD response body-less and then emits NEITHER
-            // Content-Length NOR Transfer-Encoding, so HEAD reported no size where `next start`
-            // sends the real one (measured). Third instance of the bug sendImageResponse already
-            // documents. Stamped after the manifest headers so it always describes these bytes.
-            headers["content-length"] = String(staticStat.size);
-            // A stored (build) entry answered this key — that is HIT by the platform contract
-            // above (and what `next start` reports for a prerendered page: its filesystem
-            // cache reads the build output). Only for the seed path: plain static files and
-            // fallback shells keep their existing header surface.
-            if (serveConcretePrerenderSeed) headers["x-vercel-cache"] = "HIT";
-            res.writeHead(staticAsset.status ?? 200, headers);
-            if (req.method === "HEAD") {
-              res.end();
-              return;
-            }
-            if (staticStat.size > STATIC_STREAM_THRESHOLD_BYTES) {
-              pipeline(createReadStream(fullPath), res, () => undefined);
-              return;
-            }
-            const content = readFileSync(fullPath);
-            res.end(content);
+            // N4: shared 304 / Accept-Ranges / 206 / 416 / 200 responder across all three static
+            // serve sites. Byte ranges apply ONLY to true static files (`public/` and
+            // `/_next/static/*`), never prerendered pages, ISR seeds, fallback shells, RSC variants,
+            // or auto-static Pages HTML / metadata build outputs (`STATIC_FILE` entries whose
+            // `prerender` flag is unset — `next start` serves those through `base-server.ts`
+            // without `Accept-Ranges` or `206`/`416`).
+            await sendStaticFileResponse(req, res, {
+              filePath: fullPath,
+              size: cachedSmall ? cachedSmall.size : staticStat!.size,
+              etag,
+              headers,
+              status: staticAsset.status ?? 200,
+              allowRanges:
+                Boolean(serveStaticFile) && isByteRangeEligibleStaticAsset(staticAsset, basePath),
+              cachedBuffer: cachedSmall ? cachedSmall.buffer : null,
+              streamThresholdBytes: STATIC_STREAM_THRESHOLD_BYTES,
+              // A stored (build) entry answered this key — that is HIT by the platform contract
+              // above (and what `next start` reports for a prerendered page: its filesystem
+              // cache reads the build output). Only for the seed path: plain static files and
+              // fallback shells keep their existing header surface.
+              ...(serveConcretePrerenderSeed
+                ? { extraSuccessHeaders: { "x-vercel-cache": "HIT" } }
+                : {}),
+            });
             return;
           }
         }
@@ -3280,7 +4191,7 @@ export function createDispatcher(options: DispatcherOptions) {
             ? webHeadersToNodeHeaders(forwardableMiddlewareHeaders(resolution.resolvedHeaders))
             : {};
           const location = resolution.resolvedHeaders?.has("location")
-            ? middlewareRedirectLocation(req, resolution.url)
+            ? middlewareRedirectLocation(req, resolution.url, trustForwardedHost)
             : resolution.url.toString();
           // N15: no RSC special-case — `next start` answers RSC redirects with the real 3xx and
           // the App Router flight client follows it (fetch-server-response.ts reads
@@ -3299,10 +4210,14 @@ export function createDispatcher(options: DispatcherOptions) {
           // Same filter as the routing tier (isForwardableMiddlewareResponseHeader): a middleware
           // `return fetch(upstream)` body is already decompressed, so its upstream
           // `content-encoding`/`content-length` would garble or truncate the response here.
-          res.writeHead(
-            mwRes.status,
-            webHeadersToNodeHeaders(forwardableMiddlewareHeaders(mwRes.headers)),
-          );
+          // next.config headers() sit UNDER the middleware's own (`next start` sets them on the
+          // response before Proxy runs) — see evaluateBeforeMiddlewarePhase.
+          res.writeHead(mwRes.status, {
+            ...(resolution.resolvedHeaders
+              ? webHeadersToNodeHeaders(forwardableMiddlewareHeaders(resolution.resolvedHeaders))
+              : {}),
+            ...webHeadersToNodeHeaders(forwardableMiddlewareHeaders(mwRes.headers)),
+          });
           if (mwRes.body) {
             const reader = mwRes.body.getReader();
             try {
@@ -3442,6 +4357,8 @@ export function createDispatcher(options: DispatcherOptions) {
             notFoundIsPrerendered,
             distDir,
             runPreparedUseCache,
+            renderEdgeNotFound,
+            routeCacheKey,
           );
           return;
         }
@@ -3463,6 +4380,10 @@ export function createDispatcher(options: DispatcherOptions) {
               ? "/" + reqPath.slice(dataPrefix.length).replace(/\.json$/, "")
               : reqPath;
             let pagePath = decodeNextPathname(encodedPagePath);
+            // prerender-manifest routes and routeRegex never carry basePath; a document request
+            // does (the data-URL branch above already drops it). Comparing the prefixed path let
+            // every non-generated path under basePath slip past the guard (G9).
+            pagePath = stripBasePath(pagePath, basePath);
             // i18n requests arrive locale-prefixed (/en/blog/x — including data URLs
             // converted above), while the strict-route regexes and prerendered set are
             // unprefixed. Strip the prefix so a locale-prefixed request for a
@@ -3475,8 +4396,21 @@ export function createDispatcher(options: DispatcherOptions) {
               }
             }
             const isBypass = isVerifiedPreviewRequest(req);
+            // An RSC-variant handler (`/blog/[slug].rsc`, segment outputs) may carry a
+            // variant-shaped target; generated paths and the matchers are page pathnames.
+            const guardHandler = stripBasePath(handlerPathname, basePath);
+            if (rscParentCandidates(guardHandler, rscConfig)[0] !== undefined) {
+              pagePath = rscParentCandidates(pagePath, rscConfig)[0] ?? pagePath;
+            }
             if (
               !isBypass &&
+              // Next 16.5 forwards a Server Action to its worker's ROUTE PATTERN
+              // (`POST /products/[slug]` with x-action-forwarded) when the page that called it
+              // has gone; that "invokes the action, not a page navigation", so the entrypoint's
+              // own admission check skips every possible action (app-page-runtime.ts
+              // `!isPossibleServerAction`). Gating it here 404'd every retained closed-route
+              // action (dynamic-params-request-modes).
+              !isPossibleServerActionRequest(req) &&
               // N11: with `trailingSlash: true` the request path carries a slash while
               // prerender-manifest routes are keyed WITHOUT one — comparing the raw path
               // made every fallback:false prerender 404 (upstream normalizes the slash
@@ -3484,7 +4418,23 @@ export function createDispatcher(options: DispatcherOptions) {
               // served, i.e. the harness always AND production once a revalidate window
               // expires, so this was a live 404 for trailingSlash+fallback:false apps.
               !trailingSlashVariants(pagePath).some((variant) => prerenderedPaths.has(variant)) &&
-              strictDynamicRoutes.some((r) => r.pageRegex.test(pagePath))
+              strictDynamicMiss(
+                pagePath,
+                guardHandler,
+                // Only while routing selected THIS strict route. A strict template's regex
+                // can also match a path that routing correctly handed to a broader route:
+                // `pages/get-static-paths/[[...slug]]` (fallback: false) next to a root
+                // `pages/[[...optionalName]]` — `next start` renders the root catch-all for
+                // `/get-static-paths/hello/world`, and so does @next/routing (the strict
+                // route's draft-cookie `has` keeps it from matching), but a regex-only gate
+                // 404'd it (Next 16.5 e2e dynamic-optional-routing "should fall back to
+                // top-level catch-all"). strictDynamicMiss applies it inside EVERY any-match
+                // fallback, including the "manifest names the handler but no group" one.
+                (r) =>
+                  r.template === undefined ||
+                  strictRouteTemplate(handlerPathname, basePath, buildIdForData, i18nLocales) ===
+                    r.template,
+              )
             ) {
               await serveNotFound(
                 handlerLoader,
@@ -3497,6 +4447,8 @@ export function createDispatcher(options: DispatcherOptions) {
                 notFoundIsPrerendered,
                 distDir,
                 runPreparedUseCache,
+                renderEdgeNotFound,
+                routeCacheKey,
               );
               return;
             }
@@ -3507,8 +4459,15 @@ export function createDispatcher(options: DispatcherOptions) {
           // x-middleware-override-headers, and x-middleware-request-* headers.
           // The override list is authoritative: a listed header with no corresponding
           // x-middleware-request-* value means deletion. Merging would resurrect it.
+          const beforeMiddlewareForwardedHost = req.headers["x-forwarded-host"];
           applyMiddlewareRequestHeaders(req, resolution.middlewareRequestHeaders);
-          preserveServerActionAuthority(req);
+          const middlewareAuthoredForwardedHost =
+            resolution.middlewareRequestHeaders !== undefined &&
+            req.headers["x-forwarded-host"] !== beforeMiddlewareForwardedHost;
+          preserveServerActionAuthority(req, {
+            trustForwardedHost,
+            middlewareAuthoredForwardedHost,
+          });
 
           // Pool ownership is authoritative. A broad local dynamic template can match the
           // same concrete pathname as an exact route assigned elsewhere (for example an App
@@ -3517,6 +4476,22 @@ export function createDispatcher(options: DispatcherOptions) {
           // Shared static files have already returned through the fast path above; every
           // remaining foreign execution must go to its assigned pool.
           if (resolution.pool !== poolName) {
+            const rawHost = Array.isArray(req.headers.host)
+              ? req.headers.host[0]
+              : req.headers.host;
+            const rawForwardedHost = Array.isArray(req.headers["x-forwarded-host"])
+              ? req.headers["x-forwarded-host"][0]
+              : req.headers["x-forwarded-host"];
+            const authority = requestPublicAuthority(req, { trustForwardedHost });
+            const effectiveProtocol = authority.protocol ?? "http";
+            const hopHost = validatedHostToken(rawHost, effectiveProtocol);
+            const effectiveHopHost = middlewareAuthoredForwardedHost
+              ? validatedHostToken(rawForwardedHost, effectiveProtocol)
+              : authority.host;
+            const forwardedHostOverride =
+              effectiveHopHost !== undefined && effectiveHopHost !== hopHost
+                ? effectiveHopHost
+                : undefined;
             return proxyToPool(
               req,
               res,
@@ -3527,6 +4502,7 @@ export function createDispatcher(options: DispatcherOptions) {
               requestHeadTimeoutMs,
               executionDeadlineAt,
               proofHeaderNames,
+              forwardedHostOverride,
             );
           }
 
@@ -3552,6 +4528,8 @@ export function createDispatcher(options: DispatcherOptions) {
               notFoundIsPrerendered,
               distDir,
               runPreparedUseCache,
+              renderEdgeNotFound,
+              routeCacheKey,
             );
             return;
           }
@@ -3567,7 +4545,11 @@ export function createDispatcher(options: DispatcherOptions) {
             // Edge Pages/API entrypoints observe the public request pathname,
             // even after a rewrite, but receive the rewrite-added query. Do
             // not replace req.url with the internal invocation target.
-            const fullUrl = new URL(req.url!, `http://${req.headers.host ?? "localhost"}`);
+            const edgeAuthority = requestPublicAuthority(req, { trustForwardedHost });
+            const fullUrl = new URL(
+              req.url!,
+              `${edgeAuthority.protocol ?? "http"}://${edgeAuthority.host ?? "localhost"}`,
+            );
             if (resolution.invocationQuery) {
               for (const [key, value] of Object.entries(resolution.invocationQuery)) {
                 fullUrl.searchParams.delete(key);
@@ -3587,7 +4569,9 @@ export function createDispatcher(options: DispatcherOptions) {
               extractRouteParams(
                 handlerPathname,
                 resolution.routeMatches,
-                resolution.invokePath ?? fullUrl.pathname,
+                resolution.invokePath
+                  ? new URL(resolution.invokePath, "http://localhost").pathname
+                  : fullUrl.pathname,
               ) ?? {};
             const edgeRouteParams: Record<string, string | string[]> = {};
             const edgeRouteQueryParams: Record<string, string> = {};
@@ -3847,7 +4831,21 @@ export function createDispatcher(options: DispatcherOptions) {
             const aq = pprRoutes[candidate]?.allowQuery ?? capableAq;
             if (!aq) continue;
             platformStoreEligible = capableAq !== undefined && platformDocumentRequest;
-            const params = extractRouteParams(candidate, resolution.routeMatches ?? null) ?? {};
+            // routeMatches is null when routing matched a CONCRETE prerender
+            // (`/es/catalog/t1/items/b1`) and only the handler template is dynamic. Recover the
+            // values from the concrete invocation path, or every sibling collapses onto
+            // `template|nxtPlang=&nxtPtop=&...` — one fully-keyed store slot that replayed the
+            // first-served sibling's bytes for all of them (param-matching-routing: `/es/...`
+            // answered `en/t1/b1`, `/en/closed/100%25` answered `hello%20world`).
+            const params =
+              extractRouteParams(
+                candidate,
+                resolution.routeMatches ?? null,
+                manifestPathname(
+                  new URL(resolution.invokePath ?? req.url ?? "/", "http://localhost").pathname,
+                ),
+                "manifest",
+              ) ?? {};
             // The build emits nxtP-prefixed param names in allowQuery; extracted route
             // params are bare. Try both spellings (measured on the matrix fixture:
             // ["nxtPlang"] vs params.lang — unnormalized, every key per template collapsed).
@@ -3873,9 +4871,18 @@ export function createDispatcher(options: DispatcherOptions) {
           }
           // Platform replay: a seen, fully-keyed, stored entry is served without invoking
           // anything — the platform-cache behavior the matrix's fully-static cells assert.
+          // A tag-invalidated entry (revalidatePath/revalidateTag since it was stored) is dropped
+          // instead of replayed — the platform's edge cache purges by the same tags. Without
+          // this the store replayed build-era bytes forever after an on-demand revalidation
+          // (param-matching-routing revalidation, partial-fallback-shell-upgrade optional
+          // catch-all). The freed key may then be re-captured by the next serve.
+          let platformStoreInvalidated = false;
           if (platformCacheSeen && platformFullyKeyed && platformStoreEligible && platformKey) {
             const stored = platformResponseStore.get(platformKey);
-            if (stored && !res.writableEnded) {
+            if (stored && isPlatformEntryInvalidated?.(stored.tags, stored.storedAt)) {
+              platformResponseStore.delete(platformKey);
+              platformStoreInvalidated = true;
+            } else if (stored && !res.writableEnded && !needsCompleteDocument(stored.headers)) {
               res.writeHead(stored.status, { ...stored.headers, "x-vercel-cache": "HIT" });
               res.end(stored.body);
               return;
@@ -3924,8 +4931,7 @@ export function createDispatcher(options: DispatcherOptions) {
             const pprTags = pprInfo.tags;
             let shellStale = false;
             if (checkShellStale && pprTags && pprTags.length > 0) {
-              await prepareUseCacheOnce();
-              shellStale = await checkShellStale(pprTags);
+              shellStale = await runPreparedUseCache(() => checkShellStale(pprTags));
             }
             // Time-based revalidate window, same anchor as the concrete-seed path: a shell
             // with `revalidate: <seconds>` stops being injected once the window since BUILD
@@ -3936,7 +4942,12 @@ export function createDispatcher(options: DispatcherOptions) {
               typeof shellRevalidate !== "number" ||
               (shellRevalidate > 0 && Date.now() - deployedAt < shellRevalidate * 1000);
             const shellPath = path.resolve(process.cwd(), pprInfo.fallbackFilePath);
-            const shellAvailable = existsSync(shellPath);
+            const shellAvailable =
+              (canCachePrerenderFiles && smallFileCache?.peek(shellPath) !== undefined) ||
+              (await fsPromises.stat(shellPath).then(
+                (st) => st.isFile(),
+                () => false,
+              ));
             const shellUsable = !isServerAction && !shellStale && shellWithinWindow;
 
             // MATERIALIZATION READ: the platform cache (Valkey classic handler; get() owns
@@ -3973,9 +4984,10 @@ export function createDispatcher(options: DispatcherOptions) {
               // revalidation's output supersedes the build seed. Stored entries are written
               // under concrete request paths — a stored entry under the TEMPLATE key must
               // never serve (cross-sibling poisoning: /es/2 receiving /es/1's layout).
+              const platformStoreKey = await platformStorageKey(platformKey, handlerPathname);
               if (platformCache.readStored) {
                 platformEntry = await platformCache
-                  .readStored(platformKey, {
+                  .readStored(platformStoreKey, {
                     kind: "APP_PAGE",
                     ...(pprTags?.length ? { softTags: pprTags } : {}),
                   })
@@ -3988,12 +5000,14 @@ export function createDispatcher(options: DispatcherOptions) {
                 // the fs-mirror seed. The template rung is SEED-ONLY (readSeed); read()'s
                 // stored-first order would reintroduce template-stored serving.
                 platformEntry = await platformCache
-                  .read(platformKey, { kind: "APP_PAGE" })
+                  .read(platformStoreKey, { kind: "APP_PAGE" })
                   .catch(() => null);
                 if (!platformEntry && templateKey !== platformKey) {
                   platformEntry = platformCache.readSeed
                     ? await platformCache
-                        .readSeed(templateKey, { kind: "APP_PAGE" })
+                        .readSeed(await platformStorageKey(templateKey, handlerPathname), {
+                          kind: "APP_PAGE",
+                        })
                         .catch(() => null)
                     : null;
                 }
@@ -4098,7 +5112,8 @@ export function createDispatcher(options: DispatcherOptions) {
               entryValue?.kind === "APP_PAGE" &&
               entryHtml !== undefined &&
               entryPostponed === undefined &&
-              isPprDocumentRequest
+              isPprDocumentRequest &&
+              !needsCompleteDocument(entryValue.headers)
             ) {
               res.writeHead(entryValue.status ?? 200, {
                 "content-type": "text/html; charset=utf-8",
@@ -4118,12 +5133,30 @@ export function createDispatcher(options: DispatcherOptions) {
             // handler, and schedules its own background revalidation when the entry is
             // tag-stale.
             const isDynamicRsc = pprRequestKind === "dynamic-rsc";
+            // For htmlLimitedBots: resuming onto
+            // a shell is a request-specific render of THAT shell — the entrypoint consumes the
+            // supplied postponed state even for a bot (app-page-runtime.ts: its own bot bypass,
+            // shouldForceDynamicPPRRender, only clears isSSG) — and a shell marked
+            // `x-next-prelude-metadata: 0` has already closed its head without the metadata an
+            // HTML-limited bot reads. Such a bot gets no shell and no postponed state: minimal
+            // with nothing supplied, the entrypoint renders it a complete document, as on the
+            // reference platform (bypass on bot UA AND cached marker). Browsers, RSC and segment
+            // requests keep the shell; a shell with its metadata in the head serves bots too.
+            // The marker is the injected shell's own: the stored entry's, else the build's.
+            const limitedBotDocument =
+              isPprDocumentRequest &&
+              needsCompleteDocument(
+                entryPostponed !== undefined && entryHtml !== undefined
+                  ? entryValue?.headers
+                  : pprInfo.initialHeaders,
+              );
             // A STORED entry's postponed token injects even when the SEED is stale — the
             // stored entry passed the handler's own tag check. The disk-shell path keeps
             // the shellUsable gate.
             if (
               !isDynamicRsc &&
               !stalePlatformEntry &&
+              !limitedBotDocument &&
               (entryPostponed !== undefined || (shellUsable && shellAvailable))
             ) {
               const meta = ((req as any)[NEXT_REQUEST_META] as Record<string, unknown>) ?? {};
@@ -4160,7 +5193,13 @@ export function createDispatcher(options: DispatcherOptions) {
                       }),
                 };
               }
-            } else if (!incrementalCacheShared && !isDynamicRsc && !staleDocument) {
+            } else if (
+              !incrementalCacheShared &&
+              !isDynamicRsc &&
+              !staleDocument &&
+              // The shell is fine; this bot just cannot use it. Nothing to regenerate.
+              !limitedBotDocument
+            ) {
               // Without a shared incremental handler, the foreground request degrades to the
               // live render and the adapter retains its legacy per-process fill. When a shared
               // handler IS registered, the non-minimal entrypoint's ResponseCache owns both the
@@ -4196,6 +5235,17 @@ export function createDispatcher(options: DispatcherOptions) {
               : pprCapableCandidates.some((candidate) => pprCapableResumeRoutes.has(candidate))
                 ? "runtime-capture"
                 : "none";
+          // A shell-less template whose build-declared cache key omits some of its params
+          // (Next 16.5's blocking-entry allowQuery filter). Read from the template's own
+          // pprCapableRoutes entry, independent of which candidate supplied platformKey above.
+          const deferredParams = pprCapableCandidates.some((candidate) => {
+            const capableAq = (
+              pprCapableRouteMap[candidate] as { allowQuery?: string[] } | undefined
+            )?.allowQuery;
+            if (!capableAq) return false;
+            const keyed = new Set(capableAq.map((p) => (p.startsWith("nxtP") ? p.slice(4) : p)));
+            return templateParamNames(candidate).some((name) => !keyed.has(name));
+          });
           const pprDecision = decidePprInvocation({
             routeKind: pprRouteKind,
             requestKind: pprRequestKind,
@@ -4203,21 +5253,48 @@ export function createDispatcher(options: DispatcherOptions) {
             entrypointOwnsPprShell,
             partialPrefetching,
             platformFullyKeyed,
+            deferredParams,
             shellInjected: pprShellInjected,
             staleStoredEntry: stalePlatformEntry,
           });
 
           // First serve of a fully-keyed platform entry — record it so later
           // serves of the same key replay the stored bytes (see the early-serve above).
+          // Never from an HTML-limited bot: its complete render must not become the entry every
+          // later visitor is replayed (the reference platform does not cache a bypassed request).
           const storeCapture =
-            platformFullyKeyed && !platformCacheSeen && platformKey && platformStoreEligible
+            platformFullyKeyed &&
+            (!platformCacheSeen || platformStoreInvalidated) &&
+            platformKey &&
+            platformStoreEligible &&
+            !(isHtmlLimitedBot && isHtmlLimitedBot(userAgent))
               ? captureResponseForStore(res, PLATFORM_STORE_MAX_BODY)
               : undefined;
 
-          await runPreparedUseCache(async () => {
+          // `"use cache"` is an App Router (`cacheComponents`) directive — Pages Router handlers
+          // (`PAGES`, `PAGES_API`) never consult the use-cache handler. Skipping the pre-invocation
+          // Valkey tag-epoch round-trip keeps Pages traffic off the Valkey critical path.
+          const runWithUseCacheScope: RunPreparedUseCache =
+            handlerOutputInfo?.type === "PAGES" || handlerOutputInfo?.type === "PAGES_API"
+              ? (callback) => callback()
+              : runPreparedUseCache;
+          // See bypassesExpiredConcretePprSignal: dynamic-RSC navigations and Server Actions get
+          // `null` (not `-1`) for a hard-expired concrete PPR entry so Next never resumes from
+          // its purged postponed RDC.
+          const bypassExpiredConcretePprSignal = bypassesExpiredConcretePprSignal({
+            method: req.method,
+            rsc: req.headers[rscRequestHeader],
+            routerPrefetch: req.headers["next-router-prefetch"],
+            segmentPrefetch: req.headers[segmentPrefetchHeader],
+            nextAction: req.headers["next-action"],
+            contentType: req.headers["content-type"],
+          });
+
+          const invokeLocal = async () => {
             const handler = await handlerLoader.load(handlerPathname);
             await localHandlerInvoker({
               handler,
+              distDir,
               req,
               res,
               matchedPathname: handlerPathname,
@@ -4292,7 +5369,20 @@ export function createDispatcher(options: DispatcherOptions) {
                 isVerifiedPreviewRequest(req) ||
                 ((emulatePlatformCache || incrementalCacheShared) &&
                   !!dispatchStaticAsset?.prerender &&
-                  !dispatchStaticAsset.ppr) ||
+                  !dispatchStaticAsset.ppr &&
+                  // Only a READ of a prerendered route handler may enter Next's response cache.
+                  // Non-minimal, an OPTIONS request was answered from the stored GET entry (200,
+                  // the GET body), and the regeneration it triggered stored the auto-implemented
+                  // 204 as the route's entry, so the next GET answered 204 (measured on
+                  // use-cache-route-handler-only; the same rung serves Valkey in production).
+                  // Minimal, Next runs the method's own handler and the cache is untouched:
+                  // auto-implemented OPTIONS answers a bare 204, as on the reference platform
+                  // (Next 16.5 e2e use-cache-route-handler-only, deploy expectation).
+                  !(
+                    handlerOutputInfo?.type === "APP_ROUTE" &&
+                    req.method !== "GET" &&
+                    req.method !== "HEAD"
+                  )) ||
                 // N13: a concrete path served through an SSG/ISR app template has no build
                 // artifact of its own (`/rewrite/not-broken` behind `/rewrite/[slug]`).
                 // Minimal mode makes the entrypoint re-render it every time and emit NO
@@ -4343,11 +5433,51 @@ export function createDispatcher(options: DispatcherOptions) {
               buildFallbackBacked: !!pprInfo,
               ...(platformCacheSeen !== undefined ? { platformCacheSeen } : {}),
               ...(revalidate ? { revalidate } : {}),
+              // Documents and navigations of an App Router page only: Server Actions, resumes,
+              // and prefetches never answer from a page entry, and a verified draft render must
+              // show the draft's own failure.
+              ...(handlerOutputInfo?.type === "APP_PAGE" &&
+              (pprRequestKind === "capturable-document" || pprRequestKind === "dynamic-rsc") &&
+              !isVerifiedPreviewRequest(req)
+                ? {
+                    staleOnError: staleOnErrorFor(
+                      req,
+                      handlerPathname,
+                      rscParentCandidates(
+                        manifestPathname(
+                          new URL(resolution.invokePath ?? req.url ?? "/", "http://localhost")
+                            .pathname,
+                        ),
+                        rscConfig,
+                      ).at(-1) ??
+                        manifestPathname(
+                          new URL(resolution.invokePath ?? req.url ?? "/", "http://localhost")
+                            .pathname,
+                        ),
+                      pprRequestKind === "dynamic-rsc",
+                      needsCompleteDocument,
+                    ),
+                  }
+                : {}),
+              trustForwardedHost,
             });
-          });
+          };
+          // The request context wraps the whole invocation, Pages included: the incremental cache
+          // handler (not the use-cache scope) is what reads the bypass signal.
+          await runWithIncrementalCacheRequestContext({ bypassExpiredConcretePprSignal }, () =>
+            runWithUseCacheScope(invokeLocal),
+          );
           if (storeCapture && platformKey) {
             const entry = storeCapture.finish();
-            if (entry && entry.status === 200) storePlatformResponse(platformKey, entry);
+            // Only entries that carry their cache tags are replayable: those are minimal renders,
+            // whose bytes the platform owns. A non-minimal serve (Next's own incremental cache
+            // answered, emulated SSG templates) omits `x-next-cache-tags`, and Next's cache
+            // already serves it and honors revalidatePath — replaying a tag-less copy here could
+            // never be invalidated (param-matching-routing `/en/closed/known` kept its build
+            // generation forever).
+            if (entry && entry.status === 200 && entry.tags.length > 0) {
+              storePlatformResponse(platformKey, entry);
+            }
           }
           return;
         }
@@ -4370,6 +5500,7 @@ const ASSERTED_BY_THIS_HOP: Record<string, true> = {
   "x-mw-response-status": true,
   "x-invoke-query": true,
   [INTERNAL_EXECUTION_DEADLINE_HEADER]: true,
+  [INTERNAL_FORWARDED_HOST_HEADER]: true,
   [INTERNAL_DISPATCH_PROOF_HEADER]: true,
 };
 
@@ -4383,6 +5514,7 @@ function proxyToPool(
   proxyTimeoutMs: number = PROXY_TIMEOUT_MS,
   executionDeadlineAt?: number,
   proofHeaderNames?: readonly string[] | undefined,
+  forwardedHostOverride?: string | undefined,
 ): Promise<void> {
   return new Promise((resolve) => {
     let deadlineExceeded = false;
@@ -4396,7 +5528,14 @@ function proxyToPool(
       ...stripRequestHopByHopHeaders(req.headers),
       "x-output-id": resolution.matchedPathname,
       "x-matched-pathname": resolution.matchedPathname,
-      "x-route-matches": resolution.routeMatches ? JSON.stringify(resolution.routeMatches) : "",
+      // Only when there are matches. An empty value is NOT "absent" to the receiving pool:
+      // parseDispatchRouteMatches JSON-parses it, fails, marks the ext-dispatch metadata invalid
+      // and falls through to Phase 1 — re-running middleware on every cross-pool hop of a
+      // non-dynamic route even though the proof verified (caught live on k3d). The edge
+      // (routing-service handler.ts) already omits the header when there are no matches.
+      ...(resolution.routeMatches
+        ? { "x-route-matches": JSON.stringify(resolution.routeMatches) }
+        : {}),
       // Rewrite invocation target (path+query with repeated destination keys restored). The
       // public req.url is forwarded as-is above — and stays the entrypoint's req.url — so
       // without these the target pool's dispatch has no rewrite target at all: the handler
@@ -4432,6 +5571,14 @@ function proxyToPool(
       INTERNAL_DISPATCH_PROOF_HEADER,
     ]) {
       if (!(h in ASSERTED_BY_THIS_HOP)) delete forwardHeaders[h];
+    }
+    // x-route-matches is asserted only when present above; never let an inherited value ride
+    // through as trusted input when this hop has no matches to assert.
+    if (!resolution.routeMatches) delete forwardHeaders["x-route-matches"];
+    if (forwardedHostOverride !== undefined) {
+      forwardHeaders[INTERNAL_FORWARDED_HOST_HEADER] = forwardedHostOverride;
+    } else {
+      delete forwardHeaders[INTERNAL_FORWARDED_HOST_HEADER];
     }
 
     // The trust credential is a per-request PROOF, never the raw secret (routing-common.ts

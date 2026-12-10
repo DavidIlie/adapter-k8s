@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  bypassesExpiredConcretePprSignal,
   classifyPprRequest,
   decidePprInvocation,
   type PprInvocationDecisionInput,
@@ -97,6 +98,20 @@ describe("decidePprInvocation", () => {
       capturePostponedState: true,
     },
     {
+      // Next 16.5 strips never-prerenderable params from a blocking entry's cache key; the
+      // non-minimal entrypoint defers them into its own shared shell entry and resumes.
+      name: "lets Next defer params a shell-less runtime PPR cache key strips",
+      input: { routeKind: "runtime-capture", deferredParams: true },
+      forceNonMinimal: true,
+      capturePostponedState: false,
+    },
+    {
+      name: "ignores deferred params outside the shell-less runtime class",
+      input: { routeKind: "build-shell", deferredParams: true, shellInjected: true },
+      forceNonMinimal: false,
+      capturePostponedState: false,
+    },
+    {
       name: "lets Next own actions or existing resumes on shell-less runtime PPR",
       input: { routeKind: "runtime-capture", requestKind: "noncapturable-document" },
       forceNonMinimal: true,
@@ -141,4 +156,67 @@ describe("decidePprInvocation", () => {
       });
     });
   }
+});
+
+describe("bypassesExpiredConcretePprSignal", () => {
+  const bypass = (
+    over: Partial<Parameters<typeof bypassesExpiredConcretePprSignal>[0]> = {},
+  ): boolean =>
+    bypassesExpiredConcretePprSignal({
+      method: "GET",
+      rsc: undefined,
+      routerPrefetch: undefined,
+      segmentPrefetch: undefined,
+      nextAction: undefined,
+      contentType: undefined,
+      ...over,
+    });
+
+  it.each([
+    ["document", {}, false],
+    ["HEAD document", { method: "HEAD" }, false],
+    ["dynamic RSC navigation", { rsc: "1" }, true],
+    ["runtime prefetch (rsc without router prefetch)", { rsc: "1" }, true],
+    ["static prefetch", { rsc: "1", routerPrefetch: "1" }, false],
+    [
+      "static segment prefetch (with router prefetch 1)",
+      { rsc: "1", routerPrefetch: "1", segmentPrefetch: "/_tree" },
+      false,
+    ],
+    [
+      "segment header without router prefetch 1 (dynamic RSC navigation in Next)",
+      { rsc: "1", segmentPrefetch: "/_tree" },
+      true,
+    ],
+    [
+      "runtime prefetch 2 with unmatched segment header (dynamic RSC in Next)",
+      { rsc: "1", routerPrefetch: "2", segmentPrefetch: "/no-such-segment" },
+      true,
+    ],
+    ["fetch Server Action", { method: "POST", nextAction: "abc", contentType: "text/plain" }, true],
+    [
+      "JSON-body Server Action",
+      { method: "POST", nextAction: "abc", contentType: "application/json" },
+      true,
+    ],
+    [
+      "form Server Action",
+      { method: "POST", contentType: "application/x-www-form-urlencoded" },
+      true,
+    ],
+    [
+      "multipart Server Action",
+      { method: "POST", contentType: "multipart/form-data; boundary=x" },
+      true,
+    ],
+    ["lower-case post method", { method: "post", nextAction: "abc" }, true],
+    ["GET with a forged Next-Action header", { nextAction: "abc" }, false],
+    [
+      "plain JSON POST without Next-Action",
+      { method: "POST", contentType: "application/json" },
+      false,
+    ],
+  ] as const)("%s → %s", (_name, over, expected) => {
+    expect(bypass(over)).toBe(expected);
+  });
 });

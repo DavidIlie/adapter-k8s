@@ -526,6 +526,42 @@ describe("handleWebSocketUpgrade", () => {
     },
   );
 
+  // the boundary decides x-forwarded-host in
+  // req.headers; the raw parser views must not keep the client's own value for user code.
+  it("mirrors the boundary's x-forwarded-host decision into rawHeaders and headersDistinct", async () => {
+    const upgradeHandler = vi.fn(async (_context, { node }) => {
+      expect(node.req.headers["x-forwarded-host"]).toBe("example.com");
+      const raw: string[] = node.req.rawHeaders;
+      const forwarded = raw.filter((_value, index) =>
+        index % 2 === 1 ? raw[index - 1]!.toLowerCase() === "x-forwarded-host" : false,
+      );
+      expect(forwarded).toEqual(["example.com"]);
+      expect(node.req.headersDistinct["x-forwarded-host"]).toEqual(["example.com"]);
+      return { upgraded: true, statusCode: 101 };
+    });
+    const { deps } = dependencies({ upgradeHandler });
+    const req = request(undefined, { "X-Forwarded-Host": "evil.test" });
+    req.rawHeaders = Object.entries(req.headers).flatMap(([name, value]) =>
+      Array.isArray(value) ? value.flatMap((entry) => [name, entry]) : [name, value],
+    );
+    (req as { headersDistinct?: Record<string, string[]> }).headersDistinct = Object.fromEntries(
+      Object.entries(req.headers).map(([name, value]) => [
+        name.toLowerCase(),
+        Array.isArray(value) ? value : [String(value)],
+      ]),
+    );
+    // The shared trust boundary (createPoolServer) already rewrote the normalized header.
+    delete (req.headers as Record<string, unknown>)["X-Forwarded-Host"];
+    req.headers["x-forwarded-host"] = "example.com";
+    const { socket } = captureSocket();
+
+    await expect(handleWebSocketUpgrade(deps, req, socket, Buffer.alloc(0))).resolves.toBe(
+      "accepted-local",
+    );
+    expect(upgradeHandler).toHaveBeenCalledOnce();
+    socket.destroy();
+  });
+
   it("preserves only framework-authored middleware cookies into the generated request", async () => {
     const middlewareRequestHeaders = new Headers({
       host: "example.com",

@@ -15,6 +15,7 @@
 // regenerates), so the per-process `tags-manifest.external` check Next also runs is irrelevant here.
 import { decodeNextPathname } from "../../next-runtime/pathname.js";
 import type { ValkeyClient } from "./client.js";
+import { readIncrementalCacheRequestContext } from "./request-context.js";
 import { sampleValkeyClock } from "./valkey-clock.js";
 import { logErrorRateLimited, maxCacheEntryBytes, wallClockNow, warnOnce } from "./stream-codec.js";
 import {
@@ -260,9 +261,16 @@ interface StoredEntry {
  * otherwise become disjoint cache entries. `decodeNextPathname` mirrors Next's segment decoder:
  * it exposes UTF-8 text without collapsing encoded and double-encoded path delimiters into one
  * identity. Only pathname-like keys participate; FETCH/image keys are opaque hashes and never
- * start with `/`. */
+ * start with `/`.
+ *
+ * Next 16.4+ route-cache keys (`/route-cache/<kind>/<sha256>/$<path>`) are already canonical:
+ * IncrementalCache derives them from the decoded resolvedPathname (or a shell template), the
+ * build names its seed files by them, and the pool reads them with the same decoded manifest
+ * pathname. Decoding them again turned a slug whose TEXT is `literal%20value` into
+ * `literal value`, so every direct pool read missed it (review M3) and two distinct pages
+ * (`/literal%2520value` and `/literal%20value`) shared one entry. */
 function canonicalPathCacheKey(cacheKey: string): string {
-  if (!cacheKey.startsWith("/")) return cacheKey;
+  if (!cacheKey.startsWith("/") || cacheKey.startsWith("/route-cache/")) return cacheKey;
   return decodeNextPathname(cacheKey);
 }
 
@@ -305,6 +313,99 @@ function staleByTagLastModified(
   const expire = entry.expireSeconds;
   if (!allowNegative && typeof expire === "number" && expire * 1000 + shifted < now) return -1;
   return shifted;
+}
+
+/**
+ * Whether a hard-expired concrete PPR APP_PAGE read should return `{ lastModified: -1, value }`
+ * instead of `null`.
+ *
+ * Next's `IncrementalCache.get` maps `lastModified: -1` to `isStale = -1`, which `ResponseCache`
+ * treats as blocking (never early-resolved) and passes as `previousCacheEntry` to
+ * `app-page-runtime`'s `responseGenerator`. Seeing `previousCacheEntry.isStale === -1`,
+ * `app-page-runtime` sets `isOnDemandRevalidate = true` and `fallbackMode = BLOCKING_STATIC_RENDER`
+ * (`app-page-runtime.ts:1325-1331`), re-rendering the concrete page fresh without consulting the
+ * blocking template fallback. Returning `null` instead triggers `partialPrefetching`'s
+ * `isFallback: true` template lookup, which also misses after a shared layout/tag invalidation and
+ * hits an upstream Next build/runtime asymmetry (`build/index.ts:3489` renders the template shell
+ * with `_allowEmptyStaticShell: !throwOnEmptyStaticShell`, while `app-page-runtime.ts:1421` passes
+ * `allowEmptyStaticShell: isInstantNavigationTest || undefined`) → persistent 500
+ * `NEXT_STATIC_GEN_BAILOUT` across every Valkey-backed replica until the next deploy.
+ *
+ * Scoped strictly to non-peek concrete PPR APP_PAGE reads for document/prefetch requests:
+ * - dispatch peeks must never serve expired content;
+ * - dynamic-RSC navigations, runtime prefetches, and Server Actions set
+ *   `bypassExpiredConcretePprSignal` via request-scoped ALS: those requests never take the
+ *   template path (`!isRSCRequest || isStaticPrefetchRequest`), and on Next 16.3.8+ returning `-1`
+ *   causes `response: "empty"` routes to reuse the expired entry's postponed RDC instead of
+ *   rendering fresh;
+ * - non-PPR `fallback: true` routes keep their fallback shell;
+ * - `isFallback: true` template reads still return `null` on hard expiry (the template's
+ *   `postponed` RDC carries build-time `"use cache"` entries, so exempting hard expiry would
+ *   replay purged data).
+ *
+ * Note for rebases onto seed-distrust / rollback-birth branches (`gemini/valkey-hotpath`): keep
+ * this `-1` return ONLY in `prunedBefore` / `areTagsExpired` branches after `recordRenderStart`,
+ * NEVER in the seed-distrust or incarnation-mismatch branches (which must remain fail-closed
+ * `null`), and keep the `hardExpiredSignaledValues` WeakSet guard in `set()` before any
+ * render-start watermark or Valkey write.
+ */
+function shouldSignalExpiredConcretePpr(ctx: GetCtx, peek: boolean): boolean {
+  return (
+    !peek &&
+    ctx.kind === "APP_PAGE" &&
+    ctx.isRoutePPREnabled === true &&
+    ctx.isFallback !== true &&
+    !readIncrementalCacheRequestContext()?.bypassExpiredConcretePprSignal
+  );
+}
+
+/**
+ * Re-attach `x-next-cache-tags` on non-peek build-seed values handed to Next.
+ * `build-seed-index` strips that header so dispatch serving reads (`peek`) never leak it, but
+ * Next's (16.3.8+) `ResponseCache.retainPreviousCacheEntry` re-`set()`s the returned value verbatim
+ * with no tags in `SetCtx` when a regeneration fails. Without `x-next-cache-tags` on
+ * `value.headers`, `extractTags` stores `tags: []` and pins the retained copy beyond reach of
+ * future `revalidateTag` / `revalidatePath` calls until TTL expiry (pre-existing on soft SWR too).
+ * Next strips `x-next-cache-tags` itself on non-minimal responses (`app-page-runtime.ts`).
+ */
+function withSeedCacheTags(
+  value: Record<string, unknown>,
+  tags: string[],
+): Record<string, unknown> {
+  if (tags.length === 0) return value;
+  const rawHeaders = value.headers;
+  const headers: Record<string, unknown> =
+    rawHeaders && typeof rawHeaders === "object" && !Array.isArray(rawHeaders)
+      ? { ...(rawHeaders as Record<string, unknown>) }
+      : {};
+  const hasTagHeader = Object.keys(headers).some(
+    (name) => name.toLowerCase() === NEXT_CACHE_TAGS_HEADER,
+  );
+  if (hasTagHeader) return value;
+  headers[NEXT_CACHE_TAGS_HEADER] = tags.join(",");
+  return { ...value, headers };
+}
+
+/**
+ * Whether a build seed is an empty blocking PPR fallback shell (`isFallback: true`, 0-byte `html`,
+ * non-empty `postponed`). The shell's `postponed` state DOES carry a serialized Resume Data Cache
+ * of build-time `"use cache"` results, so hard expiry MUST still return `null`. For SOFT staleness
+ * only (`revalidateTag(..., "max")`), suppressing the `-1` stale signal matches `next start`'s
+ * SWR 200 instead of turning soft staleness into a blocking fallback render (`NEXT_STATIC_GEN_BAILOUT`).
+ */
+function isEmptyFallbackShell(ctx: GetCtx, value: unknown): boolean {
+  const maybeAppPage = value as
+    | { kind?: unknown; html?: unknown; postponed?: unknown }
+    | null
+    | undefined;
+  return (
+    ctx.isFallback === true &&
+    maybeAppPage?.kind === "APP_PAGE" &&
+    (maybeAppPage.html === "" ||
+      (Buffer.isBuffer(maybeAppPage.html) && maybeAppPage.html.length === 0)) &&
+    typeof maybeAppPage.postponed === "string" &&
+    maybeAppPage.postponed.length > 0
+  );
 }
 
 /**
@@ -458,6 +559,13 @@ export class ValkeyIncrementalCacheHandler {
   private readonly prefix: string;
   private readonly tagsKey: string;
   private readonly seedLookup: ValkeyIncrementalCacheOptions["seedLookup"];
+  /**
+   * Values returned with `lastModified: -1` solely because `areTagsExpired` matched on a concrete
+   * PPR read. Next's (16.3.8+) `ResponseCache.retainPreviousCacheEntry` re-`set()`s the same object
+   * reference verbatim when regeneration fails; skipping those writes prevents a failed render
+   * from laundering an explicitly purged entry back into Valkey as fresh.
+   */
+  private readonly hardExpiredSignaledValues = new WeakSet<object>();
 
   constructor(options: ValkeyIncrementalCacheOptions) {
     this.client = options.client;
@@ -477,6 +585,13 @@ export class ValkeyIncrementalCacheHandler {
 
   private fetchTagsKey(cacheKey: string): string {
     return `${this.prefix}inc-fetch-tags:${cacheKey}`;
+  }
+
+  private signalHardExpiredConcretePpr(value: CacheHandlerValue["value"]): CacheHandlerValue {
+    if (value && typeof value === "object") {
+      this.hardExpiredSignaledValues.add(value);
+    }
+    return { lastModified: -1, value };
   }
 
   /**
@@ -553,6 +668,7 @@ export class ValkeyIncrementalCacheHandler {
     cacheKey: string,
     ctx: GetCtx,
     peek: boolean,
+    ignoreTagExpiry = false,
   ): Promise<CacheHandlerValue | null> {
     if (!this.seedLookup) return null;
     try {
@@ -573,7 +689,9 @@ export class ValkeyIncrementalCacheHandler {
               ctx.tags,
               DURABLE_TTL_SECONDS,
             )
-          : seed.value;
+          : !peek && !isEmptyFallbackShell(ctx, seed.value)
+            ? withSeedCacheTags(seed.value, seed.tags)
+            : seed.value;
       const tags =
         ctx.kind === "FETCH"
           ? [...capTags(ctx.tags ?? []), ...capTags(ctx.softTags ?? [])]
@@ -583,7 +701,13 @@ export class ValkeyIncrementalCacheHandler {
       // A build seed necessarily predates every event in this build-namespaced runtime manifest.
       // Its filesystem mtime belongs to the build host's clock, so compare runtime events against
       // zero instead of mixing that third clock domain with Valkey's timestamps.
-      if (areTagsExpired(tags, 0, manifest, clock.serverNow)) return null;
+      // getRetained (stale-if-error) wants the seed even then: right after a deploy it is the
+      // only good copy a failed regeneration can fall back to.
+      if (!ignoreTagExpiry && areTagsExpired(tags, 0, manifest, clock.serverNow)) {
+        return shouldSignalExpiredConcretePpr(ctx, peek)
+          ? this.signalHardExpiredConcretePpr(value as CacheHandlerValue["value"])
+          : null;
+      }
       const staleByTag = areTagsStale(tags, 0, manifest);
       const seedRevalidate =
         ctx.kind === "FETCH" && typeof seed.value.revalidate === "number"
@@ -605,7 +729,11 @@ export class ValkeyIncrementalCacheHandler {
           ...(staleByTag || staleByAge ? { isStale: true } : {}),
         };
       }
-      const signalStale = staleByTag || (ctx.kind === "FETCH" && staleByAge);
+      // Sits after hard expiry (and after seed-distrust / rollback-birth checks on rebased
+      // branches): soft-stale empty fallback shells stay SWR-servable like `next start` instead
+      // of getting `lastModified: -1` (no numeric revalidate) and tripping blocking BAILOUT.
+      const signalStale =
+        !isEmptyFallbackShell(ctx, value) && (staleByTag || (ctx.kind === "FETCH" && staleByAge));
       const result = {
         lastModified: signalStale
           ? staleByTagLastModified(
@@ -652,6 +780,16 @@ export class ValkeyIncrementalCacheHandler {
     return this.getImpl(cacheKey, ctx, { skipSeed: false, peek: true });
   }
 
+  /**
+   * The last successfully stored value even after its tags expired (then the seed). Serving-only:
+   * dispatch uses it to keep answering with the previous page when a regeneration render fails,
+   * the stale-if-error behaviour of Vercel's ISR. A tag-expired value stays in Valkey for its
+   * bounded TTL (see getImpl), so it is still readable here.
+   */
+  async getRetained(cacheKey: string, ctx: GetCtx = {}): Promise<CacheHandlerValue | null> {
+    return this.getImpl(cacheKey, ctx, { skipSeed: false, peek: true, ignoreTagExpiry: true });
+  }
+
   async get(cacheKey: string, ctx: GetCtx = {}): Promise<CacheHandlerValue | null> {
     cacheKey = canonicalPathCacheKey(cacheKey);
     return this.getImpl(cacheKey, ctx, { skipSeed: false, peek: false });
@@ -660,13 +798,17 @@ export class ValkeyIncrementalCacheHandler {
   private async getImpl(
     cacheKey: string,
     ctx: GetCtx,
-    { skipSeed, peek }: { skipSeed: boolean; peek: boolean },
+    {
+      skipSeed,
+      peek,
+      ignoreTagExpiry = false,
+    }: { skipSeed: boolean; peek: boolean; ignoreTagExpiry?: boolean },
   ): Promise<CacheHandlerValue | null> {
     try {
       const raw = await this.client.get(this.entryKey(cacheKey));
-      if (!raw) return skipSeed ? null : this.seedFallback(cacheKey, ctx, peek);
+      if (!raw) return skipSeed ? null : this.seedFallback(cacheKey, ctx, peek, ignoreTagExpiry);
       const entry = parseStoredEntry(raw);
-      if (!entry) return skipSeed ? null : this.seedFallback(cacheKey, ctx, peek); // corrupt entry → seed, else miss (L5)
+      if (!entry) return skipSeed ? null : this.seedFallback(cacheKey, ctx, peek, ignoreTagExpiry); // corrupt entry → seed, else miss (L5)
 
       let value = decodeValue(entry.value);
       if (ctx.kind === "FETCH") {
@@ -686,10 +828,12 @@ export class ValkeyIncrementalCacheHandler {
           : [...entry.tags, ...(ctx.softTags ?? ctx.tags ?? [])];
       const manifest = await this.tagStates(tags);
       const clock = await sampleValkeyClock(this.client, this.now);
-      if (areTagsExpired(tags, entry.lastModified, manifest, clock.serverNow)) {
+      if (!ignoreTagExpiry && areTagsExpired(tags, entry.lastModified, manifest, clock.serverNow)) {
         // Leave the expired value for its bounded TTL. A blind DEL after this read can race a
         // concurrent regeneration and delete the fresh replacement.
-        return null; // hard-revalidated → miss → Next regenerates + calls set
+        return shouldSignalExpiredConcretePpr(ctx, peek)
+          ? this.signalHardExpiredConcretePpr(value)
+          : null;
       }
       // A stale (SWR) tag must make Next serve this value and revalidate BEHIND the request —
       // never block on a fresh render (N80, see `staleByTagLastModified`).
@@ -743,6 +887,13 @@ export class ValkeyIncrementalCacheHandler {
     data: Record<string, unknown> | null,
     ctx: SetCtx = {},
   ): Promise<void> {
+    if (data && typeof data === "object" && this.hardExpiredSignaledValues.has(data)) {
+      // M2b: Next's (16.3.8+) ResponseCache.retainPreviousCacheEntry re-set()s the previous entry's
+      // value verbatim when regeneration fails. Skip storing a value we handed back solely with
+      // `lastModified: -1` for hard expiry so a failed render cannot launder purged data back
+      // into Valkey as fresh; leave the key expired so the next request retries.
+      return;
+    }
     cacheKey = canonicalPathCacheKey(cacheKey);
     try {
       // `null` is a real cached value (Next stores it for not-found / 404 responses) — keep it as an

@@ -33,7 +33,7 @@ BUILD_CPUS="${ADAPTER_K8S_BUILD_CPUS:-4}"
 BUILD_MAX_OLD_SPACE_MB="${ADAPTER_K8S_BUILD_MAX_OLD_SPACE_MB:-4096}"
 export BUILD_CPUS BUILD_MAX_OLD_SPACE_MB
 adapter_pack_lock_acquired=0
-DEPLOY_LOG=".adapter-deploy.log"
+DEPLOY_LOG="${TEST_DIR}/.adapter-deploy.log"
 
 cleanup_adapter_pack_lock() {
   if [ "$adapter_pack_lock_acquired" -eq 1 ]; then
@@ -49,11 +49,18 @@ cleanup_adapter_pack_dir() {
   fi
 }
 
-# On failure, dump the deploy log so the test harness shows it.
-# The harness runs this script with stderr inherited (lost to the console) and
-# only embeds stdout in the thrown error, so failure diagnostics must go to
-# stdout to end up in the .results.json files. The URL-on-stdout contract only
-# applies on success.
+# On failure, dump the deploy log so the test harness shows it. The URL-on-stdout
+# contract only applies on success.
+#
+# The dump is the WHOLE log and the only copy of it the harness sees:
+#   - Up to Next 16.3 the harness inherits this script's stderr (console only) and
+#     keeps stdout alone as `next.cliOutput`, so diagnostics must reach stdout.
+#   - From Next 16.5 it keeps `stdout + stderr` as `next.cliOutput`.
+# Build-failure suites count diagnostics in that output with exact totals
+# (cache-components-segment-configs: the `runtime` error exactly 7 times;
+# cache-components-edge-deduplication: a location exactly once). A 150-line tail
+# cut errors off, and teeing stderr as well printed every error twice on 16.5. So
+# stderr goes to the log file only, and a failure prints the full log once.
 on_exit() {
   local exit_code=$?
   cleanup_adapter_pack_lock
@@ -61,8 +68,8 @@ on_exit() {
   if [ "$exit_code" -ne 0 ]; then
     echo "=== DEPLOY FAILED (exit ${exit_code}) ==="
     if [ -f "$DEPLOY_LOG" ]; then
-      echo "=== Deploy log (last 150 lines) ==="
-      tail -n 150 "$DEPLOY_LOG"
+      echo "=== Deploy log ==="
+      cat "$DEPLOY_LOG"
     fi
     if [ -f ".adapter-server.log" ]; then
       echo "=== Server log (last 100 lines) ==="
@@ -73,8 +80,8 @@ on_exit() {
 
 trap on_exit EXIT
 
-# Tee all stderr to deploy log for diagnostics on failure
-exec 2> >(tee -a "$DEPLOY_LOG" >&2)
+# All stderr goes to the deploy log (see on_exit for why it is not also teed to stderr).
+exec 2>>"$DEPLOY_LOG"
 
 # --- 1. Pack adapter and install it into the temp app ---
 # Fast path: a prebuilt tarball (built + packed ONCE by the run wrapper) is
@@ -292,7 +299,34 @@ else
   npx next build >&2
 fi
 
-BUILD_ID="$(cat .next/BUILD_ID 2>/dev/null || echo unknown)"
+# The build command can run Next against a workspace member. Resolve the app from the
+# adapter output, the same project root Next passed to onBuildComplete.
+APP_OUTPUT_NAME="output"
+if [[ "${ADAPTER_K8S_CONFIG:-}" =~ ^[a-zA-Z0-9][-a-zA-Z0-9_]*$ ]]; then
+  APP_OUTPUT_NAME="output.${ADAPTER_K8S_CONFIG}"
+fi
+APP_OUTPUT_SUFFIX=".k8s-adapter/${APP_OUTPUT_NAME}"
+APP_PROJECT_DIR="$TEST_DIR"
+if [ ! -f "$APP_PROJECT_DIR/$APP_OUTPUT_SUFFIX/routing-manifest.json" ]; then
+  MANIFESTS=()
+  while IFS= read -r -d '' manifest; do
+    MANIFESTS+=("$manifest")
+  done < <(find "$TEST_DIR" \( -name node_modules -o -name .git \) -prune -o \
+    -path "*/$APP_OUTPUT_SUFFIX/routing-manifest.json" -type f -print0)
+  if [ "${#MANIFESTS[@]}" -ne 1 ]; then
+    echo "[adapter-k8s] Expected one app routing manifest after the fixture build." >&2
+    exit 1
+  fi
+  APP_PROJECT_DIR="${MANIFESTS[0]%/$APP_OUTPUT_SUFFIX/routing-manifest.json}"
+fi
+APP_OUTPUT_DIR="$APP_PROJECT_DIR/$APP_OUTPUT_SUFFIX"
+DIST_DIR="$(node -e '
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const manifest = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  process.stdout.write(path.join(process.argv[2], manifest.distDir ?? ".next"));
+' "$APP_OUTPUT_DIR/routing-manifest.json" "$APP_PROJECT_DIR")"
+BUILD_ID="$(cat "$DIST_DIR/BUILD_ID" 2>/dev/null || node -p 'require(process.argv[1]).buildId' "$APP_OUTPUT_DIR/routing-manifest.json")"
 # With deploymentId omitted (see above), the per-build build id IS the deployment identity —
 # it is what the RSC payload carries and what the client compares on for skew.
 [ -n "$DEPLOYMENT_ID" ] || DEPLOYMENT_ID="$BUILD_ID"
@@ -301,7 +335,7 @@ BUILD_ID="$(cat .next/BUILD_ID 2>/dev/null || echo unknown)"
 # required-server-files.json, so reading the config there always yields undefined→0 even when the
 # HTML references /_next/static/immutable/* (no ?dpl). Detect instead by the immutable artifacts Next
 # emits only when the flag is active for this build: the immutable/ static dir + the hashes manifest.
-if [ -d .next/static/immutable ] || [ -f .next/immutable-static-hashes.json ]; then
+if [ -d "$DIST_DIR/static/immutable" ] || [ -f "$DIST_DIR/immutable-static-hashes.json" ]; then
   SUPPORTS_IMMUTABLE=1
 else
   SUPPORTS_IMMUTABLE=0
@@ -315,20 +349,5 @@ echo "[adapter-k8s] Built. ID=${BUILD_ID}" >&2
 
 # --- 4. Setup config ---
 mkdir -p config
-if [ -d ".k8s-adapter/output" ]; then
-  cp .k8s-adapter/output/routing-manifest.json config/ 2>/dev/null || true
-  cp .k8s-adapter/output/static-assets.json config/ 2>/dev/null || true
-  find .k8s-adapter/output -name "pool-manifest-*.json" -exec cp {} config/ \; 2>/dev/null || true
-fi
-[ -f config/pool-manifest-default.json ] || echo '{"buildId":"'"${BUILD_ID}"'","poolName":"default","outputs":{}}' > config/pool-manifest-default.json
-if [ ! -f config/routing-manifest.json ]; then
-  node - "${BUILD_ID}" <<'NODE'
-const { writeFileSync } = require('node:fs')
-writeFileSync('config/routing-manifest.json', JSON.stringify({
-  routeGraph: { beforeMiddleware: [], beforeFiles: [], afterFiles: [], dynamicRoutes: [],
-    onMatch: [], fallback: [], shouldNormalizeNextData: false, rsc: {} },
-  pathnames: [], i18n: null, buildId: process.argv[2], basePath: '', middleware: null,
-  poolAssignments: {}, pprRoutes: {}, nextVersion: require('next/package.json').version,
-}))
-NODE
-fi
+cp "$APP_OUTPUT_DIR/routing-manifest.json" "$APP_OUTPUT_DIR/static-assets.json" config/
+find "$APP_OUTPUT_DIR" -name "pool-manifest-*.json" -exec cp {} config/ \;

@@ -22,7 +22,14 @@
 //     params, and requests that cannot be resumed at the adapter boundary.
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createDispatcher, invokeLocalHandlerOverHttp } from "../../src/pool-server/dispatch.js";
+import path from "node:path";
+import {
+  createDispatcher,
+  extractRouteParams,
+  invokeLocalHandlerOverHttp,
+} from "../../src/pool-server/dispatch.js";
+import { createServer, request as httpRequest } from "node:http";
+import type { AddressInfo } from "node:net";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ResolveResult } from "../../src/pool-server/resolve.js";
 
@@ -109,31 +116,8 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("local handler loopback reuse", () => {
-  it("survives reuse at the loopback server's idle timeout without replaying the handler", async () => {
-    const handler = vi.fn((_req: IncomingMessage, res: ServerResponse) => res.end("ok"));
-    const invoke = () => {
-      const res = mockRes();
-      return invokeLocalHandlerOverHttp({
-        handler: handler as never,
-        req: mockReq("/idle-reuse"),
-        res,
-        matchedPathname: "/idle-reuse",
-        routeMatches: null,
-        bufferedBody: undefined,
-      }).then(() => res);
-    };
-
-    await invoke();
-    // Let the default 5s keep-alive timeout (+1s buffer in newer Node) become due without
-    // processing its socket close. Reusing the socket now reproduces the live six-second
-    // probe gap: the server's due timer races the next request and resets the connection.
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 6_100);
-    expect((await invoke())._body).toBe("ok");
-    expect(handler).toHaveBeenCalledTimes(2);
-  }, 10_000);
-
-  it("reuses one process-level listener and connection for bodyless reads", async () => {
+describe("local handler loopback listener", () => {
+  it("reuses one process-level listener while isolating sockets per invocation", async () => {
     const listenerPorts: number[] = [];
     const peerPorts: number[] = [];
     const handler: NodeHandler = (req, res) => {
@@ -156,31 +140,681 @@ describe("local handler loopback reuse", () => {
 
     expect(listenerPorts).toHaveLength(3);
     expect(new Set(listenerPorts)).toHaveLength(1);
-    expect(new Set(peerPorts)).toHaveLength(1);
-  });
-
-  it("keeps mutation connections invocation-scoped", async () => {
-    const peerPorts: number[] = [];
-    const handler: NodeHandler = (req, res) => {
-      peerPorts.push(req.socket.remotePort!);
-      res.end("ok");
-    };
-
-    for (let invocation = 0; invocation < 3; invocation++) {
-      await invokeLocalHandlerOverHttp({
-        handler: handler as never,
-        req: mockReq(`/mutation-${invocation}`, {}, "POST"),
-        res: mockRes(),
-        matchedPathname: "/mutation",
-        routeMatches: null,
-        bufferedBody: Buffer.alloc(0),
-      });
-    }
-
-    // Generated action entrypoints attach request-body state to their socket. Never let a later
-    // mutation inherit it; this is the boundary the app-action-size-limit fixture regressed.
     expect(new Set(peerPorts)).toHaveLength(3);
   });
+
+  it("strips client Connection: close from the internal loopback hop", async () => {
+    const seenConnection: (string | undefined)[] = [];
+    const handler: NodeHandler = (req, res) => {
+      seenConnection.push(req.headers.connection);
+      res.end("ok");
+    };
+    for (let invocation = 0; invocation < 3; invocation++) {
+      const req = mockReq(`/close-${invocation}`);
+      req.headers.connection = "close";
+      await invokeLocalHandlerOverHttp({
+        handler: handler as never,
+        req,
+        res: mockRes(),
+        matchedPathname: "/[slug]",
+        routeMatches: { slug: `close-${invocation}` },
+        bufferedBody: undefined,
+      });
+    }
+    expect(seenConnection).not.toContain("close");
+  });
+
+  it("answers a client's Connection: close with close, never the loopback hop's keep-alive", async () => {
+    // The other half of the test above: the loopback response now says keep-alive, and relaying
+    // that field told a client that asked for `close` its socket stayed open. Node honors a
+    // relayed `Connection: keep-alive`, so the socket stayed open, and llhttp rejects the client's
+    // next request on it ("data after Connection: close") with a bare 400 — every second
+    // router-act request in the Next e2e suites (which force `connection: close`) failed so.
+    const handler: NodeHandler = (_req, res) => {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("ok");
+    };
+    const outer = createServer((req, res) => {
+      void invokeLocalHandlerOverHttp({
+        handler: handler as never,
+        req,
+        res,
+        matchedPathname: "/[slug]",
+        routeMatches: { slug: "hop" },
+        bufferedBody: undefined,
+      });
+    });
+    await new Promise<void>((resolve) => outer.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = outer.address() as AddressInfo;
+      const response = await new Promise<{ headers: IncomingMessage["headers"]; body: string }>(
+        (resolve, reject) => {
+          const clientReq = httpRequest(
+            {
+              host: "127.0.0.1",
+              port,
+              path: "/hop",
+              headers: { connection: "close" },
+              agent: false,
+            },
+            (clientRes) => {
+              let body = "";
+              clientRes.setEncoding("utf8");
+              clientRes.on("data", (chunk: string) => (body += chunk));
+              clientRes.on("end", () => resolve({ headers: clientRes.headers, body }));
+            },
+          );
+          clientReq.on("error", reject);
+          clientReq.end();
+        },
+      );
+      expect(response.body).toBe("ok");
+      expect(response.headers.connection).toBe("close");
+      expect(response.headers["keep-alive"]).toBeUndefined();
+    } finally {
+      outer.closeAllConnections();
+      await new Promise<void>((resolve) => outer.close(() => resolve()));
+    }
+  });
+
+  async function relayOnce(
+    handler: NodeHandler,
+    clientHeaders: Record<string, string> = {},
+  ): Promise<{ status: number; headers: IncomingMessage["headers"]; body: string }> {
+    const outer = createServer((req, res) => {
+      void invokeLocalHandlerOverHttp({
+        handler: handler as never,
+        req,
+        res,
+        matchedPathname: "/[slug]",
+        routeMatches: { slug: "hop" },
+        bufferedBody: undefined,
+      });
+    });
+    await new Promise<void>((resolve) => outer.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = outer.address() as AddressInfo;
+      return await new Promise((resolve, reject) => {
+        const clientReq = httpRequest(
+          { host: "127.0.0.1", port, path: "/hop", headers: clientHeaders, agent: false },
+          (clientRes) => {
+            let body = "";
+            clientRes.setEncoding("utf8");
+            clientRes.on("data", (chunk: string) => (body += chunk));
+            clientRes.on("end", () =>
+              resolve({ status: clientRes.statusCode ?? 0, headers: clientRes.headers, body }),
+            );
+          },
+        );
+        clientReq.on("error", reject);
+        clientReq.end();
+      });
+    } finally {
+      outer.closeAllConnections();
+      await new Promise<void>((resolve) => outer.close(() => resolve()));
+    }
+  }
+
+  it("keeps Upgrade on a 426 (RFC 9110 §15.5.22) while stripping other hop-by-hop fields", async () => {
+    const response = await relayOnce((_req, res) => {
+      res.writeHead(426, { upgrade: "websocket", "content-type": "text/plain" });
+      res.end("Upgrade Required");
+    });
+    expect(response.status).toBe(426);
+    expect(response.headers.upgrade).toBe("websocket");
+    expect(response.body).toBe("Upgrade Required");
+  });
+
+  it("drops Upgrade on non-426 responses", async () => {
+    const response = await relayOnce((_req, res) => {
+      res.writeHead(200, { upgrade: "websocket", "content-type": "text/plain" });
+      res.end("ok");
+    });
+    expect(response.headers.upgrade).toBeUndefined();
+  });
+
+  it("honours an app's own Connection: close, like next start", async () => {
+    const response = await relayOnce(
+      (_req, res) => {
+        res.writeHead(200, { connection: "close", "content-type": "text/plain" });
+        res.end("ok");
+      },
+      { connection: "keep-alive" },
+    );
+    expect(response.body).toBe("ok");
+    expect(response.headers.connection).toBe("close");
+  });
+
+  it.each([
+    ["next-action header", { "next-action": "action-id-1", "content-type": "text/plain" }],
+    ["multipart/form-data", { "content-type": "multipart/form-data; boundary=----abc" }],
+    [
+      "application/x-www-form-urlencoded",
+      { "content-type": "application/x-www-form-urlencoded; charset=utf-8" },
+    ],
+  ])(
+    "keeps possible Server Action connections (%s) invocation-scoped",
+    async (_label, actionHeaders) => {
+      const peerPorts: number[] = [];
+      const handler: NodeHandler = (req, res) => {
+        peerPorts.push(req.socket.remotePort!);
+        res.end("ok");
+      };
+
+      for (let invocation = 0; invocation < 3; invocation++) {
+        await invokeLocalHandlerOverHttp({
+          handler: handler as never,
+          req: mockReq(`/action-${invocation}`, actionHeaders, "POST"),
+          res: mockRes(),
+          matchedPathname: "/action",
+          routeMatches: null,
+          bufferedBody: Buffer.from("payload"),
+        });
+      }
+
+      // Generated action entrypoints attach request-body state to their socket. Never let a later
+      // action inherit it; this is the boundary the app-action-size-limit fixture regressed.
+      expect(new Set(peerPorts)).toHaveLength(3);
+    },
+  );
+
+  it("delivers non-action JSON/API mutations cleanly on isolated loopback sockets", async () => {
+    const peerPorts: number[] = [];
+    const seenBodies: string[] = [];
+    const handler: NodeHandler = async (req, res) => {
+      peerPorts.push(req.socket.remotePort!);
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      seenBodies.push(`${req.method}:${Buffer.concat(chunks).toString("utf8")}`);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"ok":true}');
+    };
+
+    for (const [method, body] of [
+      ["POST", '{"step":1}'],
+      ["PUT", '{"step":2}'],
+      ["PATCH", '{"step":3}'],
+      ["DELETE", ""],
+    ] as const) {
+      const res = mockRes();
+      await invokeLocalHandlerOverHttp({
+        handler: handler as never,
+        req: mockReq("/api/items", { "content-type": "application/json" }, method),
+        res,
+        matchedPathname: "/api/items",
+        routeMatches: null,
+        bufferedBody: Buffer.from(body),
+      });
+      expect(res._body).toBe('{"ok":true}');
+    }
+
+    expect(seenBodies).toEqual([
+      'POST:{"step":1}',
+      'PUT:{"step":2}',
+      'PATCH:{"step":3}',
+      "DELETE:",
+    ]);
+    expect(new Set(peerPorts)).toHaveLength(4);
+  });
+
+  it("preserves hop-by-hop, Connection: close, and 426 Upgrade semantics on POST requests", async () => {
+    let reqCount = 0;
+    const outer = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const idx = reqCount++;
+        void invokeLocalHandlerOverHttp({
+          handler: (async (innerReq: IncomingMessage, innerRes: ServerResponse) => {
+            for await (const _ of innerReq) {
+              // drain
+            }
+            if (idx === 0) {
+              innerRes.writeHead(200, { upgrade: "websocket", "content-type": "text/plain" });
+              innerRes.end("first");
+            } else if (idx === 1) {
+              innerRes.writeHead(426, { upgrade: "websocket", "content-type": "text/plain" });
+              innerRes.end("upgrade");
+            } else {
+              innerRes.writeHead(200, { connection: "close", "content-type": "text/plain" });
+              innerRes.end("closing");
+            }
+          }) as never,
+          req,
+          res,
+          matchedPathname: "/api/hop",
+          routeMatches: null,
+          bufferedBody: Buffer.concat(chunks),
+        });
+      });
+    });
+    await new Promise<void>((resolve) => outer.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = outer.address() as AddressInfo;
+      const sendPost = (headers: Record<string, string>, body: string) =>
+        new Promise<{ status: number; headers: IncomingMessage["headers"]; body: string }>(
+          (resolve, reject) => {
+            const clientReq = httpRequest(
+              {
+                host: "127.0.0.1",
+                port,
+                method: "POST",
+                path: "/api/hop",
+                headers: {
+                  "content-type": "application/json",
+                  "content-length": String(Buffer.byteLength(body)),
+                  ...headers,
+                },
+                agent: false,
+              },
+              (clientRes) => {
+                let text = "";
+                clientRes.setEncoding("utf8");
+                clientRes.on("data", (c: string) => (text += c));
+                clientRes.on("end", () =>
+                  resolve({
+                    status: clientRes.statusCode ?? 0,
+                    headers: clientRes.headers,
+                    body: text,
+                  }),
+                );
+              },
+            );
+            clientReq.on("error", reject);
+            clientReq.end(body);
+          },
+        );
+
+      const r0 = await sendPost({ connection: "close" }, '{"n":0}');
+      expect(r0.status).toBe(200);
+      expect(r0.headers.connection).toBe("close");
+      expect(r0.headers["keep-alive"]).toBeUndefined();
+      expect(r0.headers.upgrade).toBeUndefined();
+
+      const r1 = await sendPost({ connection: "keep-alive" }, '{"n":1}');
+      expect(r1.status).toBe(426);
+      expect(r1.headers.upgrade).toBe("websocket");
+
+      const r2 = await sendPost({ connection: "keep-alive" }, '{"n":2}');
+      expect(r2.status).toBe(200);
+      expect(r2.headers.connection).toBe("close");
+    } finally {
+      outer.closeAllConnections();
+      await new Promise<void>((resolve) => outer.close(() => resolve()));
+    }
+  });
+
+  it("drops a mutation socket when the handler pauses mid-body or aborts early, without poisoning the next POST", async () => {
+    const peerPorts: number[] = [];
+    const earlyRes = mockRes();
+    await invokeLocalHandlerOverHttp({
+      handler: ((req: IncomingMessage, innerRes: ServerResponse) => {
+        peerPorts.push(req.socket.remotePort!);
+        req.once("data", () => {
+          req.pause();
+          innerRes.writeHead(413);
+          innerRes.end("too large");
+        });
+      }) as never,
+      req: mockReq("/api/upload", { "content-type": "application/octet-stream" }, "POST"),
+      res: earlyRes,
+      matchedPathname: "/api/upload",
+      routeMatches: null,
+      bufferedBody: Buffer.alloc(512 * 1024, "a"),
+      handlerTimeoutMs: 1_000,
+    });
+    expect(earlyRes._status).toBe(413);
+
+    let nextBody = "";
+    const nextRes = mockRes();
+    await invokeLocalHandlerOverHttp({
+      handler: (async (req: IncomingMessage, innerRes: ServerResponse) => {
+        peerPorts.push(req.socket.remotePort!);
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        nextBody = Buffer.concat(chunks).toString("utf8");
+        innerRes.end("clean");
+      }) as never,
+      req: mockReq("/api/next", { "content-type": "application/json" }, "POST"),
+      res: nextRes,
+      matchedPathname: "/api/next",
+      routeMatches: null,
+      bufferedBody: Buffer.from('{"clean":true}'),
+      handlerTimeoutMs: 1_000,
+    });
+
+    expect(nextRes._body).toBe("clean");
+    expect(nextBody).toBe('{"clean":true}');
+    expect(peerPorts[1]).not.toBe(peerPorts[0]);
+  });
+
+  it("handles outer-client disconnect mid-POST and response backpressure without poisoning reuse", async () => {
+    const peerPorts: number[] = [];
+    // 1. Aborted POST: outer res emits close before handler responds.
+    const { EventEmitter } = await import("node:events");
+    const abortingRes = Object.assign(new EventEmitter(), mockRes());
+    let releaseStuckHandler!: () => void;
+    const stuckDone = new Promise<void>((resolve) => {
+      releaseStuckHandler = resolve;
+    });
+    const abortedInvocation = invokeLocalHandlerOverHttp({
+      handler: ((req: IncomingMessage, innerRes: ServerResponse) => {
+        peerPorts.push(req.socket.remotePort!);
+        void stuckDone.then(() => {
+          if (!innerRes.writableEnded && !innerRes.destroyed) innerRes.end("late");
+        });
+      }) as never,
+      req: mockReq("/api/slow", { "content-type": "application/json" }, "POST"),
+      res: abortingRes as unknown as ServerResponse,
+      matchedPathname: "/api/slow",
+      routeMatches: null,
+      bufferedBody: Buffer.from('{"slow":true}'),
+      handlerTimeoutMs: 1_000,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    abortingRes.emit("close");
+    await abortedInvocation.catch(() => {});
+    releaseStuckHandler();
+
+    // 2. Next POST with backpressure (outer write returns false and drains asynchronously).
+    const backpressureBase = mockRes();
+    const backpressureRes = Object.assign(new EventEmitter(), backpressureBase);
+    let drainWaits = 0;
+    backpressureRes.write = (chunk: Buffer | string) => {
+      backpressureBase.write(chunk);
+      if (drainWaits === 0) {
+        drainWaits++;
+        setTimeout(() => backpressureRes.emit("drain"), 5);
+        return false;
+      }
+      return true;
+    };
+    await invokeLocalHandlerOverHttp({
+      handler: (async (req: IncomingMessage, innerRes: ServerResponse) => {
+        peerPorts.push(req.socket.remotePort!);
+        for await (const _ of req) {
+          // drain
+        }
+        innerRes.writeHead(200, { "content-type": "text/plain" });
+        innerRes.write("chunk-1-");
+        await new Promise((r) => setTimeout(r, 10));
+        innerRes.end("chunk-2");
+      }) as never,
+      req: mockReq("/api/stream", { "content-type": "application/json" }, "POST"),
+      res: backpressureRes as unknown as ServerResponse,
+      matchedPathname: "/api/stream",
+      routeMatches: null,
+      bufferedBody: Buffer.from('{"stream":true}'),
+      handlerTimeoutMs: 1_000,
+    });
+    expect(drainWaits).toBe(1);
+    expect(backpressureBase._body).toBe("chunk-1-chunk-2");
+    expect(peerPorts[1]).not.toBe(peerPorts[0]);
+
+    // 3. Follow-up POST reuses the healthy socket from request 2.
+    const followUpRes = mockRes();
+    await invokeLocalHandlerOverHttp({
+      handler: (async (req: IncomingMessage, innerRes: ServerResponse) => {
+        peerPorts.push(req.socket.remotePort!);
+        for await (const _ of req) {
+          // drain
+        }
+        innerRes.end("reused");
+      }) as never,
+      req: mockReq("/api/after", { "content-type": "application/json" }, "POST"),
+      res: followUpRes,
+      matchedPathname: "/api/after",
+      routeMatches: null,
+      bufferedBody: Buffer.from('{"ok":1}'),
+      handlerTimeoutMs: 1_000,
+    });
+    expect(followUpRes._body).toBe("reused");
+    expect(new Set(peerPorts)).toHaveLength(3);
+  });
+
+  for (const method of ["POST", "GET"] as const) {
+    it(`isolates subsequent requests after an over-long response body (${method})`, async () => {
+      // A handler declaring Content-Length: 5 and writing extra bytes leaves a tail on the
+      // loopback socket after the client considers the response complete. Bidirectional byte
+      // accounting in CheckedLoopbackAgent must discard that socket on BOTH read and mutation
+      // pools so subsequent requests neither receive injected bytes nor hit ECONNRESET.
+      const smuggled =
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nset-cookie: sid=attacker\r\ncontent-length: 6\r\n\r\nPWNED!";
+      const pad = "\r\n".repeat(4 * 1024 * 1024);
+      const ports: number[] = [];
+      const body = method === "POST" ? Buffer.from('{"a":1}') : undefined;
+      const headers: Record<string, string> =
+        method === "POST" ? { "content-type": "application/json" } : {};
+
+      const drainReq = async (req: IncomingMessage): Promise<void> => {
+        for await (const _ of req) {
+          // drain
+        }
+      };
+
+      const victimRes = mockRes();
+      let victimPromise: Promise<void> | undefined;
+      const attackerBase = mockRes();
+      const origEnd = attackerBase.end;
+      attackerBase.end = ((chunk?: Buffer | string) => {
+        origEnd(chunk);
+        // Launch the victim right as the attacker's declared response finishes while the 8 MB
+        // over-long tail is still in flight on the loopback socket.
+        setImmediate(() => {
+          victimPromise = invokeLocalHandlerOverHttp({
+            handler: (async (innerReq: IncomingMessage, innerRes: ServerResponse) => {
+              ports.push(innerReq.socket.remotePort!);
+              await drainReq(innerReq);
+              innerRes.writeHead(200, { "content-type": "text/plain" });
+              innerRes.end("private-for-victim");
+            }) as never,
+            req: mockReq("/api/victim", headers, method),
+            res: victimRes,
+            matchedPathname: "/api/victim",
+            routeMatches: null,
+            bufferedBody: body,
+            handlerTimeoutMs: 3_000,
+          });
+        });
+      }) as typeof attackerBase.end;
+
+      await invokeLocalHandlerOverHttp({
+        handler: (async (innerReq: IncomingMessage, innerRes: ServerResponse) => {
+          ports.push(innerReq.socket.remotePort!);
+          await drainReq(innerReq);
+          innerRes.writeHead(200, { "content-length": "5", "content-type": "text/plain" });
+          innerRes.end(`AAAAA${pad}${smuggled}`);
+        }) as never,
+        req: mockReq("/api/attacker", headers, method),
+        res: attackerBase,
+        matchedPathname: "/api/attacker",
+        routeMatches: null,
+        bufferedBody: body,
+        handlerTimeoutMs: 3_000,
+      });
+
+      await new Promise((r) => setTimeout(r, 20));
+      await victimPromise!;
+
+      const thirdRes = mockRes();
+      await invokeLocalHandlerOverHttp({
+        handler: (async (innerReq: IncomingMessage, innerRes: ServerResponse) => {
+          ports.push(innerReq.socket.remotePort!);
+          await drainReq(innerReq);
+          innerRes.writeHead(200, { "content-type": "text/plain" });
+          innerRes.end("private-for-third");
+        }) as never,
+        req: mockReq("/api/third", headers, method),
+        res: thirdRes,
+        matchedPathname: "/api/third",
+        routeMatches: null,
+        bufferedBody: body,
+        handlerTimeoutMs: 3_000,
+      });
+
+      expect(attackerBase._body).toBe("AAAAA");
+      expect(victimRes._body).toBe("private-for-victim");
+      expect(victimRes._headers["set-cookie"]).toBeUndefined();
+      expect(thirdRes._body).toBe("private-for-third");
+      expect(new Set(ports)).toHaveLength(3);
+    });
+
+    it.each(["end", "pause"] as const)(
+      `isolates subsequent ${method} requests when a handler %s()s its socket after responding`,
+      async (mutation) => {
+        const body = method === "POST" ? Buffer.from("{}") : undefined;
+        const headers: Record<string, string> =
+          method === "POST" ? { "content-type": "application/json" } : {};
+        await invokeLocalHandlerOverHttp({
+          handler: (async (innerReq: IncomingMessage, innerRes: ServerResponse) => {
+            for await (const _ of innerReq) {
+              // drain
+            }
+            innerRes.end("a");
+            if (mutation === "end") innerReq.socket.end();
+            else innerReq.socket.pause();
+          }) as never,
+          req: mockReq(`/api/${mutation}-a`, headers, method),
+          res: mockRes(),
+          matchedPathname: `/api/${mutation}-a`,
+          routeMatches: null,
+          bufferedBody: body,
+          handlerTimeoutMs: 3_000,
+        });
+        const nextRes = mockRes();
+        await invokeLocalHandlerOverHttp({
+          handler: (async (innerReq: IncomingMessage, innerRes: ServerResponse) => {
+            for await (const _ of innerReq) {
+              // drain
+            }
+            innerRes.end("b-ok");
+          }) as never,
+          req: mockReq(`/api/${mutation}-b`, headers, method),
+          res: nextRes,
+          matchedPathname: `/api/${mutation}-b`,
+          routeMatches: null,
+          bufferedBody: body,
+          handlerTimeoutMs: 1_500,
+        });
+        expect(nextRes._status).toBe(200);
+        expect(nextRes._body).toBe("b-ok");
+      },
+    );
+
+    it(`does not let req.setTimeout() or socket listeners leak across ${method} requests (M1)`, async () => {
+      const ports: number[] = [];
+      const body = method === "POST" ? Buffer.from("{}") : undefined;
+      const headers: Record<string, string> =
+        method === "POST" ? { "content-type": "application/json" } : {};
+
+      // 1. Timeout mutation: handler A sets a 60ms socket timeout; handler B sleeps 200ms.
+      await invokeLocalHandlerOverHttp({
+        handler: (async (innerReq: IncomingMessage, innerRes: ServerResponse) => {
+          ports.push(innerReq.socket.remotePort!);
+          for await (const _ of innerReq) {
+            // drain
+          }
+          innerReq.setTimeout(60);
+          innerRes.end("a");
+        }) as never,
+        req: mockReq("/api/timeout-a", headers, method),
+        res: mockRes(),
+        matchedPathname: "/api/timeout-a",
+        routeMatches: null,
+        bufferedBody: body,
+        handlerTimeoutMs: 3_000,
+      });
+
+      const slowRes = mockRes();
+      await invokeLocalHandlerOverHttp({
+        handler: (async (innerReq: IncomingMessage, innerRes: ServerResponse) => {
+          ports.push(innerReq.socket.remotePort!);
+          for await (const _ of innerReq) {
+            // drain
+          }
+          await new Promise((r) => setTimeout(r, 200));
+          innerRes.end("b-slow-ok");
+        }) as never,
+        req: mockReq("/api/timeout-b", headers, method),
+        res: slowRes,
+        matchedPathname: "/api/timeout-b",
+        routeMatches: null,
+        bufferedBody: body,
+        handlerTimeoutMs: 3_000,
+      });
+      expect(slowRes._status).toBe(200);
+      expect(slowRes._body).toBe("b-slow-ok");
+      expect(ports[1]).not.toBe(ports[0]);
+
+      // 2. Listener leak: handlers adding req.socket.on("close", ...) must not accumulate.
+      let maxCloseListeners = 0;
+      const listenerPorts: number[] = [];
+      for (let i = 0; i < 15; i++) {
+        await invokeLocalHandlerOverHttp({
+          handler: (async (innerReq: IncomingMessage, innerRes: ServerResponse) => {
+            listenerPorts.push(innerReq.socket.remotePort!);
+            for await (const _ of innerReq) {
+              // drain
+            }
+            innerReq.socket.on("close", () => {});
+            maxCloseListeners = Math.max(maxCloseListeners, innerReq.socket.listenerCount("close"));
+            innerRes.end("ok");
+          }) as never,
+          req: mockReq("/api/listener", headers, method),
+          res: mockRes(),
+          matchedPathname: "/api/listener",
+          routeMatches: null,
+          bufferedBody: body,
+          handlerTimeoutMs: 3_000,
+        });
+      }
+      expect(maxCloseListeners).toBeLessThanOrEqual(4);
+      expect(new Set(listenerPorts).size).toBe(15);
+    });
+  }
+
+  it.each([
+    {
+      label: "multipart/form-datax prefix (matches Next startsWith)",
+      headers: { "content-type": "multipart/form-datax; boundary=x" },
+      invocationHeaders: undefined,
+    },
+    {
+      label: "parameterized application/x-www-form-urlencoded",
+      headers: { "content-type": "application/x-www-form-urlencoded; charset=UTF-8" },
+      invocationHeaders: undefined,
+    },
+    {
+      label: "next-action supplied via invocationHeaders",
+      headers: { "content-type": "text/plain" },
+      invocationHeaders: { "next-action": "abc" },
+    },
+  ])(
+    "isolates possible Server Action variants on invocation-scoped sockets: $label (L1)",
+    async ({ headers, invocationHeaders }) => {
+      const peerPorts: number[] = [];
+      for (let i = 0; i < 2; i++) {
+        const res = mockRes();
+        await invokeLocalHandlerOverHttp({
+          handler: (async (req: IncomingMessage, innerRes: ServerResponse) => {
+            peerPorts.push(req.socket.remotePort!);
+            for await (const _ of req) {
+              // drain
+            }
+            innerRes.end("ok");
+          }) as never,
+          req: mockReq("/action", headers, "POST"),
+          res,
+          matchedPathname: "/action",
+          routeMatches: null,
+          bufferedBody: Buffer.from("payload"),
+          ...(invocationHeaders ? { invocationHeaders } : {}),
+        });
+        expect(res._body).toBe("ok");
+      }
+      expect(new Set(peerPorts)).toHaveLength(2);
+    },
+  );
 
   it("does not let a mutation poison the reusable read connection", async () => {
     const peerPorts: number[] = [];
@@ -201,8 +835,7 @@ describe("local handler loopback reuse", () => {
     await invoke("POST");
     await invoke("GET");
 
-    expect(peerPorts[0]).toBe(peerPorts[2]);
-    expect(peerPorts[1]).not.toBe(peerPorts[0]);
+    expect(new Set(peerPorts)).toHaveLength(3);
   });
 
   it("keeps concurrent invocation closures isolated and hides its selector header", async () => {
@@ -323,6 +956,18 @@ describe("RSC cache-busting query param (_rsc)", () => {
     await dispatcher.dispatch(mockReq("/api/echo?_rsc=abc123"), mockRes(), routeResolution());
     expect(innerUrl).toBe("/api/echo?_rsc=abc123");
   });
+});
+
+it("passes the deployed dist directory to the route entrypoint", async () => {
+  const distDir = path.resolve(".k8s-adapter/relocated-next-dist");
+  const dispatcher = makeDispatcher((_req, res, ctx) => res.end(ctx.requestMeta.distDir), {
+    distDir,
+  });
+  const res = mockRes();
+
+  await dispatcher.dispatch(mockReq("/api/echo"), res, routeResolution());
+
+  expect(res._body).toBe(distDir);
 });
 
 describe("requestMeta.initURL public scheme", () => {
@@ -517,6 +1162,150 @@ describe("shared use-cache preparation", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it.each(["PAGES", "PAGES_API"] as const)(
+    "skips prepareUseCache for %s routes (Pages Router never uses `use cache`)",
+    async (outputType) => {
+      const prepareUseCache = vi.fn(async () => {});
+      const localHandlerInvoker = vi.fn(async () => {});
+      const dispatcher = createDispatcher({
+        handlerLoader: handlerLoaderFor("/api/legacy-load", vi.fn(), outputType),
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [],
+        prepareUseCache,
+        localHandlerInvoker: localHandlerInvoker as any,
+      });
+
+      await dispatcher.dispatch(
+        mockReq("/api/legacy-load"),
+        mockRes(),
+        routeResolution({ matchedPathname: "/api/legacy-load" }),
+      );
+
+      expect(localHandlerInvoker).toHaveBeenCalledTimes(1);
+      expect(prepareUseCache).not.toHaveBeenCalled();
+    },
+  );
+
+  it("serves prerendered build seeds from smallFileCache without re-reading disk on warm hits", async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const { promises: fsPromises } = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const { createSmallFileCache } = await import("../../src/pool-server/static-file-index.js");
+
+    const dir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-seed-cache-"));
+    const seedFile = path.join(dir, "catalog.html");
+    writeFileSync(seedFile, "<!doctype html><html><body>catalog</body></html>");
+    try {
+      let diskReads = 0;
+      const smallFileCache = createSmallFileCache({
+        readFile: async (filePath) => {
+          diskReads++;
+          return fsPromises.readFile(filePath);
+        },
+      });
+      const dispatcher = createDispatcher({
+        handlerLoader: handlerLoaderFor("/[locale]/lab/catalog", vi.fn(), "APP_PAGE"),
+        poolName: "web",
+        buildId: "test123",
+        staticAssets: [
+          {
+            pathname: "/en/lab/catalog",
+            filePath: seedFile,
+            cacheControl: "public, max-age=0, must-revalidate",
+            headers: { "content-type": "text/html; charset=utf-8" },
+            prerender: true,
+            revalidate: false,
+          },
+        ],
+        smallFileCache,
+        // Production pods pass this explicitly (read-only rootfs); the default is false.
+        cachePrerenderFiles: true,
+      });
+
+      for (let i = 0; i < 3; i++) {
+        const res = mockRes();
+        await dispatcher.dispatch(
+          mockReq("/en/lab/catalog"),
+          res,
+          routeResolution({ pool: "web", matchedPathname: "/en/lab/catalog" }),
+        );
+        expect(res._status).toBe(200);
+        expect(res._body).toBe("<!doctype html><html><body>catalog</body></html>");
+        expect(res._headers["x-vercel-cache"]).toBe("HIT");
+        expect(res._headers["etag"]).toBeDefined();
+      }
+      // Cold request populates the LRU; subsequent warm requests hit memory synchronously.
+      expect(diskReads).toBe(1);
+      expect(smallFileCache.peek(seedFile)).toBeDefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["emulatePlatformCache", { emulatePlatformCache: true }],
+    ["entrypointOwnsPprShell", { entrypointOwnsPprShell: true }],
+    ["cachePrerenderFiles: false (writable rootfs)", { cachePrerenderFiles: false }],
+  ] as const)(
+    "re-reads rewritten prerender files from disk under %s instead of serving stale cached bytes (M2)",
+    async (_label, flags) => {
+      const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+      const os = await import("node:os");
+      const path = await import("node:path");
+      const { createSmallFileCache } = await import("../../src/pool-server/static-file-index.js");
+
+      const dir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-seed-rewrite-"));
+      const seedFile = path.join(dir, "page.rsc");
+      writeFileSync(seedFile, "v1-payload");
+      try {
+        const smallFileCache = createSmallFileCache();
+        const dispatcher = createDispatcher({
+          handlerLoader: handlerLoaderFor("/blog/[slug]", vi.fn(), "APP_PAGE"),
+          poolName: "web",
+          buildId: "test123",
+          staticAssets: [
+            {
+              pathname: "/blog/first.rsc",
+              filePath: seedFile,
+              cacheControl: "public, max-age=0, must-revalidate",
+              headers: { "content-type": "text/x-component" },
+              prerender: true,
+              revalidate: false,
+            },
+          ],
+          smallFileCache,
+          ...flags,
+        });
+
+        const firstRes = mockRes();
+        await dispatcher.dispatch(
+          mockReq("/blog/first.rsc", { rsc: "1" }),
+          firstRes,
+          routeResolution({ pool: "web", matchedPathname: "/blog/first.rsc" }),
+        );
+        expect(firstRes._body).toBe("v1-payload");
+        const firstEtag = firstRes._headers["etag"];
+        expect(smallFileCache.peek(seedFile)).toBeUndefined();
+
+        // Next's filesystem cache rewrites the prerender file in place (same path, new bytes).
+        writeFileSync(seedFile, "v2-revalidated-payload");
+
+        const secondRes = mockRes();
+        await dispatcher.dispatch(
+          mockReq("/blog/first.rsc", { rsc: "1" }),
+          secondRes,
+          routeResolution({ pool: "web", matchedPathname: "/blog/first.rsc" }),
+        );
+        expect(secondRes._body).toBe("v2-revalidated-payload");
+        expect(secondRes._headers["etag"]).not.toBe(firstEtag);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe("requestMeta path encoding", () => {
@@ -562,17 +1351,27 @@ describe("requestMeta path encoding", () => {
 });
 
 describe("Server Action forwarded authority", () => {
-  async function invokeAction(headers: Record<string, string>) {
+  async function invokeAction(
+    headers: Record<string, string>,
+    opts: { trustForwardedHost?: boolean; middlewareRequestHeaders?: Headers } = {},
+  ) {
     let innerHeaders: IncomingMessage["headers"] | undefined;
     const handler: NodeHandler = (req, res) => {
       innerHeaders = req.headers;
       res.end("ok");
     };
-    const dispatcher = makeDispatcher(handler);
+    const dispatcher = makeDispatcher(
+      handler,
+      opts.trustForwardedHost !== undefined ? { trustForwardedHost: opts.trustForwardedHost } : {},
+    );
     await dispatcher.dispatch(
       mockReq("/api/echo", { "next-action": "action-id", ...headers }, "POST"),
       mockRes(),
-      routeResolution(),
+      routeResolution(
+        opts.middlewareRequestHeaders
+          ? { middlewareRequestHeaders: opts.middlewareRequestHeaders }
+          : {},
+      ),
     );
     return innerHeaders;
   }
@@ -582,12 +1381,51 @@ describe("Server Action forwarded authority", () => {
     expect(headers?.["x-forwarded-host"]).toBe("public.example:8443");
   });
 
-  it("preserves an existing x-forwarded-host", async () => {
+  it("overwrites an untrusted client x-forwarded-host with Host by default (fail-safe)", async () => {
     const headers = await invokeAction({
-      host: "internal.example:3000",
-      "x-forwarded-host": "public.example:8443",
+      host: "localhost:4321",
+      "x-forwarded-host": "my-proxy.com",
     });
+    expect(headers?.["x-forwarded-host"]).toBe("localhost:4321");
+  });
+
+  it("preserves a validated x-forwarded-host when trustForwardedHost is opted in", async () => {
+    const headers = await invokeAction(
+      {
+        host: "internal.example:3000",
+        "x-forwarded-host": "public.example:8443, proxy.internal",
+      },
+      { trustForwardedHost: true },
+    );
     expect(headers?.["x-forwarded-host"]).toBe("public.example:8443");
+  });
+
+  it("falls back to Host when trustForwardedHost is opted in but x-forwarded-host is malformed", async () => {
+    const headers = await invokeAction(
+      {
+        host: "internal.example:3000",
+        "x-forwarded-host": "http://evil.example/",
+      },
+      { trustForwardedHost: true },
+    );
+    expect(headers?.["x-forwarded-host"]).toBe("internal.example:3000");
+  });
+
+  it("preserves an x-forwarded-host explicitly authored by middleware", async () => {
+    const headers = await invokeAction(
+      {
+        host: "internal.example:3000",
+        "x-forwarded-host": "my-proxy.com",
+      },
+      {
+        middlewareRequestHeaders: new Headers({
+          host: "internal.example:3000",
+          "next-action": "action-id",
+          "x-forwarded-host": "mw-tenant.example",
+        }),
+      },
+    );
+    expect(headers?.["x-forwarded-host"]).toBe("mw-tenant.example");
   });
 });
 
@@ -645,6 +1483,70 @@ describe("public request URL vs rewrite invocation target", () => {
       routeResolution({ invokePath: "/api/echo" }),
     );
     expect(seen.innerUrl).toBe("/rewritten-use-pathname");
+  });
+
+  it("recovers specialized root params from invokePath on a rewritten RSC navigation while preserving public req.url", async () => {
+    const seen: { innerUrl?: string; meta: Record<string, unknown> } = { meta: {} };
+    const handler: NodeHandler = (req, res, ctx) => {
+      seen.innerUrl = req.url;
+      seen.meta = { ...ctx?.requestMeta };
+      res.writeHead(200, { "content-type": "text/x-component" });
+      res.end("0:[]\n");
+    };
+    const dispatcher = createDispatcher({
+      poolName: "default",
+      releaseName: "app",
+      buildId: "b1",
+      handlerLoader: handlerLoaderFor("/[locale]/[...pages]", handler, "APP_PAGE"),
+      outputIds: ["/[locale]/[...pages]"],
+      staticAssets: [],
+    });
+
+    await dispatcher.dispatch(
+      mockReq("/one/two?tab=1&_rsc=YlEEoUzFwklQcfa8", { rsc: "1" }),
+      mockRes(),
+      {
+        kind: "route",
+        pool: "default",
+        matchedPathname: "/en/[...pages].rsc",
+        routeMatches: { "1": "one/two", "2": "", nxtPpages: "one/two" },
+        resolvedHeaders: new Headers({ "x-nextjs-rewritten-path": "/en/one/two" }),
+        invokePath: "/en/one/two?tab=1",
+        invocationQuery: { tab: "1" },
+      },
+    );
+
+    // Public pathname + user query stay on req.url (`_rsc` is stripped at dispatch, matching
+    // base-server), while requestMeta receives the rewritten destination and root param.
+    expect(seen.innerUrl).toBe("/one/two?tab=1");
+    expect(seen.meta.params).toEqual({ locale: "en", pages: ["one", "two"] });
+    expect(seen.meta.resolvedPathname).toBe("/en/one/two");
+    expect(seen.meta.rewrittenPathname).toBe("/en/one/two");
+  });
+
+  it("extracts params cleanly from interception-rewritten invokePaths carrying (.) markers", () => {
+    expect(
+      extractRouteParams(
+        "/(.)[a]/[b]/[c]/item.rsc",
+        { nxtPb: "y", nxtPc: "z" },
+        "/(.)x/y/z/item",
+        "manifest",
+      ),
+    ).toEqual({ a: "x", b: "y", c: "z" });
+
+    expect(
+      extractRouteParams(
+        "/interception-route-special-params/[this-is-my-route]/(.)some-page.rsc",
+        { nxtPthisismyroute: "some-random-param" },
+        "/interception-route-special-params/some-random-param/(.)some-page/",
+        "manifest",
+      ),
+    ).toEqual({ "this-is-my-route": "some-random-param" });
+
+    // Public (un-prefixed) concrete paths continue to match as well.
+    expect(
+      extractRouteParams("/[locale]/(.)[username]/p/[id].rsc", { nxtPid: "1" }, "/en/foo/p/1"),
+    ).toEqual({ locale: "en", username: "foo", id: "1" });
   });
 
   it("does not let a rewrite-added query leak into a Pages loopback URL", async () => {
@@ -779,6 +1681,26 @@ describe("x-nextjs-prerender cache-control normalization (M13 stamping side)", (
     } finally {
       delete process.env.__NEXT_PREVIEW_MODE_ID;
     }
+  });
+
+  it("serves into Next's MockedResponse, whose `req` getter throws (res.revalidate loopback)", async () => {
+    // The in-process `res.revalidate()` re-entry writes into next/dist/server/lib/mock-request's
+    // MockedResponse; its `req` getter throws "Method not implemented.". Reading it for the
+    // draft-mode check failed every on-demand revalidation with a 500.
+    const handler: NodeHandler = (_req, res) => {
+      res.writeHead(200, { "x-nextjs-cache": "REVALIDATED", "content-type": "text/html" });
+      res.end("<p>regenerated</p>");
+    };
+    const res = mockRes();
+    Object.defineProperty(res, "req", {
+      get() {
+        throw new Error("Method not implemented.");
+      },
+    });
+    await makeDispatcher(handler).dispatch(mockReq("/api/echo"), res, routeResolution());
+    expect(res._status).toBe(200);
+    expect(res._body).toBe("<p>regenerated</p>");
+    expect(res._headers["cache-control"]).toBe("public, max-age=0, must-revalidate");
   });
 
   it("keeps a stricter uncacheable verdict on PPR-style prerender responses", async () => {
@@ -1149,7 +2071,15 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     );
 
     expect(prepareUseCache).toHaveBeenCalledTimes(1);
-    expect(order).toEqual(["prepare", "stale-check", "scope-enter", "invoke", "scope-exit"]);
+    expect(order).toEqual([
+      "prepare",
+      "scope-enter",
+      "stale-check",
+      "scope-exit",
+      "scope-enter",
+      "invoke",
+      "scope-exit",
+    ]);
   });
 
   it("matches a decoded concrete PPR shell for an encoded request pathname", async () => {
@@ -1408,8 +2338,13 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
       expect(fullyKeyed.minimalMode).toBe(false);
       expect(fullyKeyed.responsePrefix).toBeUndefined();
 
+      // A key that strips `id` marks it never-prerenderable. Since Next 16.5 a minimal render
+      // receiving `id` concretely renders it into a complete per-value page (the platform is
+      // expected to pass a `[id]` placeholder instead), so Next's own entrypoint owns the
+      // deferral: it caches the `/x/shoes/[id]` shell and resumes `id` per request.
       const missingParam = await dispatchWithAllowQuery(["nxtPcategory"]);
-      expect(missingParam.minimalMode).toBe(true);
+      expect(missingParam.minimalMode).toBe(false);
+      expect(missingParam.responsePrefix).toBeUndefined();
     });
 
     it("stays minimal for a route absent from BOTH pprRoutes and pprCapableRoutes", async () => {
@@ -1788,5 +2723,88 @@ describe("pages-router fallback first-MISS cache-control (survey Tier 3 #22)", (
     const res = mockRes();
     await dispatcher.dispatch(mockReq("/fallback/first-miss"), res, routeResolution());
     expect(res._headers["cache-control"]).toBe("public, max-age=0, must-revalidate");
+  });
+});
+
+describe("writeInnerResponse fast-path vs streaming flush", () => {
+  it("delivers small complete responses in a single writeHead + end(body) without write() or flushHeaders() (M3)", async () => {
+    const handler: NodeHandler = (_req, res) => {
+      const body = JSON.stringify({ ok: true });
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "content-length": String(Buffer.byteLength(body)),
+      });
+      res.end(body);
+    };
+    const dispatcher = makeDispatcher(handler);
+    const res = mockRes();
+    const flushHeaders = vi.fn();
+    const writeSpy = vi.fn(res.write);
+    const endSpy = vi.fn(res.end);
+    (res as any).flushHeaders = flushHeaders;
+    res.write = writeSpy as any;
+    res.end = endSpy as any;
+
+    await dispatcher.dispatch(mockReq("/api/echo"), res, routeResolution());
+    expect(res._status).toBe(200);
+    expect(res._body).toBe('{"ok":true}');
+    expect(res._ended).toBe(true);
+    expect(flushHeaders).not.toHaveBeenCalled();
+    // Single-call fast path: body goes directly to res.end(buffer), never res.write() + res.end().
+    expect(writeSpy).not.toHaveBeenCalled();
+    expect(endSpy).toHaveBeenCalledTimes(1);
+    const endBody = endSpy.mock.calls[0]?.[0];
+    expect(Buffer.isBuffer(endBody)).toBe(true);
+    expect(String(endBody)).toBe('{"ok":true}');
+  });
+
+  it("delivers empty 204 responses via the single-call fast path without flushHeaders() or write()", async () => {
+    const handler: NodeHandler = (_req, res) => {
+      res.writeHead(204);
+      res.end();
+    };
+    const dispatcher = makeDispatcher(handler);
+    const res = mockRes();
+    const flushHeaders = vi.fn();
+    const writeSpy = vi.fn(res.write);
+    const endSpy = vi.fn(res.end);
+    (res as any).flushHeaders = flushHeaders;
+    res.write = writeSpy as any;
+    res.end = endSpy as any;
+
+    await dispatcher.dispatch(mockReq("/api/echo"), res, routeResolution());
+    expect(res._status).toBe(204);
+    expect(res._body).toBe("");
+    expect(res._ended).toBe(true);
+    expect(flushHeaders).not.toHaveBeenCalled();
+    expect(writeSpy).not.toHaveBeenCalled();
+    expect(endSpy).toHaveBeenCalledTimes(1);
+    expect(endSpy.mock.calls[0]?.[0]).toBeUndefined();
+  });
+
+  it("flushes headers immediately for streaming responses whose first chunk arrives later (N36)", async () => {
+    const handler: NodeHandler = (_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.flushHeaders();
+      setTimeout(() => {
+        res.write("data: hello\n\n");
+        res.end();
+      }, 40);
+    };
+    const dispatcher = makeDispatcher(handler);
+    const res = mockRes();
+    const events: string[] = [];
+    (res as any).flushHeaders = () => events.push("flushHeaders");
+    const origWrite = res.write;
+    res.write = ((chunk: Buffer | string) => {
+      events.push("write");
+      return origWrite(chunk);
+    }) as any;
+
+    await dispatcher.dispatch(mockReq("/api/echo"), res, routeResolution());
+    expect(res._status).toBe(200);
+    expect(res._body).toBe("data: hello\n\n");
+    expect(events[0]).toBe("flushHeaders");
+    expect(events).toContain("write");
   });
 });

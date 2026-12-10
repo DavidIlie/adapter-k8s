@@ -24,18 +24,62 @@ import type {
   HeaderValueOption as PlainHeaderValueOption,
   ProcessingResponse as PlainProcessingResponse,
 } from "./ext-proc-types.js";
+import { EDGE_STRIPPED_REQUEST_HEADERS } from "../routing-common.js";
+import { buildHeaderMutationResponse } from "./response-builders.js";
 import {
   injectTraceHeaders,
   metricHttpMethod,
+  recordRoutingActiveStreams,
+  recordRoutingDeadlineExceeded,
+  recordRoutingHeldPastTimeout,
+  recordRoutingInFlight,
   recordRoutingRequest,
   recordSpanError,
   requestParentContext,
   runtimeTelemetryAttributes,
   setSpanAttributes,
   setSpanHttpStatus,
+  tracePropagationFields,
   withAdapterSpan,
   type TraceHeaderCarrier,
 } from "../telemetry.js";
+
+/**
+ * HTTP/2 and pod-wide concurrency settings for Envoy / GXLB `ext_proc` bidi-streaming callouts.
+ *
+ * Why these settings matter against Envoy's ext_proc client behaviour:
+ *  - Envoy's ext_proc filter opens one bidi HTTP/2 stream (`ExternalProcessor/Process`) per
+ *    downstream HTTP request and multiplexes those streams over warm HTTP/2 connections to each
+ *    routing pod.
+ *  - Advertising `settings.maxConcurrentStreams: 1024` gives Envoy high multiplexing headroom on
+ *    one warm connection while signalling it to open additional connections / balance across
+ *    replicas once a single session reaches 1024 concurrent callouts.
+ *  - H1: Node's `maxSessionInvalidFrames` defaults to `1000`, and nghttp2 counts every HEADERS
+ *    frame received above `maxConcurrentStreams` as an invalid frame. A peer with a deep backlog
+ *    that opens >~2024 streams on a fresh connection before reading the server's initial SETTINGS
+ *    therefore tripped `GOAWAY(PROTOCOL_ERROR)`, tearing down the whole connection and killing all
+ *    1024 accepted in-flight callouts (500s under fail-closed). Raising `maxSessionInvalidFrames`
+ *    to `1_000_000` (the port is restricted to Envoy/GXLB by NetworkPolicy) ensures excess streams
+ *    are refused individually with retryable `REFUSED_STREAM` and never tear down the session.
+ *  - H2: `maxSessionMemory` stays at Node's 10 MiB default. `maxSessionMemory` bounds nghttp2
+ *    native state and outbound queues (not JS request heap; 2048 concurrent streams on one session
+ *    work cleanly at 10 MiB), so raising it only weakens the native-memory backstop across
+ *    sessions. Raising per-stream `initialWindowSize` to 256 KiB and the session local window to
+ *    4 MiB prevents 64 KiB flow-control stalls on large header maps while bounding only unconsumed
+ *    wire bytes; `enablePush: false` disables unused server push state.
+ *  - H2: `maxConcurrentStreams` is per-session, so it does NOT bound pod memory — Envoy opens
+ *    additional sessions (measured: 4×1024 parked middleware requests hit ~504–624 MiB RSS and
+ *    OOM-killed a 512Mi pod at ~110–190 KiB per request). `ROUTING_MAX_IN_FLIGHT_REQUESTS` bounds
+ *    in-flight handler executions POD-WIDE across all sessions and sheds overflow via the existing
+ *    untrusted pool hand-off (empty mutations + strip `EDGE_STRIPPED_REQUEST_HEADERS`) so the pool
+ *    runs full resolution including middleware instead of 500ing or OOMing.
+ */
+export const ROUTING_HTTP2_MAX_CONCURRENT_STREAMS = 1024;
+export const ROUTING_HTTP2_MAX_SESSION_INVALID_FRAMES = 1_000_000;
+export const ROUTING_HTTP2_INITIAL_WINDOW_SIZE = 262_144;
+export const ROUTING_HTTP2_CONNECTION_WINDOW_SIZE = 4 * 1024 * 1024;
+export const ROUTING_HTTP2_MAX_SESSION_MEMORY_MB = 10;
+export const ROUTING_MAX_IN_FLIGHT_REQUESTS = 1024;
 
 export interface RoutingServerOptions {
   handler: (requestHeaders: HeaderValue[]) => Promise<PlainProcessingResponse>;
@@ -49,49 +93,95 @@ export interface RoutingServerOptions {
   // Per-request budget (ms) for the handler; 0 disables. Shed a slow request
   // deterministically before the ext_proc deadline. Only bounds async slowness.
   timeoutMs?: number;
+  // Pod-wide cap on concurrent in-flight routing handler executions across all HTTP/2
+  // sessions; overflow is handed to the pool untrusted instead of OOMing or 500ing.
+  // Defaults to ROUTING_MAX_IN_FLIGHT_REQUESTS; 0 disables.
+  maxInFlightRequests?: number;
 }
 
 const encoder = new TextEncoder();
+const EMPTY_BYTES = new Uint8Array(0);
+const COMMON_ENCODED_STRINGS = new Map<string, Uint8Array>([
+  ["", EMPTY_BYTES],
+  ["1", encoder.encode("1")],
+  ["none", encoder.encode("none")],
+  ["ran", encoder.encode("ran")],
+  ["skip-nomatch", encoder.encode("skip-nomatch")],
+  ["error", encoder.encode("error")],
+  ["default", encoder.encode("default")],
+]);
 // N40: a body that is ALREADY bytes must pass through untouched. Encoding a string is only
 // correct for the text responses this tier authors itself; re-encoding a middleware-authored
 // binary body mangled every byte >= 0x80 into U+FFFD (3 bytes each).
-const toBytes = (s: string | Uint8Array): Uint8Array =>
-  typeof s === "string" ? encoder.encode(s) : s;
+const toBytes = (s: string | Uint8Array): Uint8Array => {
+  if (typeof s !== "string") return s;
+  return COMMON_ENCODED_STRINGS.get(s) ?? encoder.encode(s);
+};
+
+const EMPTY_TRACE_CARRIER: Readonly<TraceHeaderCarrier> = Object.freeze({});
 
 // --- Boundary converters -------------------------------------------------
 // The handler (fixes A-D) works with the plain internal ext-proc-types shape.
 // Envoy/GCP speak protobuf, so we translate at the transport edge only, using
 // the generated protobuf-es messages (real envoy.service.ext_proc.v3 types).
 
-// Extracts the request-header list from an incoming ProcessingRequest, or null
-// for any other callout kind (we only act on request_headers, as before).
-// Envoy usually delivers header values in `raw_value` (bytes), leaving `value`
-// empty — the handler already reads both, so both are carried across.
-function requestHeadersToPlain(req: ProcessingRequest): HeaderValue[] | null {
+// Extracts the request-header list, metric HTTP method, and active-propagator trace carrier in
+// ONE pass over the protobuf header list, using zero-copy Buffer views over `h.rawValue` instead
+// of copying every header's bytes into a new Buffer. Returns null for non-requestHeaders phases.
+function extractIncomingRequest(
+  req: ProcessingRequest,
+  traceFields: readonly string[],
+): {
+  requestHeaders: HeaderValue[];
+  method: string;
+  traceCarrier: TraceHeaderCarrier;
+} | null {
   if (req.request.case !== "requestHeaders") return null;
   const headers = req.request.value.headers?.headers ?? [];
-  return headers.map((h) => {
-    const out: HeaderValue = { key: h.key };
+  const requestHeaders: HeaderValue[] = [];
+  let rawMethod: string | undefined;
+  const collectTrace = traceFields.length > 0;
+  let traceCarrier: TraceHeaderCarrier | undefined;
+
+  for (let i = 0; i < headers.length; i++) {
+    const h = headers[i]!;
+    const key = h.key;
+    const out: HeaderValue = { key };
     if (h.value) out.value = h.value;
-    if (h.rawValue.length) out.rawValue = Buffer.from(h.rawValue);
-    return out;
-  });
-}
+    let rawBuf: Buffer | undefined;
+    if (h.rawValue.length) {
+      // Zero-copy view over protobuf-es's freshly decoded Uint8Array (never mutated downstream).
+      rawBuf = Buffer.from(h.rawValue.buffer, h.rawValue.byteOffset, h.rawValue.byteLength);
+      out.rawValue = rawBuf;
+    }
+    requestHeaders.push(out);
 
-function requestMetricHttpMethod(headers: HeaderValue[]): string {
-  const raw = headers.find((header) => header.key.toLowerCase() === ":method");
-  return metricHttpMethod(raw?.value ?? raw?.rawValue?.toString("utf-8"));
-}
+    if (key.charCodeAt(0) === 0x3a /* : */) {
+      if (rawMethod === undefined && (key === ":method" || key.toLowerCase() === ":method")) {
+        rawMethod = out.value ?? rawBuf?.toString("utf-8");
+      }
+      continue;
+    }
 
-function requestTraceCarrier(headers: HeaderValue[]): TraceHeaderCarrier {
-  const carrier: TraceHeaderCarrier = {};
-  for (const header of headers) {
-    const key = header.key.toLowerCase();
-    if (key.startsWith(":")) continue;
-    const value = header.value ?? header.rawValue?.toString("utf-8");
-    if (value !== undefined) carrier[key] = value;
+    if (collectTrace) {
+      const lower = key.toLowerCase();
+      for (let j = 0; j < traceFields.length; j++) {
+        if (lower === traceFields[j]) {
+          const val = out.value ?? rawBuf?.toString("utf-8");
+          if (val !== undefined) {
+            (traceCarrier ??= {})[lower] = val;
+          }
+          break;
+        }
+      }
+    }
   }
-  return carrier;
+
+  return {
+    requestHeaders,
+    method: metricHttpMethod(rawMethod),
+    traceCarrier: traceCarrier ?? EMPTY_TRACE_CARRIER,
+  };
 }
 
 function plainResponseHeader(response: PlainProcessingResponse, name: string): string | undefined {
@@ -152,10 +242,18 @@ function mapAppendAction(
 // Header values are emitted as raw_value (bytes) to match how Envoy/GCP expect
 // mutated headers (mirrors the App Hosting adapter POC, where `value` is empty).
 function toProtoSetHeaders(entries: PlainHeaderValueOption[]) {
-  return entries.map((e) => ({
-    header: { key: e.header.key, rawValue: toBytes(e.header.value ?? "") },
-    appendAction: mapAppendAction(e.appendAction),
-  }));
+  const out: Array<{
+    header: { key: string; rawValue: Uint8Array };
+    appendAction: HeaderValueOption_HeaderAppendAction;
+  }> = [];
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]!;
+    out.push({
+      header: { key: e.header.key, rawValue: toBytes(e.header.value ?? "") },
+      appendAction: mapAppendAction(e.appendAction),
+    });
+  }
+  return out;
 }
 
 // Converts the handler's plain ProcessingResponse into the generated protobuf
@@ -169,7 +267,7 @@ export function plainResponseToProto(plain: PlainProcessingResponse): Processing
         value: {
           status: { code: (ir.status?.code ?? 200) as StatusCode },
           headers: { setHeaders: toProtoSetHeaders(ir.headers?.setHeaders ?? []) },
-          body: ir.body != null ? toBytes(ir.body) : new Uint8Array(),
+          body: ir.body != null ? toBytes(ir.body) : EMPTY_BYTES,
         },
       },
     });
@@ -248,6 +346,20 @@ function internalError500(): ProcessingResponse {
   });
 }
 
+class RoutingTimeoutError extends Error {
+  constructor(ms: number) {
+    super(`routing handler timeout after ${ms}ms`);
+    this.name = "RoutingTimeoutError";
+  }
+}
+
+function isDeadlineError(err: unknown): boolean {
+  if (err instanceof RoutingTimeoutError) return true;
+  if (err instanceof DOMException && err.name === "TimeoutError") return true;
+  const cause = (err as { cause?: unknown } | null | undefined)?.cause;
+  return cause instanceof DOMException && cause.name === "TimeoutError";
+}
+
 // Reject a handler promise after `ms` so a slow request is shed deterministically
 // *before* the ext_proc deadline, instead of piling up. NOTE: this only bounds
 // ASYNC slowness (e.g. middleware awaiting a slow upstream) — a synchronously
@@ -256,7 +368,7 @@ function internalError500(): ProcessingResponse {
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   if (!ms || ms <= 0) return p;
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`routing handler timeout after ${ms}ms`)), ms);
+    const timer = setTimeout(() => reject(new RoutingTimeoutError(ms)), ms);
     p.then(
       (v) => {
         clearTimeout(timer);
@@ -276,13 +388,19 @@ export function createProcessHandler(
   handler: RoutingServerOptions["handler"],
   failOpen: boolean,
   timeoutMs = 0,
+  maxInFlightRequests = ROUTING_MAX_IN_FLIGHT_REQUESTS,
 ) {
+  let inFlightRequests = 0;
+  let heldPastTimeout = 0;
+  let lastShedWarnAt = 0;
+
   return async function* process(
     requests: AsyncIterable<ProcessingRequest>,
   ): AsyncGenerator<ProcessingResponse> {
     for await (const req of requests) {
-      const requestHeaders = requestHeadersToPlain(req);
-      if (!requestHeaders) {
+      const traceFields = tracePropagationFields();
+      const extracted = extractIncomingRequest(req, traceFields);
+      if (!extracted) {
         // Unexpected phase (we negotiate REQUEST_HEADERS only, but a config skew
         // could deliver body/response phases): ext_proc requires one response per
         // request message — answer with the phase-matching CONTINUE response
@@ -290,63 +408,139 @@ export function createProcessHandler(
         yield phaseEchoResponse(req);
         continue;
       }
+      const { requestHeaders, method, traceCarrier } = extracted;
       const startedAt = performance.now();
-      const method = requestMetricHttpMethod(requestHeaders);
       const providerAttributes = runtimeTelemetryAttributes();
-      const parentContext = requestParentContext(requestTraceCarrier(requestHeaders), false);
-      const response = await withAdapterSpan(
-        "adapter-k8s.routing.request",
-        parentContext,
-        {
-          "adapter_k8s.component": "routing-service",
-          "http.request.method": method,
-          ...providerAttributes,
-        },
-        async ({ span, spanContext }) => {
-          let metricAttributes = {
+      const parentContext = requestParentContext(traceCarrier, false);
+
+      // H2: check and reserve the pod-wide in-flight slot synchronously BEFORE awaiting so
+      // concurrent streams across multiple HTTP/2 sessions cannot overshoot the cap.
+      const shed = maxInFlightRequests > 0 && inFlightRequests >= maxInFlightRequests;
+      let released = shed;
+      let timedOutWhileHeld = false;
+      // Exported as gauges too: the rate-limited shed warning was the only place a stuck
+      // middleware (slots held past timeout → the tier handing off ~100% of traffic) showed.
+      const releaseSlot = () => {
+        if (released) return;
+        released = true;
+        inFlightRequests -= 1;
+        recordRoutingInFlight(-1, providerAttributes);
+        if (timedOutWhileHeld) {
+          heldPastTimeout -= 1;
+          recordRoutingHeldPastTimeout(-1, providerAttributes);
+        }
+      };
+      if (!shed) {
+        inFlightRequests += 1;
+        recordRoutingInFlight(1, providerAttributes);
+      }
+      let slotBoundToHandler = false;
+
+      let response: ProcessingResponse;
+      try {
+        response = await withAdapterSpan(
+          "adapter-k8s.routing.request",
+          parentContext,
+          {
             "adapter_k8s.component": "routing-service",
             "http.request.method": method,
-            "adapter_k8s.routing.result": failOpen ? "fail_open" : "fail_closed",
             ...providerAttributes,
-          };
-          try {
-            const result = await withTimeout(handler(requestHeaders), timeoutMs);
-            const outcome = routingResult(result);
-            metricAttributes = {
+          },
+          async ({ span, spanContext }) => {
+            if (shed) {
+              const now = Date.now();
+              if (now - lastShedWarnAt >= 10_000) {
+                lastShedWarnAt = now;
+                console.warn(
+                  `[routing-service] pod-wide in-flight request cap reached ` +
+                    `(${inFlightRequests}/${maxInFlightRequests}, ${heldPastTimeout} held past ` +
+                    `timeout); handing overflow request to the pool untrusted so it re-resolves ` +
+                    `locally`,
+                );
+              }
+              const metricAttributes = {
+                "adapter_k8s.component": "routing-service",
+                "http.request.method": method,
+                "adapter_k8s.routing.result": "shed_in_flight",
+                ...providerAttributes,
+              };
+              setSpanAttributes(span, metricAttributes);
+              // Untrusted hand-off: strip the whole internal dispatch vocabulary and stamp no
+              // verdict/proof so the pool performs full local resolution (middleware included)
+              // rather than returning 500 or letting unbounded parked requests OOM the pod.
+              const handoff = buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
+              injectTraceHeaders(spanContext, (key, value) =>
+                setPlainRequestHeader(handoff, key, value),
+              );
+              recordRoutingRequest(performance.now() - startedAt, metricAttributes);
+              return plainResponseToProto(handoff);
+            }
+
+            let metricAttributes = {
               "adapter_k8s.component": "routing-service",
               "http.request.method": method,
-              "adapter_k8s.routing.result": outcome.result,
+              "adapter_k8s.routing.result": failOpen ? "fail_open" : "fail_closed",
               ...providerAttributes,
-              ...(outcome.pool ? { "adapter_k8s.pool.name": outcome.pool } : {}),
             };
-            setSpanAttributes(span, metricAttributes);
-            if (outcome.statusCode !== undefined) setSpanHttpStatus(span, outcome.statusCode);
+            try {
+              // R2-1: release the in-flight slot only when the underlying handler promise
+              // settles — NOT when `withTimeout` returns early. Middleware that ignores
+              // `request.signal` (e.g. `await fetch(upstream)` without passing `signal`)
+              // stays live in memory after timeout; releasing on timeout let 8,192 stalled
+              // calls stay alive at cap 1024 without shedding. Register `.then(releaseSlot,
+              // releaseSlot)` BEFORE `withTimeout` so normal settlements free the slot
+              // immediately and late rejections after timeout never cause unhandledRejection.
+              const handlerPromise = Promise.resolve(handler(requestHeaders));
+              slotBoundToHandler = true;
+              handlerPromise.then(releaseSlot, releaseSlot);
+              const result = await withTimeout(handlerPromise, timeoutMs);
+              const outcome = routingResult(result);
+              metricAttributes = {
+                "adapter_k8s.component": "routing-service",
+                "http.request.method": method,
+                "adapter_k8s.routing.result": outcome.result,
+                ...providerAttributes,
+                ...(outcome.pool ? { "adapter_k8s.pool.name": outcome.pool } : {}),
+              };
+              setSpanAttributes(span, metricAttributes);
+              if (outcome.statusCode !== undefined) setSpanHttpStatus(span, outcome.statusCode);
 
-            // Propagate the routing span to the pool. The handler's header-budget guard keeps a
-            // 2 KiB reserve for post-ext_proc mutations; these bounded W3C fields fit inside it.
-            injectTraceHeaders(spanContext, (key, value) =>
-              setPlainRequestHeader(result, key, value),
-            );
-            return plainResponseToProto(result);
-          } catch (err) {
-            console.error("ext_proc handler error:", err);
-            recordSpanError(span, err);
-            setSpanAttributes(span, metricAttributes);
-            if (!failOpen) setSpanHttpStatus(span, 500);
-            if (!failOpen) return internalError500();
+              // Propagate the routing span to the pool. The handler's header-budget guard keeps a
+              // 2 KiB reserve for post-ext_proc mutations; these bounded W3C fields fit inside it.
+              injectTraceHeaders(spanContext, (key, value) =>
+                setPlainRequestHeader(result, key, value),
+              );
+              return plainResponseToProto(result);
+            } catch (err) {
+              console.error("ext_proc handler error:", err);
+              if (isDeadlineError(err)) {
+                recordRoutingDeadlineExceeded(metricAttributes);
+                if (!released) {
+                  timedOutWhileHeld = true;
+                  heldPastTimeout += 1;
+                  recordRoutingHeldPastTimeout(1, providerAttributes);
+                }
+              }
+              recordSpanError(span, err);
+              setSpanAttributes(span, metricAttributes);
+              if (!failOpen) setSpanHttpStatus(span, 500);
+              if (!failOpen) return internalError500();
 
-            // The request still reaches a pool on fail-open. Propagate this failed routing span
-            // there too, or the pool becomes its sibling and the trace hides the routing failure.
-            const continued = plainContinueResponse();
-            injectTraceHeaders(spanContext, (key, value) =>
-              setPlainRequestHeader(continued, key, value),
-            );
-            return plainResponseToProto(continued);
-          } finally {
-            recordRoutingRequest(performance.now() - startedAt, metricAttributes);
-          }
-        },
-      );
+              // The request still reaches a pool on fail-open. Propagate this failed routing span
+              // there too, or the pool becomes its sibling and the trace hides the routing failure.
+              const continued = plainContinueResponse();
+              injectTraceHeaders(spanContext, (key, value) =>
+                setPlainRequestHeader(continued, key, value),
+              );
+              return plainResponseToProto(continued);
+            } finally {
+              recordRoutingRequest(performance.now() - startedAt, metricAttributes);
+            }
+          },
+        );
+      } finally {
+        if (!slotBoundToHandler) releaseSlot();
+      }
       yield response;
     }
   };
@@ -402,9 +596,16 @@ interface HealthServer {
 }
 
 export function createRoutingServer(options: RoutingServerOptions) {
-  const { handler, port, host = "0.0.0.0", failOpen = true, timeoutMs = 0 } = options;
+  const {
+    handler,
+    port,
+    host = "0.0.0.0",
+    failOpen = true,
+    timeoutMs = 0,
+    maxInFlightRequests = ROUTING_MAX_IN_FLIGHT_REQUESTS,
+  } = options;
 
-  const processImpl = createProcessHandler(handler, failOpen, timeoutMs);
+  const processImpl = createProcessHandler(handler, failOpen, timeoutMs, maxInFlightRequests);
   const routes = (router: ConnectRouter) =>
     router.service(ExternalProcessor, { process: processImpl });
 
@@ -425,16 +626,32 @@ export function createRoutingServer(options: RoutingServerOptions) {
   const useTls =
     !h2cDeclared && !!(certFile && keyFile && existsSync(certFile) && existsSync(keyFile));
   const nodeHandler = connectNodeAdapter({ routes });
+  const http2Options = {
+    peerMaxConcurrentStreams: ROUTING_HTTP2_MAX_CONCURRENT_STREAMS,
+    maxSessionMemory: ROUTING_HTTP2_MAX_SESSION_MEMORY_MB,
+    maxSessionInvalidFrames: ROUTING_HTTP2_MAX_SESSION_INVALID_FRAMES,
+    settings: {
+      maxConcurrentStreams: ROUTING_HTTP2_MAX_CONCURRENT_STREAMS,
+      initialWindowSize: ROUTING_HTTP2_INITIAL_WINDOW_SIZE,
+      enablePush: false,
+    },
+  };
   const server: Http2Server = useTls
     ? createSecureServer(
-        { cert: readFileSync(certFile!), key: readFileSync(keyFile!), allowHTTP1: false },
+        {
+          ...http2Options,
+          cert: readFileSync(certFile!),
+          key: readFileSync(keyFile!),
+          allowHTTP1: false,
+        },
         nodeHandler,
       )
-    : createServer(nodeHandler);
+    : createServer(http2Options, nodeHandler);
   console.log(`Routing service transport: ${useTls ? "TLS (h2)" : "plaintext (h2c)"}`);
 
   const sessions = new Set<ServerHttp2Session>();
   const sockets = new Set<Socket>();
+  let activeStreams = 0;
   let closing = false;
   let stopped: Promise<void> | undefined;
   server.on("connection", (socket) => {
@@ -444,6 +661,28 @@ export function createRoutingServer(options: RoutingServerOptions) {
   server.on("session", (session) => {
     sessions.add(session);
     session.once("close", () => sessions.delete(session));
+    if (!session.destroyed && !session.closed) {
+      try {
+        session.setLocalWindowSize(ROUTING_HTTP2_CONNECTION_WINDOW_SIZE);
+      } catch {
+        // Session may close concurrently during handshake or drain.
+      }
+    }
+    session.on("stream", (stream) => {
+      activeStreams += 1;
+      const streamAttributes = {
+        "adapter_k8s.component": "routing-service",
+        ...runtimeTelemetryAttributes(),
+      };
+      recordRoutingActiveStreams(1, streamAttributes);
+      let closed = false;
+      stream.once("close", () => {
+        if (closed) return;
+        closed = true;
+        activeStreams -= 1;
+        recordRoutingActiveStreams(-1, streamAttributes);
+      });
+    });
     // A TLS handshake accepted before listener closure can finish after it.
     if (closing) session.close();
   });
@@ -495,6 +734,10 @@ export function createRoutingServer(options: RoutingServerOptions) {
 
     get server() {
       return server;
+    },
+
+    get activeStreams() {
+      return activeStreams;
     },
   };
 }

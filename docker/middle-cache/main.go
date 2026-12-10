@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -253,9 +254,37 @@ func proxyHandler(cache *fileCache, target *url.URL) http.Handler {
 	})
 }
 
+// The pool server's post-SIGTERM drain budget, set by the chart from the rollout profile
+// (rollout-profile.ts applicationDrainSeconds) on this container as on the pool server.
+// A hardcoded 60s here cut the drain short when the operator widened the window (the pool
+// server and Envoy kept draining for up to 870s while the middle cache in front of them
+// force-closed at 60s), and overran a short one (with a 35s window a slow transfer kept
+// this container past the pod's SIGKILL instead of being closed inside the window).
+const shutdownGraceEnv = "ADAPTER_K8S_SHUTDOWN_GRACE_MS"
+
+// Older charts do not set the variable; keep their 60s.
+const defaultShutdownGrace = 60 * time.Second
+
+// Held past the pool server's own budget so its terminal phase (ending SSE streams, sending
+// WebSocket 1001, a 250ms flush) still has a path out through this proxy. Envoy's preStop
+// tail sleep carries the same cushion (deployment.ts).
+const upstreamFlushCushion = 2 * time.Second
+
+func shutdownTimeout() time.Duration {
+	ms, err := strconv.ParseInt(os.Getenv(shutdownGraceEnv), 10, 64)
+	if err != nil || ms <= 0 || ms > int64(time.Hour/time.Millisecond) {
+		return defaultShutdownGrace
+	}
+	return time.Duration(ms)*time.Millisecond + upstreamFlushCushion
+}
+
 // Shutdown must outlive Listen's return. It also must wait for upgraded connections:
 // http.Server.Shutdown deliberately does not wait for hijacked WebSockets.
 func serveUntilStopped(ctx context.Context, server *http.Server, listener net.Listener) error {
+	return serveUntilStoppedWithin(ctx, server, listener, shutdownTimeout())
+}
+
+func serveUntilStoppedWithin(ctx context.Context, server *http.Server, listener net.Listener, timeout time.Duration) error {
 	var active sync.WaitGroup
 	handler := server.Handler
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -267,7 +296,7 @@ func serveUntilStopped(ctx context.Context, server *http.Server, listener net.Li
 	go func() {
 		defer close(drained)
 		<-ctx.Done()
-		drain, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		drain, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		if err := server.Shutdown(drain); err != nil {
 			server.Close()

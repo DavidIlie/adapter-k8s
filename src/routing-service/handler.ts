@@ -13,10 +13,14 @@ import {
   applyRewriteSignalHeaders,
   computeRewriteInvocation,
   computeRewriteSignalHeaders,
+  errorDocumentStatus,
+  evaluateBeforeMiddlewarePhase,
+  isSameDeploymentRewrite,
+  resolveRoutesWithProvenance,
+  type RoutingEngine,
   fitsPoolHeaderBudget,
   getRscConfig,
   grantsSharedCacheFreshness,
-  headerBlockBytes,
   isRscRequest,
   lookupPool,
   manifestNextConfig,
@@ -35,18 +39,107 @@ import {
   type ProofFieldValue,
   buildProofHeaderNames,
   EDGE_STRIPPED_REQUEST_HEADERS,
+  EDGE_STRIPPED_REQUEST_HEADERS_SET,
   isForwardableMiddlewareResponseHeader,
-  INTERNAL_DISPATCH_HEADERS,
+  INTERNAL_DISPATCH_HEADERS_SET,
   INTERNAL_DISPATCH_PROOF_HEADER,
+  INTERNAL_FORWARDED_HOST_HEADER,
   PROOF_COVERED_CONTEXT_HEADERS,
+  resolveForwardedHost,
+  resolveForwardedProtocol,
   routeGraphUsesPreviewPlaceholder,
+  validatedForwardedProtocolValue,
+  validatedHostToken,
 } from "../routing-common.js";
 
 type LoadedModule = Record<string, unknown>;
 
+const EMPTY_BUFFER = Buffer.alloc(0);
+const SLASH_BUFFER = Buffer.from("/", "latin1");
+const NOOP_INVOKE_MIDDLEWARE = async () => ({});
+// Placeholder stream passed into resolveRoutesWithProvenance; `routingEngine` substitutes a fresh
+// closed ReadableStream before invoking `@next/routing`.
+const INERT_REQUEST_BODY = null as unknown as ReadableStream<Uint8Array>;
+
+function makeClosedRequestBody(): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(c) {
+      c.close();
+    },
+  });
+}
+
 /** The `x-mw-evaluated` vocabulary (routing-common.ts MW_EVALUATED_TRUSTED recognizes the
  * first three; `error` deliberately does not authorize the pool to skip middleware). */
 type MwEvaluated = "ran" | "skip-nomatch" | "none" | "error";
+
+/** N6: the largest middleware-authored body this tier buffers into an immediate response. */
+export const MIDDLEWARE_BODY_EDGE_LIMIT = 1024 * 1024;
+/** N6: how long this tier waits for a middleware-authored body to END before handing off. */
+export const MIDDLEWARE_BODY_EDGE_DEADLINE_MS = 1000;
+
+/**
+ * Read a middleware-authored body into memory only if it is small and finishes promptly.
+ * Returns undefined (after cancelling the stream) when it exceeds MIDDLEWARE_BODY_EDGE_LIMIT, does
+ * not end within MIDDLEWARE_BODY_EDGE_DEADLINE_MS, or the request is shed; the caller then hands
+ * the request to the pool, which streams it.
+ */
+export async function readBoundedMiddlewareBody(
+  res: Response,
+  shedSignal?: AbortSignal | null,
+  limit = MIDDLEWARE_BODY_EDGE_LIMIT,
+  deadlineMs = MIDDLEWARE_BODY_EDGE_DEADLINE_MS,
+): Promise<Uint8Array | undefined> {
+  if (!res.body) return new Uint8Array(0);
+  const declared = Number(res.headers.get("content-length"));
+  const reader = res.body.getReader();
+  if (Number.isFinite(declared) && declared > limit) {
+    void reader.cancel().catch(() => {});
+    return undefined;
+  }
+  if (shedSignal?.aborted) {
+    void reader.cancel().catch(() => {});
+    return undefined;
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const expired = new Promise<"expired">((resolve) => {
+    const finish = () => resolve("expired");
+    timer = setTimeout(finish, deadlineMs);
+    if (shedSignal) {
+      onAbort = finish;
+      shedSignal.addEventListener("abort", finish, { once: true });
+    }
+  });
+  try {
+    for (;;) {
+      const next = await Promise.race([reader.read(), expired]);
+      if (next === "expired") {
+        void reader.cancel().catch(() => {});
+        return undefined;
+      }
+      if (next.done) break;
+      total += next.value.byteLength;
+      if (total > limit) {
+        void reader.cancel().catch(() => {});
+        return undefined;
+      }
+      chunks.push(next.value);
+    }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (shedSignal && onAbort) shedSignal.removeEventListener("abort", onAbort);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
 
 // Abort-shaped errors raised by the request-shed signal: AbortSignal.timeout()
 // aborts with a DOMException named "TimeoutError", a manual controller.abort()
@@ -61,57 +154,20 @@ function isAbortError(err: unknown): boolean {
   return hasAbortName(err) || hasAbortName((err as { cause?: unknown } | null | undefined)?.cause);
 }
 
-function getHeader(headers: HeaderValue[], key: string): string | undefined {
-  const h = headers.find((h) => h.key === key);
-  if (!h) return undefined;
-  if (h.value) return h.value;
-  if (h.rawValue) return h.rawValue.toString("utf-8");
-  return undefined;
-}
-
-/**
- * One header entry's WIRE OCTETS.
- *
- * A0-DP-2. Envoy's ext_proc `HeaderValue` carries a value-vs-raw_value duality: `raw_value` is
- * `bytes` and preserves the field's octets exactly, while `value` is a proto3 `string` and can
- * therefore only ever hold a valid-UTF-8 value (obs-text and other non-UTF-8 octets are delivered
- * in `raw_value` only). So `raw_value` is passed through UNTOUCHED — a `toString("utf-8")`
- * round-trip here is what made the edge sign a different byte string than the pool for every
- * non-ASCII covered value — and an entry that carries only `value` is encoded back to the UTF-8
- * octets Envoy itself put on the wire.
- */
-function getRawHeader(headers: HeaderValue[], key: string): Buffer | undefined {
-  const h = headers.find((h) => h.key === key);
-  if (!h) return undefined;
-  if (h.rawValue) return h.rawValue;
-  if (h.value) return Buffer.from(h.value, "utf8");
-  return undefined;
-}
-
-/**
- * Read a real (non-pseudo) header the way the POOL will see it, as OCTETS: case-insensitive on
- * the name, and repeated entries coalesced with the rule the next hop applies (routing-common.ts
- * `coalesceWireHeaderBytes`). Used for the proof's context and matcher inputs — those are signed
- * as the bytes that will arrive at the pool, not as the ext_proc list happens to be shaped.
- * Returns `undefined` for an absent header, which the proof covers distinctly from an empty value.
- */
 // Does a Cookie header carry a cookie with this exact name (any value)?
 function hasCookie(cookieHeader: string | null, name: string): boolean {
   if (!cookieHeader) return false;
-  return cookieHeader.split(";").some((part) => {
-    const eq = part.indexOf("=");
-    return (eq < 0 ? part : part.slice(0, eq)).trim() === name;
-  });
-}
-
-function getWireHeaderBytes(headers: HeaderValue[], key: string): Buffer | undefined {
-  const values: Buffer[] = [];
-  for (const h of headers) {
-    if (h.key.toLowerCase() !== key) continue;
-    // An entry with neither field is an empty value, not an absent header.
-    values.push(h.rawValue ?? (h.value ? Buffer.from(h.value, "utf8") : Buffer.alloc(0)));
+  let start = 0;
+  while (start <= cookieHeader.length) {
+    const semi = cookieHeader.indexOf(";", start);
+    const end = semi === -1 ? cookieHeader.length : semi;
+    const eq = cookieHeader.indexOf("=", start);
+    const keyEnd = eq === -1 || eq > end ? end : eq;
+    if (cookieHeader.slice(start, keyEnd).trim() === name) return true;
+    if (semi === -1) break;
+    start = semi + 1;
   }
-  return coalesceWireHeaderBytes(key, values);
+  return false;
 }
 
 // The resolved response headers (next.config `headers()` + middleware response headers) and the
@@ -178,22 +234,59 @@ function withMiddlewareCachePolicy(headers: Record<string, string>): Record<stri
   return headers;
 }
 
+/**
+ * Collect the dispatch-proof-covered subset of `mutations`, normalizing header names to lowercase
+ * so a future mixed-case `setDispatch` key can never silently drop out of the signed transcript.
+ */
+export function collectCoveredDispatchMutations(
+  mutations: readonly HeaderMutationEntry[],
+): Record<string, ProofFieldValue> {
+  const covered: Record<string, ProofFieldValue> = {};
+  for (let i = 0; i < mutations.length; i++) {
+    const m = mutations[i]!;
+    // A0-DP-2: a mutation value is a JS string this tier authored, and Envoy carries it in
+    // the proto3 `string` field of HeaderValue — so the octets that reach the pool are its
+    // UTF-8 encoding, which is exactly what a `string` ProofFieldValue means. (These are the
+    // values that made the divergence reachable with ordinary traffic: `x-invoke-query`
+    // carries percent-DECODED query values and `x-mw-request-headers` carries whatever
+    // middleware set, both via plain JSON.stringify, which does not \u-escape non-ASCII.)
+    const lowerKey = m.key.toLowerCase();
+    if (INTERNAL_DISPATCH_HEADERS_SET.has(lowerKey)) {
+      covered[lowerKey] = m.value;
+    }
+  }
+  return covered;
+}
+
+export interface RequestHandlerOptions {
+  timeoutMs?: number;
+  /** Optional route-resolver override for unit tests; production always uses CompiledRoutingIndex. */
+  resolveRoutes?: typeof resolveRoutes;
+  /**
+   * Trust an incoming `x-forwarded-host` from a proxy/CDN in front of the cluster ingress.
+   * Defaults to `ADAPTER_K8S_TRUST_FORWARDED_HOST` when set, else `manifest.trustForwardedHost === true`.
+   */
+  trustForwardedHost?: boolean;
+}
+
 export function createRequestHandler(
   manifest: RoutingManifest,
   middlewareModule: LoadedModule | null,
-  opts?: { timeoutMs?: number },
+  opts?: RequestHandlerOptions,
 ) {
   // Shared secret authenticating the internal dispatch headers to the pool. Present in GKE
   // (injected from a Secret); absent in emulate/tests, where the pool trusts nothing over the
   // wire and re-resolves locally. Read once — the deployment env is fixed for the process.
   const internalSecret = process.env.INTERNAL_HEADER_SECRET || undefined;
-  const retainedBuild = createRetentionReader({
-    buildId: manifest.buildId,
-    ...(internalSecret ? { secret: internalSecret } : {}),
-    ...(process.env.ADAPTER_K8S_RETENTION_FILE
-      ? { file: process.env.ADAPTER_K8S_RETENTION_FILE }
-      : {}),
-  });
+  const retentionFile = process.env.ADAPTER_K8S_RETENTION_FILE || undefined;
+  const retainedBuild =
+    retentionFile && internalSecret
+      ? createRetentionReader({
+          buildId: manifest.buildId,
+          secret: internalSecret,
+          file: retentionFile,
+        })
+      : undefined;
   // The build-derived request headers the dispatch proof must bind (see buildProofHeaderNames):
   // the middleware-matcher inputs, because `matchesMiddleware` below derives the `x-mw-evaluated`
   // verdict from them (so a proof that left them unbound could be lifted from a `skip-nomatch`
@@ -201,7 +294,14 @@ export function createRequestHandler(
   // the `x-output-id` variant the pool dispatches. Derived once from the build's manifest — the
   // pool derives the identical list from its copy of the same manifest.
   const proofHeaderNames = buildProofHeaderNames(manifest);
+  const proofWireHeaderNames: readonly string[] = [
+    ...PROOF_COVERED_CONTEXT_HEADERS,
+    ...proofHeaderNames,
+  ];
+  const proofWireHeaderNamesSet = new Set<string>(proofWireHeaderNames);
   const rscConfig = getRscConfig(manifest);
+  const nextConfig = manifestNextConfig(manifest);
+  const i18nLocales = (manifest.i18n as { locales?: string[] } | null | undefined)?.locales;
   const runtimeDistDir = resolveNextDistDir(process.cwd(), manifest.distDir).absolute;
   const poolOnlyEdgeMiddleware = manifest.middleware?.runtime === "edge";
   // P1. Routes gated on the (redacted) preview id — Next's `fallback: false` draft-mode routes —
@@ -211,6 +311,20 @@ export function createRequestHandler(
   // this signal aborts so middleware awaiting a slow upstream is actually cancelled
   // instead of racing a shed response it can no longer influence. 0 disables.
   const timeoutMs = opts?.timeoutMs ?? 0;
+  const resolveRoutesFn = opts?.resolveRoutes ?? resolveRoutes;
+  const trustForwardedHost =
+    opts?.trustForwardedHost ??
+    (process.env.ADAPTER_K8S_TRUST_FORWARDED_HOST !== undefined
+      ? process.env.ADAPTER_K8S_TRUST_FORWARDED_HOST === "1"
+      : manifest.trustForwardedHost === true);
+  const routingEngine: RoutingEngine = (params, extraPathnames) =>
+    resolveRoutesFn({
+      ...params,
+      requestBody: makeClosedRequestBody(),
+      pathnames: extraPathnames?.length
+        ? [...params.pathnames, ...extraPathnames]
+        : params.pathnames,
+    });
 
   return async function handleRequest(
     requestHeaders: HeaderValue[],
@@ -248,31 +362,163 @@ export function createRequestHandler(
       wireTarget: Buffer;
     },
   ): Promise<ProcessingResponse> {
-    const rawPath = getHeader(requestHeaders, ":path") ?? "/";
+    // Single pass over `requestHeaders`:
+    //  1. Extract pseudo-headers (`:path`, `:method`, `:scheme`, `:authority`) and wire bytes.
+    //  2. Populate the sanitized Fetch `Headers` (excluding pseudo-headers and every entry in
+    //     EDGE_STRIPPED_REQUEST_HEADERS_SET so spoofed dispatch/control/revalidation headers
+    //     never reach resolveRoutes or middleware).
+    //  3. Capture raw wire octets (A0-DP-2) for `host` (authority fallback) and every proof-covered
+    //     context/matcher header in one pass — zero follow-up linear scans.
+    //  4. Accumulate `survivingClientHeaderBytes` for the pool header-budget guard (N40b): every
+    //     key in EDGE_STRIPPED_REQUEST_HEADERS is always either overwritten by `mutations` or
+    //     listed in `removeHeaders`, so all other incoming headers survive intact.
+    const headers = new Headers();
+    let unrepresentableHeader = false;
+    let rawPath: string | undefined;
+    let rawPathBytes: Buffer | undefined;
+    let seenPath = false;
+    let methodStr: string | undefined;
+    let seenMethod = false;
+    let schemeStr: string | undefined;
+    let seenScheme = false;
+    let authorityPseudoBytes: Buffer | undefined;
+    let seenAuthority = false;
+    let firstHostBytes: Buffer | undefined;
+    let rawForwardedHost: string[] | undefined;
+    let rawForwardedProto: string[] | undefined;
+    let survivingClientHeaderBytes = 0;
+    let proofWireSingle: Map<string, Buffer> | undefined;
+    let proofWireMulti: Map<string, Buffer[]> | undefined;
+
+    for (let i = 0; i < requestHeaders.length; i++) {
+      const h = requestHeaders[i]!;
+      const key = h.key;
+      const isPseudo = key.charCodeAt(0) === 0x3a; /* : */
+      const hasNonEmptyValue = Boolean(h.value);
+      const valBytes =
+        h.value !== undefined
+          ? Buffer.byteLength(h.value, "utf8")
+          : h.rawValue !== undefined
+            ? h.rawValue.length
+            : 0;
+
+      if (isPseudo) {
+        survivingClientHeaderBytes += Buffer.byteLength(key, "utf8") + valBytes + 4;
+        if (!seenPath && key === ":path") {
+          seenPath = true;
+          if (hasNonEmptyValue) {
+            rawPath = h.value;
+            rawPathBytes = h.rawValue ?? Buffer.from(h.value!, "utf8");
+          } else if (h.rawValue) {
+            rawPath = h.rawValue.toString("utf-8");
+            rawPathBytes = h.rawValue;
+          }
+        } else if (!seenMethod && key === ":method") {
+          seenMethod = true;
+          if (hasNonEmptyValue) methodStr = h.value;
+          else if (h.rawValue) methodStr = h.rawValue.toString("utf-8");
+        } else if (!seenScheme && key === ":scheme") {
+          seenScheme = true;
+          if (hasNonEmptyValue) schemeStr = h.value;
+          else if (h.rawValue) schemeStr = h.rawValue.toString("utf-8");
+        } else if (!seenAuthority && key === ":authority") {
+          seenAuthority = true;
+          if (h.rawValue) authorityPseudoBytes = h.rawValue;
+          else if (hasNonEmptyValue) authorityPseudoBytes = Buffer.from(h.value!, "utf8");
+        }
+        continue;
+      }
+
+      const lowerKey = key.toLowerCase();
+
+      // Capture raw wire octets (A0-DP-2) for `host` (singleton in Node's parser: first wins)
+      // and any proof-covered wire header before string decoding.
+      if (lowerKey === "host" && firstHostBytes === undefined) {
+        firstHostBytes =
+          h.rawValue ?? (hasNonEmptyValue ? Buffer.from(h.value!, "utf8") : EMPTY_BUFFER);
+      }
+      if (internalSecret && proofWireHeaderNamesSet.has(lowerKey)) {
+        const wireBuf =
+          h.rawValue ?? (hasNonEmptyValue ? Buffer.from(h.value!, "utf8") : EMPTY_BUFFER);
+        if (proofWireMulti?.has(lowerKey)) {
+          proofWireMulti.get(lowerKey)!.push(wireBuf);
+        } else if (proofWireSingle?.has(lowerKey)) {
+          proofWireMulti ??= new Map();
+          proofWireMulti.set(lowerKey, [proofWireSingle.get(lowerKey)!, wireBuf]);
+        } else {
+          proofWireSingle ??= new Map();
+          proofWireSingle.set(lowerKey, wireBuf);
+        }
+      }
+
+      // Ingress hygiene: strip the whole internal dispatch vocabulary, credentials, private
+      // Next controls, and revalidation headers before anything sees them.
+      if (EDGE_STRIPPED_REQUEST_HEADERS_SET.has(lowerKey)) continue;
+
+      // Capture raw forwarding headers separately so in-memory `headers` receives the normalized
+      // values below instead of raw client values. Still count their wire bytes in
+      // `survivingClientHeaderBytes`: this tier never mutates or removes `X-Forwarded-*` on egress
+      // (GKE Service Extensions traffic callouts prohibit manipulating `X-Forwarded*` headers), so
+      // these incoming wire bytes survive to the pool and count toward Node's 16 KiB header limit.
+      if (lowerKey === "x-forwarded-host" || lowerKey === "x-forwarded-proto") {
+        survivingClientHeaderBytes += Buffer.byteLength(key, "utf8") + valBytes + 4;
+        const strVal =
+          h.value !== undefined
+            ? h.value
+            : h.rawValue !== undefined
+              ? h.rawValue.toString("utf-8")
+              : "";
+        if (lowerKey === "x-forwarded-host") {
+          (rawForwardedHost ??= []).push(strVal);
+        } else {
+          (rawForwardedProto ??= []).push(strVal);
+        }
+        continue;
+      }
+
+      if (!unrepresentableHeader) {
+        const strVal =
+          h.value !== undefined
+            ? h.value
+            : h.rawValue !== undefined
+              ? h.rawValue.toString("utf-8")
+              : "";
+        try {
+          headers.append(key, strVal);
+        } catch {
+          // N1 (R2) + E1: `Headers` accepts only ByteStrings (<= U+00FF), so raw UTF-8 cookies
+          // (`Cookie: name=日本`, `theme=🌙`) or invalid UTF-8 octets throw. Record the flag
+          // and keep scanning so `:path`/`:authority`/`host` are still extracted for the 400
+          // target validation below; valid-target requests then hand off to the pool untrusted
+          // instead of throwing 500.
+          unrepresentableHeader = true;
+        }
+      }
+      survivingClientHeaderBytes += Buffer.byteLength(key, "utf8") + valBytes + 4;
+    }
+
+    const resolvedRawPath = rawPath ?? "/";
     // N40c (SECURITY/AVAILABILITY). The request target the POOL will read back as `req.url`, and
     // therefore the only target the dispatch proof may be signed with.
     //
-    // It is NOT always `rawPath`. The trailing-slash/i18n retry below recurses into this handler
-    // with a header list whose `:path` is replaced by the retried (locale-prefixed) URL, so the
-    // recursion resolves the real target — but the mutation response deliberately never mutates
+    // It is NOT always `resolvedRawPath`. The trailing-slash/i18n retry below recurses into this
+    // handler with a header list whose `:path` is replaced by the retried (locale-prefixed) URL, so
+    // the recursion resolves the real target — but the mutation response deliberately never mutates
     // `:path` (the public target is preserved for the client; the rewrite travels in
     // `x-invoke-path`), so Envoy forwards the ORIGINAL target upstream. Signing the recursion's
-    // own `rawPath` therefore produced a transcript the pool could never reproduce: EVERY retried
+    // own `:path` therefore produced a transcript the pool could never reproduce: EVERY retried
     // request failed verification, the pool silently stripped the dispatch vocabulary and
     // re-resolved locally, and middleware ran a second time — the exact double execution the
     // retry's `middlewareAlreadyRan` plumbing (N40) exists to prevent, on every i18n build whose
     // root resolves through the internal 308 artifact.
-    const wireTarget =
-      retry?.wireTarget ?? getRawHeader(requestHeaders, ":path") ?? Buffer.from("/", "latin1");
-    const method = getHeader(requestHeaders, ":method") ?? "GET";
-    const scheme = getHeader(requestHeaders, ":scheme") ?? "https";
+    const wireTarget = retry?.wireTarget ?? rawPathBytes ?? SLASH_BUFFER;
+    const method = methodStr ?? "GET";
     // Raw authority, absence preserved: the dispatch proof covers it (the pool reads the same
     // value as `Host`, which Envoy writes from `:authority`), and ABSENT is a distinct covered
     // value from any present one. `:authority` is the HTTP/2-normalized form Envoy hands ext_proc;
     // the `host` fallback is for a caller that only sets the HTTP/1.1 spelling. The proof is
     // signed from the OCTETS (A0-DP-2); the decoded string below is what routing parses.
-    const rawAuthorityBytes =
-      getRawHeader(requestHeaders, ":authority") ?? getWireHeaderBytes(requestHeaders, "host");
+    const rawAuthorityBytes = authorityPseudoBytes ?? firstHostBytes;
     const rawAuthority = rawAuthorityBytes?.toString("utf-8");
     const authority = rawAuthority ?? "localhost";
     // N10/N40 (SECURITY). Both tiers parse the request target through the SHARED
@@ -286,48 +532,88 @@ export function createRequestHandler(
     // routing-common.ts exists for.
     let url: URL;
     try {
-      url = parseRequestUrl(rawPath, authority);
-      // parseRequestUrl resolves against an http:// base (it only needs a valid authority to
-      // splice after). Restore the real wire scheme so same-origin comparisons and emitted
-      // Locations keep https. The setter is a no-op for a non-special scheme, which GXLB never
-      // sends on this filter (:scheme is http or https).
-      if (scheme !== "http") url.protocol = `${scheme}:`;
+      url = parseRequestUrl(resolvedRawPath, authority);
     } catch {
       // A malformed authority is the client's own protocol error, not a 500. Matches the
-      // pool's 400 for the same input (pool-server/index.ts).
+      // pool's 400 for the same input (pool-server/index.ts). Evaluated BEFORE the N1
+      // unrepresentable-header hand-off below (E1) so a bad target always answers 400.
       return buildImmediateResponse(400, { "content-type": "text/plain; charset=utf-8" });
     }
 
-    // Ingress hygiene: a client can send any x-* header, and the egress mutations
-    // below only overwrite the keys they set — so strip the whole internal dispatch
-    // vocabulary (plus BOTH credential headers — the legacy raw secret and the dispatch
-    // proof) BEFORE anything else sees it. Spoofed values must
-    // never reach resolveRoutes or middleware (an auth middleware reading a spoofed
-    // x-output-id / x-mw-evaluated would be deciding on attacker input). The pool
-    // applies the same strip-unless-proof discipline server-side.
-    // P1: the list (EDGE_STRIPPED_REQUEST_HEADERS) also carries Next's revalidation credential,
-    // `x-prerender-revalidate`. Every Next middleware matcher is compiled to skip a request
-    // presenting the build's preview id, and that id is every draft-mode browser's cookie value,
-    // so honoring it here would let any draft-mode user skip middleware auth. Only the pool's
-    // in-process revalidation legitimately sends it, and that request never crosses this tier.
-    const headers = new Headers(
-      requestHeaders
-        .filter(
-          (h) =>
-            !h.key.startsWith(":") && !EDGE_STRIPPED_REQUEST_HEADERS.includes(h.key.toLowerCase()),
-        )
-        .map((h) => [h.key, h.value ?? h.rawValue?.toString("utf-8") ?? ""] as [string, string]),
-    );
+    // Shared forwarding-header boundary (routing-common.ts):
+    //   • Default (`trustForwardedHost: false`): normalize in-memory `x-forwarded-host` from
+    //     `:authority` so edge routing, middleware, and edge redirects never see a spoofed client
+    //     `x-forwarded-host`. `X-Forwarded-*` headers are NOT mutated on egress (GKE Service
+    //     Extensions traffic callouts prohibit manipulating `X-Forwarded*`); the pool trust
+    //     boundary always enforces the wire `x-forwarded-host` rewrite on every request (including
+    //     all hand-off paths below).
+    //   • Opt-in (`trustForwardedHost: true`): honor a valid leftmost `x-forwarded-host` from an
+    //     outer trusted proxy/CDN, falling back to `:authority` if absent or malformed. When the
+    //     effective host differs from `:authority`, carry it to the pool inside the dispatch proof
+    //     via `INTERNAL_FORWARDED_HOST_HEADER`.
+    //   • Scheme: only populate in-memory
+    //     `x-forwarded-proto` when the wire actually carried a valid LB witness. Never synthesize
+    //     `x-forwarded-proto` from `:scheme` into `headers` — `headers` flows into edge middleware
+    //     and `x-mw-request-headers` (which is signed into the dispatch proof and applied at the
+    //     pool), so inventing it here would make the pool observe a protocol the wire never
+    //     carried while non-middleware requests derive their scheme from the pool's own socket.
+    //     `:scheme` still informs the edge's own `url.protocol` for immediate edge redirects.
+    const wireForwardedProto = validatedForwardedProtocolValue(rawForwardedProto);
+    const effectiveScheme =
+      wireForwardedProto ??
+      resolveForwardedProtocol({ forwardedProto: undefined, fallbackScheme: schemeStr }) ??
+      "https";
+    const canonicalAuthority = validatedHostToken(rawAuthority, wireForwardedProto);
+    const effectiveHost = resolveForwardedHost({
+      host: rawAuthority,
+      forwardedHost: rawForwardedHost,
+      trustForwardedHost,
+      protocol: wireForwardedProto,
+    });
+    url = parseRequestUrl(resolvedRawPath, effectiveHost ?? authority, effectiveScheme);
+    // The in-memory header must carry the token the POOL will derive. Without a wire witness the
+    // pool falls back to `http` (poolRequestProtocol) and strips `:80`; canonicalize under the same
+    // scheme here so edge middleware and the pool never see `app.example.com:80` vs
+    // `app.example.com` for one request. The edge URL
+    // above keeps the unstripped token.
+    const headerHost =
+      wireForwardedProto !== undefined
+        ? effectiveHost
+        : resolveForwardedHost({
+            host: rawAuthority,
+            forwardedHost: rawForwardedHost,
+            trustForwardedHost,
+            protocol: "http",
+          });
+    if (headerHost !== undefined) {
+      headers.set("x-forwarded-host", headerHost);
+    }
+    if (wireForwardedProto !== undefined) {
+      headers.set("x-forwarded-proto", wireForwardedProto);
+    }
+
+    // N1 (R2): `Headers` accepts only ByteStrings, but a browser sends non-ASCII cookie values as
+    // raw UTF-8 (`Cookie: name=日本`, `theme=🌙`) and Envoy forwards those octets in `raw_value`.
+    // Decoded as UTF-8 they exceed U+00FF and `headers.append` throws; with middleware the tier is
+    // fail-closed, so that browser got a 500 on EVERY request while `next start` (and our own pool,
+    // which decodes header octets as latin1) served it. Hand such requests to the pool untrusted
+    // instead — the same backstop as body-carrying and over-budget requests: the pool runs the
+    // complete resolution, middleware included. Switching this decode to latin1 is NOT the fix:
+    // `x-mw-request-headers` is re-encoded as UTF-8 on egress, so values would arrive double-encoded.
+    if (unrepresentableHeader) {
+      return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
+    }
 
     // A retained request must be resolved with that build's middleware and route table.
     // Clear every verdict so the stable origin performs the authenticated retention hop.
     if (
-      await retainedBuild(
+      retainedBuild &&
+      (await retainedBuild(
         url,
         method,
         headers.get("x-deployment-id") ?? undefined,
         headers.get("next-action") ?? undefined,
-      )
+      ))
     ) {
       return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
     }
@@ -388,10 +674,12 @@ export function createRequestHandler(
     // The shed signal handed to middleware: aborts when the per-request budget
     // expires (server.ts's withTimeout shed uses the same budget), so middleware
     // awaiting a slow upstream is actually cancelled instead of racing a shed
-    // response it can no longer influence. AbortSignal.timeout is unref'd and
-    // self-cleaning — no manual timer to clear on the many return paths below.
-    const shedSignal =
-      inheritedShedSignal ?? (timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined);
+    // response it can no longer influence. Lazily constructed only when middleware
+    // actually runs (`retainedBuild` is memory-cached, so pre-middleware work is
+    // sub-millisecond and non-middleware/skip-nomatch requests allocate no timer).
+    let shedSignal: AbortSignal | undefined = inheritedShedSignal;
+    const getShedSignal = (): AbortSignal | undefined =>
+      (shedSignal ??= timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined);
 
     // Body-capable requests (non-GET/HEAD) with middleware are NOT resolved at the edge: the
     // header-phase ext_proc callout never sees the request body, so body-reading middleware
@@ -424,24 +712,14 @@ export function createRequestHandler(
     // of routing headers. Pessimistic default `error` while middleware is configured but not
     // yet confirmed to have run (so the pool re-evaluates); `none` when there is no middleware.
     let mwEvaluated: MwEvaluated = retry?.mwEvaluated ?? (manifest.middleware ? "error" : "none");
+    // The before-Proxy phase (headers()/redirects()), evaluated only when middleware is about to
+    // run — routing-common.ts evaluateBeforeMiddlewarePhase, shared with the pool resolver. A
+    // terminal config redirect leaves `mwEvaluated` at its pessimistic value: the request is
+    // answered here by the redirect, and anything that did reach the pool would be re-resolved.
+    let beforeMiddlewareHeaders: Headers | undefined;
 
-    const resolution = await resolveRoutes({
-      url: resolveUrl,
-      buildId: manifest.buildId,
-      basePath: manifest.basePath,
-      requestBody: new ReadableStream({
-        start(c) {
-          c.close();
-        },
-      }),
-      headers,
-      pathnames: manifest.pathnames,
-      i18n: (manifest.i18n || undefined) as any,
-      routes: manifest.routeGraph,
-      // The shared Node runtime seam owns shape discrimination and the measured load-bearing
-      // invocation order. The pool's edge sandbox remains separate because this service only
-      // executes Node middleware.
-      invokeMiddleware: middlewareModule
+    const invokeMiddleware: Parameters<typeof resolveRoutes>[0]["invokeMiddleware"] =
+      middlewareModule
         ? async (ctx) => {
             try {
               // N40: the trailing-slash retry is a CONTINUATION of a request whose middleware
@@ -455,17 +733,24 @@ export function createRequestHandler(
                 mwEvaluated = "skip-nomatch";
                 return {};
               }
+              const phase = await evaluateBeforeMiddlewarePhase(resolveUrl, headers, manifest);
+              beforeMiddlewareHeaders = phase.resolvedHeaders;
+              if (phase.terminalRedirect) return {};
 
+              const activeSignal = getShedSignal();
               const invoked = await invokeNodeMiddleware(middlewareModule, {
                 url: ctx.url,
                 headers: ctx.headers,
                 method,
-                requestBody: ctx.requestBody,
+                requestBody:
+                  ctx.requestBody === INERT_REQUEST_BODY
+                    ? makeClosedRequestBody()
+                    : ctx.requestBody,
                 // The same shed signal reaches generated/direct Request.signal and the request
                 // object consumed by web-adapter/legacy wrappers. A fresh never-aborted signal
                 // here previously let timed-out middleware keep running detached.
-                signal: shedSignal ?? null,
-                nextConfig: manifestNextConfig(manifest),
+                signal: activeSignal ?? null,
+                nextConfig,
                 distDir: runtimeDistDir,
                 logBackgroundError(error) {
                   console.error("[routing-service] middleware background work failed:", error);
@@ -498,8 +783,16 @@ export function createRequestHandler(
               // handler unmodified. Capture it and transport it below (x-mw-request-headers),
               // exactly as pool-server/resolve.ts does for Phase 1.
               const reqHeaders = new Headers(ctx.headers);
+              // N6 (R2): hand it a BODYLESS copy. responseToMiddlewareResult reads only status
+              // and headers, but `.clone()` tees the body: the unread branch buffered a second
+              // copy of every chunk this tier read and kept the source alive after we cancelled
+              // ours, so an oversized/streaming middleware body could never be released.
               const mwResult = responseToMiddlewareResult(
-                invoked.response.clone(),
+                new Response(null, {
+                  status: invoked.response.status,
+                  statusText: invoked.response.statusText,
+                  headers: new Headers(invoked.response.headers),
+                }),
                 reqHeaders,
                 ctx.url,
               );
@@ -521,8 +814,27 @@ export function createRequestHandler(
               return { bodySent: true };
             }
           }
-        : async () => ({}),
-    });
+        : NOOP_INVOKE_MIDDLEWARE;
+
+    const { result: resolution, provenance } = await resolveRoutesWithProvenance(
+      {
+        url: resolveUrl,
+        buildId: manifest.buildId,
+        basePath: manifest.basePath,
+        // The compiled engine never reads it; the middleware wrapper above swaps this inert
+        // placeholder for a closed stream, and the test override gets a real one.
+        requestBody: INERT_REQUEST_BODY,
+        headers,
+        pathnames: manifest.pathnames,
+        i18n: (manifest.i18n || undefined) as any,
+        routes: manifest.routeGraph,
+        // The shared Node runtime seam owns shape discrimination and the measured load-bearing
+        // invocation order. The pool's edge sandbox remains separate because this service only
+        // executes Node middleware.
+        invokeMiddleware,
+      },
+      routingEngine,
+    );
 
     if (middlewareThrew) {
       return buildImmediateResponse(500, { "content-type": "text/plain; charset=utf-8" });
@@ -596,7 +908,26 @@ export function createRequestHandler(
 
     if (resolution.middlewareResponded && middlewareResponse != null) {
       const mwRes = middlewareResponse as Response;
+      // N6 (R2): a middleware-authored body becomes ONE ImmediateResponse, so this tier has to hold
+      // all of it. Unbounded, a 48 MiB `return fetch(origin)` sat in the routing pod's memory per
+      // concurrent request, and a streaming body (SSE proxied through middleware) never ended, so
+      // the request budget shed it as a 500. The pool tier streams the same response, as
+      // `next start` does. Read at most MIDDLEWARE_BODY_EDGE_LIMIT bytes within
+      // MIDDLEWARE_BODY_EDGE_DEADLINE_MS; past either, cancel the body and hand the request to the
+      // pool untrusted, where Phase 1 runs middleware again and streams. Middleware then runs twice
+      // for those requests — the same trade the body-request and header-budget backstops make.
+      const body = await readBoundedMiddlewareBody(mwRes, getShedSignal());
+      if (body === undefined) {
+        return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
+      }
       const respHeaders: Record<string, string> = {};
+      // next.config headers() sit UNDER the middleware's own, as on the pool tier
+      // (evaluateBeforeMiddlewarePhase): `next start` sets them before Proxy runs.
+      for (const [key, value] of beforeMiddlewareHeaders?.entries() ?? []) {
+        if (key.toLowerCase() === "set-cookie") continue;
+        if (!isForwardableMiddlewareResponseHeader(key)) continue;
+        respHeaders[key] = value;
+      }
       for (const [key, value] of mwRes.headers.entries()) {
         // Headers.entries() folds multiple Set-Cookie into one comma-joined
         // value; skip them here and forward each intact via getSetCookie().
@@ -611,7 +942,16 @@ export function createRequestHandler(
         if (!isForwardableMiddlewareResponseHeader(key)) continue;
         respHeaders[key] = value;
       }
-      const setCookies = mwRes.headers.getSetCookie();
+      // `next start` keeps a headers() Set-Cookie on a Proxy-authored response unless the
+      // response sets cookies of its own, which then replace the configured ones entirely
+      // (measured on 16.5: config `a=1`+`b=2` with a cookie-less Proxy body -> both cookies; config
+      // `config=1` with Proxy `mw=1` -> only `mw=1`). The pool tier gets the same result from its
+      // header-map merge; here cookies travel separately, one entry each.
+      const middlewareCookies = mwRes.headers.getSetCookie();
+      const setCookies =
+        middlewareCookies.length > 0
+          ? middlewareCookies
+          : (beforeMiddlewareHeaders?.getSetCookie() ?? []);
       return buildImmediateResponse(
         mwRes.status,
         // S4: a middleware-AUTHORED body is the middleware-covered case by definition.
@@ -621,12 +961,26 @@ export function createRequestHandler(
         // middleware-authored binary body became U+FFFD (3 bytes) — measured: an 8-byte PNG
         // signature arrived as 10 bytes. Phase 1 streams the real body
         // (pool-server/dispatch.ts), so this was edge-only corruption.
-        new Uint8Array(await mwRes.arrayBuffer()),
+        body,
         setCookies,
       );
     }
 
     const externalRewrite = resolution.externalRewrite;
+
+    // A SAME-DEPLOYMENT rewrite that @next/routing still reports as `externalRewrite` (its origin
+    // differs only by a loopback spelling — isSameDeploymentRewrite) is a routing continuation,
+    // not a proxy hop.
+    // Stamped as `x-external-rewrite-url`, the pool proxied it back to the public origin: a load
+    // balancer hairpin that ran middleware again, rendered HTML for a Pages `/_next/data`
+    // request, and lost `x-nextjs-rewrite`, the rewritten-path signal and the rewrite's status.
+    // The pool's Phase-1 resolver continues such a rewrite internally (pool-server/resolve.ts,
+    // the same isSameDeploymentRewrite test), so hand the request over untrusted — exactly like
+    // the edge-middleware and body-request hand-offs above. Middleware then runs once more in the
+    // pool, which is the cost of not re-deriving the continuation at this tier.
+    if (externalRewrite && isSameDeploymentRewrite(resolveUrl, externalRewrite)) {
+      return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
+    }
 
     // Pool ownership is looked up on the BASE pathname (RSC variants live in the same pool as
     // their page). The output id, however, must be the RSC-mapped variant so the handler
@@ -653,11 +1007,12 @@ export function createRequestHandler(
     const mutations: HeaderMutationEntry[] = [];
     // Every internal dispatch header the extension does NOT set this response must be actively
     // removed, so a client can't smuggle one past the extension (setHeaders only overwrites the
-    // keys it lists). We start by clearing all of them, then un-clear each key we set below.
-    const clear = new Set<string>(EDGE_STRIPPED_REQUEST_HEADERS);
+    // keys it lists). Track only the ~4-8 keys we set here, then emit every remaining key from
+    // EDGE_STRIPPED_REQUEST_HEADERS as `removeHeaders`.
+    const setDispatchKeys = new Set<string>();
     const setDispatch = (key: string, value: string) => {
       mutations.push({ key, value });
-      clear.delete(key);
+      setDispatchKeys.add(key.toLowerCase());
     };
 
     // Rewrite invocation target: when routing rewrote the URL (middleware or next.config
@@ -678,6 +1033,7 @@ export function createRequestHandler(
           resolvedQuery: resolution.resolvedQuery,
           invocationTarget: resolution.invocationTarget,
           resolvedPathname: resolution.resolvedPathname,
+          provenance,
         });
 
     // N19. next.config headers() + middleware response headers → carried as one JSON header
@@ -709,7 +1065,7 @@ export function createRequestHandler(
           invocationQuery: invocation.invocationQuery,
         });
     const hasSignal = signal.rewrittenPath !== undefined || signal.rewrittenQuery !== undefined;
-    if (resolution.resolvedHeaders || hasSignal) {
+    if (hasSignal) {
       // Overwrite rather than defer to whatever middleware already set, so both tiers land on
       // the one shared derivation (Phase 1 does the same) instead of one tier trusting the
       // middleware adapter's value and the other computing its own.
@@ -718,6 +1074,9 @@ export function createRequestHandler(
         signal,
       );
       const serialized = serializeHeaderMap(responseHeaders);
+      if (serialized) setDispatch("x-resolved-headers", serialized);
+    } else if (resolution.resolvedHeaders) {
+      const serialized = serializeHeaderMap(resolution.resolvedHeaders);
       if (serialized) setDispatch("x-resolved-headers", serialized);
     }
 
@@ -741,7 +1100,6 @@ export function createRequestHandler(
       }
     }
 
-    const i18nLocales = (manifest.i18n as any)?.locales as string[] | undefined;
     const pool =
       lookupPool(
         manifest.poolAssignments,
@@ -755,8 +1113,18 @@ export function createRequestHandler(
     // middleware when this is one of the trusted verdicts (ran / skip-nomatch / none);
     // `error` (no callable found) leaves the pool to re-evaluate — closing the bypass.
     setDispatch("x-mw-evaluated", mwEvaluated);
-    if (middlewareRewriteStatus !== undefined)
-      setDispatch("x-mw-response-status", String(middlewareRewriteStatus));
+    // The status override the pool applies to a successful render: a middleware rewrite's own
+    // status, else the Pages error documents' (routing-common.ts errorDocumentStatus — the
+    // pool resolver derives the same value for Phase 1).
+    const responseStatus =
+      middlewareRewriteStatus ??
+      (externalRewrite
+        ? undefined
+        : errorDocumentStatus(basePathname, manifest, {
+            isDataRequest: prep.isDataRequest,
+            isRscRequest: rscRequest,
+          }));
+    if (responseStatus !== undefined) setDispatch("x-mw-response-status", String(responseStatus));
 
     // x-output-id tells the pool server which handler to invoke directly,
     // bypassing local resolveRoutes() (avoids double resolution + middleware)
@@ -788,15 +1156,26 @@ export function createRequestHandler(
       setDispatch("x-nextjs-ppr", "1");
     }
 
+    // GKE Service Extensions traffic callouts prohibit manipulating any header starting with
+    // `X-Forwarded`, so this tier NEVER sets or removes `x-forwarded-host` or `x-forwarded-proto`
+    // on egress. `:authority` / `Host` is already bound directly in the dispatch proof, and
+    // `x-forwarded-proto` is signed as raw wire bytes. Only when opt-in `trustForwardedHost: true`
+    // selects a public host differing from `:authority` do we carry that single validated host in
+    // the adapter-owned dispatch header `x-adapter-k8s-forwarded-host` (covered by the proof),
+    // which the pool's trust boundary materializes into `req.headers["x-forwarded-host"]` and
+    // deletes before any handler sees it.
+    if (trustForwardedHost && effectiveHost !== undefined && effectiveHost !== canonicalAuthority) {
+      setDispatch(INTERNAL_FORWARDED_HOST_HEADER, effectiveHost);
+    }
+
     // Authenticate the dispatch headers to the pool with a PER-REQUEST PROOF, never the raw
     // secret (INTERNAL_DISPATCH_PROOF_HEADER in routing-common.ts): HMAC over EVERY routing input
-    // the pool will trust — the method, the request target, the authority, the forwarding
-    // witnesses (`x-forwarded-proto`, which is the pool's only scheme witness, and
-    // `x-forwarded-host`), the complete dispatch set stamped above (the middleware verdict and its
-    // final request-header set included), and this build's derived inputs — the matcher headers
-    // that decided that verdict and the RSC negotiation headers that chose the output id. So no
-    // verdict can be swapped onto another request, host, scheme, matcher state or content
-    // negotiation, nor edited in transit.
+    // the pool will trust — the method, the request target, the authority, the raw wire
+    // `x-forwarded-proto` scheme witness, the complete dispatch set stamped above (the middleware
+    // verdict, its final request-header set, and any `x-adapter-k8s-forwarded-host` override
+    // included), and this build's derived inputs — the matcher headers that decided that verdict
+    // and the RSC negotiation headers that chose the output id. So no verdict can be swapped onto
+    // another request, host, scheme, matcher state or content negotiation, nor edited in transit.
     //
     // NOT a caller-authentication scheme: this service answers any peer that can open a stream to
     // :8443 and will hand that peer a valid proof for a request of its own choosing. The emitted
@@ -808,29 +1187,24 @@ export function createRequestHandler(
     // path (which clears the vocabulary and stamps nothing) stays consistent.
     if (internalSecret) {
       const covered: Record<string, ProofFieldValue> = {};
-      for (const m of mutations) {
-        const key = m.key.toLowerCase();
-        // A0-DP-2: a mutation value is a JS string this tier authored, and Envoy carries it in
-        // the proto3 `string` field of HeaderValue — so the octets that reach the pool are its
-        // UTF-8 encoding, which is exactly what a `string` ProofFieldValue means. (These are the
-        // values that made the divergence reachable with ordinary traffic: `x-invoke-query`
-        // carries percent-DECODED query values and `x-mw-request-headers` carries whatever
-        // middleware set, both via plain JSON.stringify, which does not \u-escape non-ASCII.)
-        if ((INTERNAL_DISPATCH_HEADERS as readonly string[]).includes(key)) covered[key] = m.value;
-      }
-      // Context and matcher inputs are signed as they sit ON THE WIRE, because this response
-      // neither sets nor clears them: the client's own bytes are what the pool will read back.
-      // (Names the egress `clear` set removes — the dispatch vocabulary and
-      // UNTRUSTED_NEXT_REQUEST_HEADERS — can never appear here: buildProofHeaderNames excludes
-      // them precisely because their wire value differs across the hop.)
+      // Untouched wire context (`x-forwarded-proto`) and matcher/RSC inputs are signed as they sit
+      // ON THE WIRE, because this response neither sets nor clears them: the bytes Envoy/GXLB
+      // delivers to the pool are what the pool will read back. Collected during the single ingress
+      // pass above so we do not re-scan `requestHeaders`.
       // P1: the revalidation credential (PRERENDER_REVALIDATE_REQUEST_HEADERS) is never set here —
       // it is cleared on egress, so the transcript binds it ABSENT, which is what the pool reads.
-      for (const name of [...PROOF_COVERED_CONTEXT_HEADERS, ...proofHeaderNames]) {
-        covered[name] = getWireHeaderBytes(requestHeaders, name);
+      for (let i = 0; i < proofWireHeaderNames.length; i++) {
+        const name = proofWireHeaderNames[i]!;
+        const multi = proofWireMulti?.get(name);
+        covered[name] = multi ? coalesceWireHeaderBytes(name, multi) : proofWireSingle?.get(name);
       }
-      mutations.push({
-        key: INTERNAL_DISPATCH_PROOF_HEADER,
-        value: computeDispatchProof(internalSecret, {
+      // Overlay the dispatch headers this response actually stamps (including any
+      // `x-adapter-k8s-forwarded-host` override). Every other dispatch header is actively removed
+      // below, so its absence in `covered` matches its absence at the pool.
+      Object.assign(covered, collectCoveredDispatchMutations(mutations));
+      setDispatch(
+        INTERNAL_DISPATCH_PROOF_HEADER,
+        computeDispatchProof(internalSecret, {
           method,
           // N40c: the target the POOL will read back, not this pass's `:path` — they differ
           // across the trailing-slash/i18n retry recursion (see `wireTarget`).
@@ -845,8 +1219,7 @@ export function createRequestHandler(
           // above, which clears the whole vocabulary and stamps nothing).
           issuedAtMs: Date.now(),
         }),
-      });
-      clear.delete(INTERNAL_DISPATCH_PROOF_HEADER);
+      );
     }
 
     // N40b (AVAILABILITY). The dispatch headers are ADDITIVE on the wire, and
@@ -862,27 +1235,12 @@ export function createRequestHandler(
     // The fix is the SAME fail-safe the body-request backstop above uses:
     // clear the whole dispatch vocabulary, add no secret, and let the pool treat the request as
     // untrusted and re-resolve it locally (Phase 1 — which re-runs middleware and re-derives the
-    // header mutations in-process, where no wire budget applies). That is strictly better than
-    // the alternatives: dropping just `x-mw-request-headers` would leave a trusted
-    // `x-mw-evaluated: ran` next to un-mutated client headers, i.e. the Finding-1 bypass, and
-    // dropping the client's originals instead would blind the pool's own pre-dispatch header
-    // reads. It also SHRINKS the request rather than growing it, so a request that worked before
-    // the N40 transport keeps working. Cost: middleware runs a second time (in the pool) for
-    // these requests only — the same cost the two backstops above already pay, and the fail-safe
-    // direction for invariant 2 (middleware is never bypassed).
-    const overwritten = new Set(mutations.map((m) => m.key.toLowerCase()));
-    const projectedBytes = headerBlockBytes([
-      // Everything the client sent that this response neither overwrites nor removes, plus the
-      // pseudo-headers (`:path` becomes the upstream request line, which counts against the
-      // same limit).
-      ...requestHeaders
-        .filter((h) => {
-          const k = h.key.toLowerCase();
-          return !overwritten.has(k) && !clear.has(k);
-        })
-        .map((h) => [h.key, h.value ?? h.rawValue?.toString("utf-8") ?? ""] as [string, string]),
-      ...mutations.map((m) => [m.key, m.value] as [string, string]),
-    ]);
+    // header mutations in-process, where no wire budget applies).
+    let projectedBytes = survivingClientHeaderBytes;
+    for (let i = 0; i < mutations.length; i++) {
+      const m = mutations[i]!;
+      projectedBytes += Buffer.byteLength(m.key, "utf8") + Buffer.byteLength(m.value, "utf8") + 4;
+    }
     if (!fitsPoolHeaderBudget(projectedBytes)) {
       console.warn(
         `[routing-service] dispatch headers would exceed the pool's header budget ` +
@@ -892,6 +1250,11 @@ export function createRequestHandler(
       return buildHeaderMutationResponse([], [...EDGE_STRIPPED_REQUEST_HEADERS]);
     }
 
-    return buildHeaderMutationResponse(mutations, [...clear]);
+    const removeHeaders: string[] = [];
+    for (let i = 0; i < EDGE_STRIPPED_REQUEST_HEADERS.length; i++) {
+      const key = EDGE_STRIPPED_REQUEST_HEADERS[i]!;
+      if (!setDispatchKeys.has(key)) removeHeaders.push(key);
+    }
+    return buildHeaderMutationResponse(mutations, removeHeaders);
   };
 }

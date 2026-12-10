@@ -19,17 +19,19 @@ import {
   INTERNAL_DISPATCH_HEADERS,
   INTERNAL_DISPATCH_PROOF_HEADER,
   INTERNAL_EXECUTION_DEADLINE_HEADER,
+  INTERNAL_FORWARDED_HOST_HEADER,
   INTERNAL_SECRET_HEADER,
   MW_EVALUATED_TRUSTED,
   PRERENDER_REVALIDATE_REQUEST_HEADERS,
   UNTRUSTED_NEXT_REQUEST_HEADERS,
   parseRequestUrl,
+  validatedHostToken,
 } from "../routing-common.js";
 import { sanitizeK8sName } from "../emit/templates/utils.js";
 import {
   applyMiddlewareRequestHeaders,
   extractRouteParams,
-  validatedForwardedProtocol,
+  requestPublicAuthority,
   type PrepareUseCache,
   type PreparedUseCacheRunner,
 } from "./dispatch.js";
@@ -74,9 +76,12 @@ export interface WebSocketUpgradeDispatcher {
   poolName: string;
   releaseName: string;
   buildId: string;
+  distDir?: string;
   internalSecret?: string | undefined;
   /** Build-derived matcher and RSC headers covered by the cross-pool dispatch proof. */
   proofHeaderNames?: readonly string[] | undefined;
+  /** Opt in to trusting `x-forwarded-host` from an upstream proxy/CDN. Defaults to false. */
+  trustForwardedHost?: boolean;
   /** Stable server-owned scope required by Next's generated connection registry. */
   webSocketRegistryScope: object;
   /** Refresh shared `use cache` invalidation state before loading a local generated handler. */
@@ -205,18 +210,20 @@ function exactHttpOrigin(value: string): URL | undefined {
   return undefined;
 }
 
-// Same-origin authority a browser's `Origin` is compared against. TLS terminates at the load
-// balancer, so the pool's own socket is plain http even for a wss:// handshake against an https
-// site — deriving the scheme from `socket.encrypted` computed `http://host` and 403'd every
-// legitimate same-origin `Origin: https://host`. The validated x-forwarded-proto witness is the
-// same signal the HTTP path uses (requestProtocol in dispatch.ts); socket.encrypted is only the
-// fallback for a direct connection that carries no witness at all.
-function webSocketRequestAuthority(req: IncomingMessage): URL | undefined {
+// Same-origin authority a browser's `Origin` is compared against. Reads the same shared
+// public-authority derivation (`requestPublicAuthority`) that HTTP routing, middleware redirects,
+// and Server Action CSRF use: TLS terminates at the load balancer (`x-forwarded-proto` witness),
+// and `x-forwarded-host` is honored only when proof-verified or explicitly opted in. The strict
+// single-Host HTTP/1.1 framing check still runs first so malformed/duplicate Host headers 400.
+function webSocketRequestAuthority(
+  req: IncomingMessage,
+  trustForwardedHost?: boolean,
+): URL | undefined {
   const hosts = rawHeaderValues(req, "host");
   if (hosts.length !== 1 || !hosts[0] || /\s|[\\/@?#,]/.test(hosts[0])) return undefined;
-  const encrypted = Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
-  const scheme = validatedForwardedProtocol(req) ?? (encrypted ? "https" : "http");
-  return exactHttpOrigin(`${scheme}://${hosts[0]}`);
+  const authority = requestPublicAuthority(req, { trustForwardedHost });
+  if (!authority.host) return undefined;
+  return exactHttpOrigin(`${authority.protocol ?? "http"}://${authority.host}`);
 }
 
 function validateWebSocketHandshake(
@@ -324,6 +331,7 @@ function validateWebSocketHandshake(
 function validateWebSocketOrigin(
   req: IncomingMessage,
   allowedOrigins: readonly string[] = [],
+  trustForwardedHost?: boolean,
 ): WebSocketHandshakeError | undefined {
   const origins = rawHeaderValues(req, "origin");
   if (origins.length === 0) return undefined;
@@ -332,7 +340,7 @@ function validateWebSocketOrigin(
   }
   const origin = exactHttpOrigin(origins[0]!);
   if (!origin) return { status: 403, message: "WebSocket origin is not allowed." };
-  const authority = webSocketRequestAuthority(req);
+  const authority = webSocketRequestAuthority(req, trustForwardedHost);
   if (!authority) return { status: 400, message: "Invalid WebSocket Host header." };
   if (allowedOrigins.includes(origin.origin) || authority.origin === origin.origin)
     return undefined;
@@ -356,23 +364,41 @@ function removePrivateRawRequestHeaders(req: IncomingMessage): void {
   // field count. Materialize and sanitize it BEFORE compacting rawHeaders; doing this in the
   // opposite order made Node read past the shortened array (`undefined.toLowerCase()`) only when
   // a client actually supplied a private field.
+  //
+  // `x-forwarded-host` is not private, but the trust boundary already decided its value: the
+  // validated Host (or a trusted/forwarded token), written to req.headers. The raw views still
+  // held the client's own value, so code reading rawHeaders/headersDistinct — possibly Next's
+  // unpublished upgrade contract — could see `evil.test` beside `req.headers` saying
+  // `app.example.com`. Mirror the decision into both.
+  const forwardedHost = req.headers["x-forwarded-host"];
+  const decidedForwardedHost =
+    typeof forwardedHost === "string"
+      ? forwardedHost
+      : Array.isArray(forwardedHost)
+        ? forwardedHost[0]
+        : undefined;
+  const isForwardedHost = (name: string) => name.toLowerCase() === "x-forwarded-host";
   const distinct = req.headersDistinct;
   if (distinct) {
     for (const name of Object.keys(distinct)) {
-      if (isPrivate(name)) delete distinct[name];
+      if (isPrivate(name) || isForwardedHost(name)) delete distinct[name];
     }
+    if (decidedForwardedHost !== undefined) distinct["x-forwarded-host"] = [decidedForwardedHost];
   }
   if (Array.isArray(req.rawHeaders)) {
     let writeIndex = 0;
     for (let readIndex = 0; readIndex < req.rawHeaders.length; readIndex += 2) {
       const name = req.rawHeaders[readIndex];
-      if (!name || isPrivate(name)) continue;
+      if (!name || isPrivate(name) || isForwardedHost(name)) continue;
       req.rawHeaders[writeIndex++] = name;
       if (readIndex + 1 < req.rawHeaders.length) {
         req.rawHeaders[writeIndex++] = req.rawHeaders[readIndex + 1]!;
       }
     }
     req.rawHeaders.length = writeIndex;
+    if (decidedForwardedHost !== undefined) {
+      req.rawHeaders.push("x-forwarded-host", decidedForwardedHost);
+    }
   }
 }
 
@@ -477,10 +503,13 @@ function trustedResolutionFromHeaders(req: IncomingMessage): ResolveResult | und
   };
 }
 
-function publicRequestUrl(req: IncomingMessage): URL {
-  const url = parseRequestUrl(req.url ?? "/", req.headers.host);
-  const protocol = validatedForwardedProtocol(req);
-  if (protocol) url.protocol = `${protocol}:`;
+function publicRequestUrl(req: IncomingMessage, trustForwardedHost?: boolean): URL {
+  const authority = requestPublicAuthority(req, { trustForwardedHost });
+  const effectiveProtocol = authority.protocol ?? "http";
+  let url = parseRequestUrl(req.url ?? "/", req.headers.host, effectiveProtocol);
+  if (authority.host && authority.host !== url.host) {
+    url = parseRequestUrl(req.url ?? "/", authority.host, effectiveProtocol);
+  }
   return url;
 }
 
@@ -709,9 +738,13 @@ function forwardedUpgradeHeaders(
   headers.upgrade = "websocket";
   headers["x-output-id"] = resolution.matchedPathname;
   headers["x-matched-pathname"] = resolution.matchedPathname;
-  headers["x-route-matches"] = resolution.routeMatches
-    ? JSON.stringify(resolution.routeMatches)
-    : "";
+  // Omitted when there are no matches: an empty value fails parseDispatchRouteMatches at the
+  // receiving pool and invalidates the whole dispatch verdict (see proxyToPool in dispatch.ts).
+  if (resolution.routeMatches) {
+    headers["x-route-matches"] = JSON.stringify(resolution.routeMatches);
+  } else {
+    delete headers["x-route-matches"];
+  }
   headers["x-mw-evaluated"] = "ran";
   const middlewareRequestHeaders = responseHeadersRecord(resolution.middlewareRequestHeaders);
   if (middlewareRequestHeaders) {
@@ -724,6 +757,14 @@ function forwardedUpgradeHeaders(
     headers["x-invoke-query"] = JSON.stringify(resolution.invocationQuery);
   }
   headers[INTERNAL_EXECUTION_DEADLINE_HEADER] = String(executionDeadlineAt);
+  const authority = requestPublicAuthority(req, { trustForwardedHost: deps.trustForwardedHost });
+  const hopHost = validatedHostToken(
+    Array.isArray(headers.host) ? headers.host[0] : headers.host,
+    authority.protocol ?? "http",
+  );
+  if (authority.host !== undefined && authority.host !== hopHost) {
+    headers[INTERNAL_FORWARDED_HOST_HEADER] = authority.host;
+  }
   encodeNodeOutgoingDispatchHeaders(headers);
   if (deps.internalSecret) {
     headers[INTERNAL_DISPATCH_PROOF_HEADER] = computeDispatchProof(
@@ -865,8 +906,10 @@ async function proxyUpgradeToPool(
 function handlerContext(
   req: IncomingMessage,
   resolution: Extract<ResolveResult, { kind: "route" }>,
+  distDir: string | undefined,
+  trustForwardedHost?: boolean,
 ): Record<string, unknown> {
-  const publicUrl = publicRequestUrl(req);
+  const publicUrl = publicRequestUrl(req, trustForwardedHost);
   const resolvedPathname = resolution.invokePath
     ? new URL(resolution.invokePath, publicUrl).pathname
     : publicUrl.pathname;
@@ -883,7 +926,8 @@ function handlerContext(
     },
     requestMeta: {
       relativeProjectDir: ".",
-      hostname: req.headers.host?.split(":", 1)[0] ?? "127.0.0.1",
+      distDir,
+      hostname: publicUrl.hostname || "127.0.0.1",
       minimalMode: true,
       outputId: resolution.matchedPathname,
       matchedPathname: resolution.matchedPathname,
@@ -932,7 +976,11 @@ export async function handleWebSocketUpgrade(
   if (handshakeError) {
     return rejectUpgradeWithMessage(socket, handshakeError, localDeadlineAt);
   }
-  const originError = validateWebSocketOrigin(req, deps.webSocketAllowedOrigins);
+  const originError = validateWebSocketOrigin(
+    req,
+    deps.webSocketAllowedOrigins,
+    deps.trustForwardedHost,
+  );
   if (originError) return rejectUpgradeWithMessage(socket, originError, localDeadlineAt);
 
   // The shared request trust boundary removed private fields from req.headers. Remove their raw
@@ -944,7 +992,7 @@ export async function handleWebSocketUpgrade(
   const trustedResolution = trustedResolutionFromHeaders(req);
   const publicUrl = (() => {
     try {
-      return publicRequestUrl(req);
+      return publicRequestUrl(req, deps.trustForwardedHost);
     } catch {
       return undefined;
     }
@@ -1072,7 +1120,7 @@ export async function handleWebSocketUpgrade(
       return rejectUpgradeWithMessage(socket, { status: 404, message: "Not Found" }, deadlineAt);
     }
 
-    const context = handlerContext(req, resolution);
+    const context = handlerContext(req, resolution, deps.distDir, deps.trustForwardedHost);
     (req as IncomingMessage & Record<symbol, unknown>)[NEXT_WEBSOCKET_HEADERS_FILTERED] = true;
     installWebSocketRegistryScope(req, deps.webSocketRegistryScope);
     const outcome = await beforeDeadline(

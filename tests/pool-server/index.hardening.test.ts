@@ -65,6 +65,7 @@ type StageOptions = {
    * forever (measured: the full-run basePath cluster, ~20 suites, all rollout timeouts).
    */
   basePathKeys?: boolean;
+  prefixedExport?: boolean;
   /**
    * Declare Node middleware whose matcher covers `/echo-headers`, which is what installs the
    * forced `no-cache` cache-policy wrapper for that route (`middlewareMayCover`). The module is a
@@ -76,6 +77,14 @@ type StageOptions = {
   crossPoolEcho?: boolean;
   /** Declare only an edge output, without a middleware-manifest mapping for it. */
   edgeOnlyWithoutMapping?: boolean;
+  /**
+   * Integration review F1 probe: symlinks to the server bundle from `.next/static` (which the
+   * directory walk refuses) and from an export's `out/_next/static`, both LISTED in
+   * static-assets.json.
+   */
+  listedLeaks?: boolean;
+  /** Integration review F2: a static export's copy of `public/video.mp4`, listed as `out/`. */
+  exportPublicVideo?: boolean;
 };
 
 function writeStagedDir(options: StageOptions = {}): Staged {
@@ -271,7 +280,7 @@ function writeStagedDir(options: StageOptions = {}): Staged {
       pathnames,
       i18n: null,
       buildId: BUILD_ID,
-      basePath: "",
+      basePath: options.prefixedExport ? "/docs" : "",
       // NO middleware — the review's "middleware-less app" case. Nothing stamps `x-nextjs-ppr`
       // in such a deployment (there is no traffic extension at all), and `middlewareCovers` is
       // false for every request, so the ONLY source of the PPR verdict is the local inventory.
@@ -300,7 +309,46 @@ function writeStagedDir(options: StageOptions = {}): Staged {
     // that lost its trusted verdict — the documented fail-safe (middleware runs at the pool).
     writeFileSync(path.join(dir, "mw.mjs"), "export function proxy(request) {}\n");
   }
-  writeFileSync(path.join(configDir, "static-assets.json"), JSON.stringify([]));
+  if (options.prefixedExport) {
+    writeFileSync(
+      path.join(dir, ".next/required-server-files.json"),
+      JSON.stringify({ config: { assetPrefix: "/cdn" } }),
+    );
+  }
+  const exportedChunk = "out/_next/static/chunks/export.js";
+  mkdirSync(path.dirname(path.join(dir, exportedChunk)), { recursive: true });
+  writeFileSync(path.join(dir, exportedChunk), "console.log('export')");
+  const extraAssets: object[] = [];
+  if (options.listedLeaks) {
+    symlinkSync("../../server/pages/_app.js", path.join(dir, ".next/static/chunks/leak.js"));
+    symlinkSync(
+      "../../../../.next/server/pages/_app.js",
+      path.join(dir, "out/_next/static/chunks/leak2.js"),
+    );
+    extraAssets.push(
+      { pathname: "/_next/static/chunks/leak.js", filePath: ".next/static/chunks/leak.js" },
+      { pathname: "/_next/static/chunks/leak2.js", filePath: "out/_next/static/chunks/leak2.js" },
+    );
+  }
+  if (options.exportPublicVideo) {
+    writeFileSync(path.join(dir, "out/video.mp4"), "0123456789");
+    extraAssets.push({
+      pathname: "/video.mp4",
+      filePath: "out/video.mp4",
+      cacheControl: "public, max-age=0",
+      staticExport: true,
+    });
+  }
+  writeFileSync(
+    path.join(configDir, "static-assets.json"),
+    JSON.stringify([
+      {
+        pathname: `${options.prefixedExport ? "/docs" : ""}/_next/static/chunks/export.js`,
+        filePath: exportedChunk,
+      },
+      ...extraAssets,
+    ]),
+  );
   return { dir, configDir };
 }
 
@@ -493,6 +541,12 @@ describe("pool-server request-boundary hardening", () => {
       expect(res.headers.get("content-length")).toBe(String(bytes));
     });
 
+    it("serves a manifest-backed export chunk absent from the Next dist directory", async () => {
+      const res = await fetch(url("/_next/static/chunks/export.js"));
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("console.log('export')");
+    });
+
     it("HEAD reports Content-Length and no body", async () => {
       const res = await fetch(url(asset), { method: "HEAD" });
       expect(res.status).toBe(200);
@@ -562,12 +616,15 @@ describe("pool-server request-boundary hardening", () => {
       expect(res.headers.get("cache-control")).toBe("no-store");
     });
 
-    it("publishes the loopback origin for self-forwarded requests (Server Action forwarding)", async () => {
+    it("publishes a dedicated loopback origin for self-forwarded requests (Server Action forwarding)", async () => {
       // next start sets __NEXT_PRIVATE_ORIGIN to its own URL (start-server.js) and action
       // forwarding fetches `${origin}${workerPathname}` — without it the pool fell back to
       // the request's PUBLIC origin and hairpinned action POSTs through the whole edge.
-      // Authority preservation for that private hop is covered at the dispatch boundary.
-      expect(process.env.__NEXT_PRIVATE_ORIGIN).toBe(`http://127.0.0.1:${pool.port}`);
+      // Binding a dedicated ephemeral 127.0.0.1 listener keeps it isolated from the public
+      // serving port (and any loopback sidecar such as compression / middle-cache).
+      const origin = process.env.__NEXT_PRIVATE_ORIGIN;
+      expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      expect(Number(new URL(origin!).port)).not.toBe(pool.port);
     });
 
     it("answers a probe with a query string too (the old check was exact-match on req.url)", async () => {
@@ -630,6 +687,66 @@ describe("N32: /readyz goes ready on a basePath build (manifest keys prefixed, N
     const body = (await res.json()) as { status: string; reason?: string };
     expect(body.status).toBe("ok");
     expect(body.reason).toBeUndefined();
+  });
+});
+
+it("serves an export manifest chunk under assetPrefix when the manifest uses basePath", async () => {
+  const pool = await boot({ prefixedExport: true });
+  try {
+    const res = await fetch(`http://localhost:${pool.port}/cdn/_next/static/chunks/export.js`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("console.log('export')");
+  } finally {
+    await pool.stop();
+  }
+});
+
+describe("integration review F1: listed _next/static files stay inside their static root", () => {
+  let pool: Awaited<ReturnType<typeof boot>>;
+  beforeAll(async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    pool = await boot({ listedLeaks: true });
+  });
+  afterAll(async () => {
+    await pool?.stop();
+    vi.mocked(console.warn).mockRestore();
+  });
+
+  it("does not serve a .next/static symlink the walk refused just because the manifest lists it", async () => {
+    const res = await fetch(`http://localhost:${pool.port}/_next/static/chunks/leak.js`);
+    expect(res.status).toBe(404);
+    expect(await res.text()).not.toContain(PLANTED_SECRET);
+  });
+
+  it("does not serve an export chunk symlink that leaves out/_next/static", async () => {
+    const res = await fetch(`http://localhost:${pool.port}/_next/static/chunks/leak2.js`);
+    expect(res.status).toBe(404);
+    expect(await res.text()).not.toContain(PLANTED_SECRET);
+  });
+
+  it("still serves the export's real chunk", async () => {
+    const res = await fetch(`http://localhost:${pool.port}/_next/static/chunks/export.js`);
+    expect(res.status).toBe(200);
+  });
+});
+
+describe("integration review F2: a static export's public-file copies answer byte ranges", () => {
+  let pool: Awaited<ReturnType<typeof boot>>;
+  beforeAll(async () => {
+    pool = await boot({ exportPublicVideo: true });
+  });
+  afterAll(async () => {
+    await pool?.stop();
+  });
+
+  it("returns 206 with Content-Range for out/video.mp4", async () => {
+    const res = await fetch(`http://localhost:${pool.port}/video.mp4`, {
+      headers: { range: "bytes=0-3" },
+    });
+    expect(res.status).toBe(206);
+    expect(res.headers.get("content-range")).toBe("bytes 0-3/10");
+    expect(res.headers.get("accept-ranges")).toBe("bytes");
+    expect(await res.text()).toBe("0123");
   });
 });
 

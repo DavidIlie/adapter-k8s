@@ -39,11 +39,15 @@ export interface PprRouteMatcherOptions {
 function templateToRegExp(template: string): RegExp {
   let pattern = "";
   for (const rawSegment of template.split("/").slice(1)) {
-    const segment = rawSegment.replace(/^(?:\(\.{1,3}\))+/, "");
-    if (/^\[\[\.\.\..+\]\]$/.test(segment)) pattern += "(?:/.*)?";
-    else if (/^\[\.\.\..+\]$/.test(segment)) pattern += "/.+";
-    else if (/^\[.+\]$/.test(segment)) pattern += "/[^/]+";
-    else pattern += "/" + segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const interceptionPrefix = /^(?:\(\.{1,3}\))+/.exec(rawSegment)?.[0] ?? "";
+    const segment = interceptionPrefix ? rawSegment.slice(interceptionPrefix.length) : rawSegment;
+    const prefixPattern = interceptionPrefix
+      ? `(?:${interceptionPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})?`
+      : "";
+    if (/^\[\[\.\.\..+\]\]$/.test(segment)) pattern += `(?:/${prefixPattern}.*)?`;
+    else if (/^\[\.\.\..+\]$/.test(segment)) pattern += `/${prefixPattern}.+`;
+    else if (/^\[.+\]$/.test(segment)) pattern += `/${prefixPattern}[^/]+`;
+    else pattern += `/${prefixPattern}${segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`;
   }
   return new RegExp(`^${pattern || "/"}$`);
 }

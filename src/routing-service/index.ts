@@ -7,6 +7,7 @@ import type { RoutingManifest } from "../types.js";
 import { assertValidRoutingManifest } from "../routing-common.js";
 import {
   assertSupportedNextVersion,
+  assertSupportedNodeVersion,
   SUPPORTED_NEXT_RELEASE_LINE,
 } from "../next-runtime/version.js";
 import {
@@ -15,7 +16,11 @@ import {
 } from "../next-runtime/instrumentation.js";
 import { resolveNextDistDir } from "../next-runtime/dist-dir.js";
 import { createRequestHandler } from "./handler.js";
-import { createRoutingServer, startHealthServer } from "./server.js";
+import {
+  createRoutingServer,
+  ROUTING_MAX_IN_FLIGHT_REQUESTS,
+  startHealthServer,
+} from "./server.js";
 
 // The TLS identity is generated per-replica at container start, NOT baked into the image at
 // build time (where every replica would share one key and anyone with registry pull could
@@ -214,6 +219,7 @@ export function ensureTlsIdentity(): void {
 }
 
 async function main() {
+  assertSupportedNodeVersion("Routing service");
   // Load .env files
   try {
     const { loadEnvConfig } = require("@next/env");
@@ -308,6 +314,18 @@ async function main() {
   // Per-request budget: shed slow requests before the ext_proc deadline (default 4s,
   // under GCP's 5s callout timeout). Set 0 to disable.
   const timeoutMs = parseInt(process.env.ROUTING_REQUEST_TIMEOUT_MS ?? "4000", 10);
+  // H2: pod-wide in-flight request cap across all HTTP/2 sessions; overflow is handed to
+  // the pool untrusted instead of OOMing or 500ing. Set 0 to disable.
+  const rawMaxInFlight = process.env.ROUTING_MAX_IN_FLIGHT_REQUESTS;
+  const maxInFlightRequests =
+    rawMaxInFlight !== undefined && rawMaxInFlight.trim() !== ""
+      ? Number(rawMaxInFlight)
+      : ROUTING_MAX_IN_FLIGHT_REQUESTS;
+  if (!Number.isSafeInteger(maxInFlightRequests) || maxInFlightRequests < 0) {
+    throw new Error(
+      `Invalid ROUTING_MAX_IN_FLIGHT_REQUESTS=${JSON.stringify(rawMaxInFlight)}: expected a non-negative integer`,
+    );
+  }
   const drainDelayMs = Number(process.env.ROUTING_DRAIN_DELAY_MS ?? "0");
   if (!Number.isSafeInteger(drainDelayMs) || drainDelayMs < 0 || drainDelayMs > 120_000)
     throw new Error("Invalid ROUTING_DRAIN_DELAY_MS: expected 0..120000");
@@ -318,7 +336,14 @@ async function main() {
   // transport.
   const handler = createRequestHandler(manifest, middlewareModule, { timeoutMs });
   ensureTlsIdentity();
-  const server = createRoutingServer({ handler, port, host: listenHost, failOpen, timeoutMs });
+  const server = createRoutingServer({
+    handler,
+    port,
+    host: listenHost,
+    failOpen,
+    timeoutMs,
+    maxInFlightRequests,
+  });
 
   await server.start();
 

@@ -422,6 +422,24 @@ export function createHandlerLoader(
       return resolveUpgradeHandlerExport(module);
     },
 
+    /**
+     * The response-cache owner the generated route module stamps on every non-FETCH incremental
+     * cache key (Next 16.5 `routeModule.cacheOwner`). `undefined` for older Next releases and
+     * for modules without the route-module contract, whose keys are plain pathnames.
+     */
+    async cacheOwner(outputId: string): Promise<ResponseCacheOwner | undefined> {
+      const output = manifest.outputs[outputId];
+      if (!output) return undefined;
+      // Precomputed at build time: the fast paths that need a storage key (seed and segment
+      // serves) must not import the page module just to learn its cache owner.
+      if (output.cacheOwner) return output.cacheOwner as ResponseCacheOwner;
+      const module = (await loadModuleForOutput(outputId)) as {
+        routeModule?: { cacheOwner?: ResponseCacheOwner };
+        default?: { routeModule?: { cacheOwner?: ResponseCacheOwner } };
+      };
+      return (module.routeModule ?? module.default?.routeModule)?.cacheOwner;
+    },
+
     has(outputId: string): boolean {
       return !!manifest.outputs[outputId];
     },

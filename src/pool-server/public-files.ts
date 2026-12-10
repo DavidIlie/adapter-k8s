@@ -92,3 +92,125 @@ export function collectPublicPathnames(projectDir: string): string[] {
   // differs between a small-icu and a full-icu Node (see emit/static-assets.ts N50).
   return pathnames.sort();
 }
+
+/**
+ * Extract the default locales eligible to prefix `public/` files, matching Next 16.5
+ * `packages/next/src/server/lib/router-utils/filesystem.ts` lines 810-821:
+ * `i18n.defaultLocale` plus `i18n.domains[].defaultLocale`.
+ *
+ * Non-default locales are deliberately omitted: `next start` returns 404 (or falls through
+ * to dynamic routes) for non-default locale-prefixed public files (pinned by Next's
+ * `test/e2e/i18n-support/shared.ts`).
+ */
+export function extractDefaultLocales(i18n: unknown): string[] {
+  if (!i18n || typeof i18n !== "object") return [];
+  const cfg = i18n as {
+    defaultLocale?: unknown;
+    domains?: Array<{ defaultLocale?: unknown }>;
+  };
+  const locales = new Set<string>();
+  if (typeof cfg.defaultLocale === "string" && cfg.defaultLocale.length > 0) {
+    locales.add(cfg.defaultLocale);
+  }
+  if (Array.isArray(cfg.domains)) {
+    for (const domain of cfg.domains) {
+      if (typeof domain?.defaultLocale === "string" && domain.defaultLocale.length > 0) {
+        locales.add(domain.defaultLocale);
+      }
+    }
+  }
+  return [...locales];
+}
+
+/**
+ * Canonical WHATWG URL-encoded pathname for a decoded public file path, matching what
+ * `new URL(req.url, base).pathname` produces inside `@next/routing`. Shared by the
+ * static-manifest emitter (emit/static-assets.ts) and the pool's basePath rebase of its
+ * entries — they key the same files and must not drift.
+ *
+ * The dispatcher matches manifest pathnames against that form (the routing
+ * extension's x-output-id and Phase-1 matchedPathname both preserve the
+ * request's percent-encoding), so `public/image probe.svg` must be keyed
+ * "/image%20probe.svg" — its decoded filesystem name can never match.
+ * The characters the WHATWG parser would *interpret* rather than encode are
+ * pre-escaped by hand; the parser then applies the path percent-encode set
+ * (space, non-ASCII, …) exactly the way browsers encode the request target,
+ * while leaving characters like &, (, ) untouched — encodeURIComponent would
+ * over-encode those and mis-key the entry.
+ *
+ * N50 (review, Medium): the hand-escaped set used to be only %, ? and #, and the
+ * comment claimed the parser encoded everything else. It does not — it FOLDS two
+ * classes:
+ *   - `\` is mapped to `/` (WHATWG special-scheme path parsing), so `public/a\b.svg`
+ *     was keyed "/a/b.svg": it either collided with a real `public/a/b.svg` (the emitter's
+ *     dedup silently drops one) or made /a/b.svg serve the backslash file;
+ *   - tab, CR and LF are STRIPPED before parsing, so `public/a<TAB>b.svg` was keyed
+ *     "/ab.svg" — a pathname no request can ever produce, and one that can collide
+ *     with a real `public/ab.svg`.
+ * Both are legal POSIX filenames. Percent-encode `\` and every C0 control + DEL by
+ * hand alongside %, ? and #. (Percent-escapes are emitted uppercase, matching the
+ * WHATWG/RFC-3986 canonical form the parser itself produces for the characters it
+ * encodes.)
+ */
+export function canonicalPublicUrlPathname(decodedPathname: string): string {
+  const preEscaped = decodedPathname.replace(
+    // oxlint-disable-next-line no-control-regex
+    /[%?#\\\x00-\x1f\x7f]/g,
+    (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"),
+  );
+  return new URL("http://localhost" + preEscaped).pathname;
+}
+
+/**
+ * Compute the public-file pathnames that `@next/routing` needs in `routingManifest.pathnames`
+ * for BOTH the build-time manifest (`src/manifest.ts`, consumed by `ext_proc` `routing-service`)
+ * and the pool's Phase-1 local resolver (`src/pool-server/index.ts`).
+ *
+ * Why default-locale variants are required under i18n:
+ * In `@next/routing` 16.5.0, `matchesPathnameWithLocaleFallback` runs only on dynamic-route
+ * destinations — the post-`beforeFiles` filesystem check (`check_fs`) is an EXACT
+ * `matchesPathname(url.pathname, pathnames)` lookup, and with i18n enabled `resolveRoutes`
+ * rewrites every locale-less request to `${basePath}/${defaultLocale}${pathname}` first.
+ * Without `${basePath}/${defaultLocale}${p}` in `pathnames`, `/file.txt`, `/en/file.txt`,
+ * and domain-default `/nl/file.txt` miss `check_fs` and are hijacked by catch-all dynamic
+ * routes (`[...slug]`) or `fallback` rewrites instead of serving the public file like
+ * `next start` (`filesystem.ts:800-821`).
+ *
+ * Non-default locales are intentionally NOT added (they must fall through to dynamic routes
+ * or 404). Non-i18n apps pass `defaultLocales = []` and pay zero locale multiplication.
+ * When `basePath` is set, ONLY `${basePath}`-prefixed entries are emitted so paths outside
+ * `basePath` (e.g. `/file.txt` under `basePath: "/basepath"`) never match in `@next/routing`.
+ */
+export function buildPublicRoutingPathnames(
+  publicPathnames: readonly string[],
+  basePath = "",
+  defaultLocales: readonly string[] = [],
+): string[] {
+  const out = new Set<string>();
+  const addVariant = (pathname: string) => {
+    out.add(pathname);
+    const encoded = canonicalPublicUrlPathname(pathname);
+    if (encoded !== pathname) out.add(encoded);
+  };
+  for (const p of publicPathnames) {
+    const basePrefixed = basePath ? `${basePath}${p}` : p;
+    addVariant(basePrefixed);
+    for (const locale of defaultLocales) {
+      addVariant(basePath ? `${basePath}/${locale}${p}` : `/${locale}${p}`);
+    }
+  }
+  return [...out];
+}
+
+/**
+ * The PUBLIC request pathnames of `public/` files. `next start` serves them under the basePath
+ * only (`/docs/file.txt` for `basePath: "/docs"`), the same prefix every other filesystem output
+ * carries in the routing pathname set and the static manifest — so @next/routing must see them
+ * prefixed too. Unprefixed, a basePath app 404'd every public file, directly and through a
+ * rewrite (Next 16.5 e2e i18n-ignore-rewrite-source-locale/rewrites-with-basepath).
+ */
+export function publicRoutePathnames(projectDir: string, basePath: string): string[] {
+  return collectPublicPathnames(projectDir).map((pathname) =>
+    basePath ? `${basePath}${pathname}` : pathname,
+  );
+}

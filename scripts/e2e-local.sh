@@ -17,6 +17,8 @@ ADAPTER_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "${SCRIPT_DIR}/e2e-lock.sh"
 # shellcheck source=./e2e-next-checkout.sh
 source "${SCRIPT_DIR}/e2e-next-checkout.sh"
+# shellcheck source=./e2e-disk-preflight.sh
+source "${SCRIPT_DIR}/e2e-disk-preflight.sh"
 # Keep the Next.js checkout outside the adapter repo so npm/package-lock.json
 # here cannot influence workspace or bundler root detection in the Next.js repo.
 WORKSPACE="${ADAPTER_DIR}/../.adapter-k8s-e2e"
@@ -25,16 +27,29 @@ TEST_PATTERN="${1:-}"
 NEXTJS_REF="${2:-v16.3.0-canary.97}"
 TEST_GROUP="${3:-1/1}"
 
-# The build/CLI surface supports Node 20, but this harness boots the emitted pool runtime. That
-# runtime deliberately targets Node 24 (`process.getBuiltinModule` and Node-24 regex syntax are
-# both used by the pinned Next release). Failing once here is much cheaper and clearer than
-# building every fixture and reporting a wall of identical runtime parse failures.
-NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-if [ "$NODE_MAJOR" -lt 24 ]; then
-  echo "ERROR: the adapter e2e serving runtime requires Node >=24 (found $(node --version))." >&2
-  echo "Run this suite under Node 24; Node 20 remains covered by the build/CLI compatibility lane." >&2
+# The build/CLI surface supports Node 20/22, but this harness boots the emitted pool serving
+# runtime. That runtime requires Node >= 24.12.0 with working scoped `(?i:...)` regexes: Node <= 22
+# cannot compile `(?i:...)` modifiers, and Node 24 < 24.12.0 (bisected: 24.11.1 fails, 24.12.0
+# passes) hits a V8 regexp interpreter bug where the first interpreted run can miss case-insensitive
+# matches. Failing once here is much cheaper and clearer than building every fixture and reporting
+# parse failures or nondeterministic routing misses.
+if ! node -e 'const [maj, min] = process.versions.node.split(".").map(Number); const ok = (maj > 24 || (maj === 24 && min >= 12)) && new RegExp("(?i:^/(fr|en)/x$)").test("/FR/x"); process.exit(ok ? 0 : 1)' 2>/dev/null; then
+  echo "ERROR: the adapter e2e serving runtime requires Node >=24.12.0 with working (?i:...) regexes (found $(node --version))." >&2
+  echo "Node <=22 cannot compile (?i:...) route regexes and Node 24 <24.12.0 hits a V8 (?i:...) interpreter bug." >&2
+  echo "Node 20/22 remain supported for the build/CLI compatibility lane." >&2
   exit 1
 fi
+
+# Fail fast if disk free space is below 25 GiB (override via ADAPTER_K8S_E2E_MIN_FREE_GB or
+# ADAPTER_K8S_E2E_SKIP_DISK_CHECK=1) before cloning/building Next.js or staging test apps.
+# Check ADAPTER_DIR, WORKSPACE, NEXTJS_DIR (which may point at a separate mount), TMPDIR, and
+# the prebuilt tarball staging mount if provided outside those roots.
+E2E_TMP_ROOT="${TMPDIR:-/tmp}"
+DISK_CHECK_PATHS=("$ADAPTER_DIR" "$WORKSPACE" "$NEXTJS_DIR" "$E2E_TMP_ROOT")
+if [ -n "${ADAPTER_K8S_PREBUILT_TARBALL:-}" ]; then
+  DISK_CHECK_PATHS+=("$(dirname "$ADAPTER_K8S_PREBUILT_TARBALL")")
+fi
+check_e2e_free_disk_space "${DISK_CHECK_PATHS[@]}"
 # Match upstream CI (.github/workflows/integration_tests_reusable.yml `num_retries: 2`) so
 # our pass/fail numbers are comparable to Next's own. This was 0 while the adapter still had
 # ~1000 failures — retrying a wall of real failures only burned wall-clock. Now that the
@@ -153,7 +168,7 @@ if [ -z "${ADAPTER_K8S_PREBUILT_TARBALL:-}" ]; then
   echo "Building adapter..."
   cd "$ADAPTER_DIR"
   npm run build
-  RUN_PACK_DIR="$(mktemp -d /tmp/adapter-k8s-run-pack-XXXXXX)"
+  RUN_PACK_DIR="$(mktemp -d "${E2E_TMP_ROOT%/}/adapter-k8s-run-pack-XXXXXX")"
   trap 'rm -rf "$RUN_PACK_DIR"' EXIT
   PACK_JSON="$(npm pack --json --ignore-scripts --pack-destination "$RUN_PACK_DIR")"
   ADAPTER_K8S_PREBUILT_TARBALL="$RUN_PACK_DIR/$(

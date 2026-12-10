@@ -492,6 +492,109 @@ describe("PPR serve ladder reads the platform cache", () => {
     expect(res._body).toContain("materialized post 1");
   });
 
+  it("reads Next 16.5 route-cache storage keys through the handler's cacheOwner", async () => {
+    // 16.5 IncrementalCache stores every response under getRouteCacheKey(pathname, owner).
+    // Reading the plain pathname missed every regeneration (G1), so a revalidated page kept
+    // serving its build seed. The pool asks the loaded route module for its owner.
+    const keys: string[] = [];
+    const owner = { kind: "APP_PAGE", sourceRoute: "/posts/[id]/page" };
+    const loader = {
+      ...handlerLoaderFor("/posts/[id]"),
+      cacheOwner: vi.fn().mockResolvedValue(owner),
+    };
+    const storageKey = "/route-cache/APP_PAGE/OWNER/$/posts/1";
+    const routeCacheKey = vi.fn((pathname: string, o: typeof owner) =>
+      o === owner ? `/route-cache/${o.kind}/OWNER/$${pathname}` : pathname,
+    );
+    const dispatcher = createDispatcher(
+      baseOptions({
+        pprRoutes: {
+          "/posts/[id]": { postponedState: "build-token", fallbackFilePath: shellFile },
+        },
+        handlerLoader: loader,
+        routeCacheKey,
+        localHandlerInvoker: (async () => {}) as any,
+        platformCache: {
+          read: async (key: string) => {
+            keys.push(`read:${key}`);
+            return null;
+          },
+          readStored: async (key: string) => {
+            keys.push(`stored:${key}`);
+            if (key !== storageKey) return null;
+            return {
+              lastModified: Date.now(),
+              value: {
+                kind: "APP_PAGE",
+                html: "<html>regenerated post 1</html>",
+                headers: {},
+                status: 200,
+              },
+            };
+          },
+        },
+      }),
+    );
+    const res = mockRes();
+    await dispatcher.dispatch(mockReq("/posts/1"), res, {
+      kind: "route",
+      pool: "ssr",
+      matchedPathname: "/posts/[id]",
+      routeMatches: { id: "1" },
+    } as any);
+    expect(loader.cacheOwner).toHaveBeenCalledWith("/posts/[id]");
+    expect(keys).toEqual([`stored:${storageKey}`]);
+    expect(res._body).toContain("regenerated post 1");
+  });
+
+  it("strips basePath before deriving the storage key (review M3)", async () => {
+    // Next keys by resolvedPathname, which never carries basePath; the request URL and every
+    // output pathname do. A prefixed key missed every regenerated entry on a basePath app.
+    const keys: string[] = [];
+    const owner = { kind: "APP_PAGE", sourceRoute: "/posts/[id]/page" };
+    const loader = {
+      ...handlerLoaderFor("/docs/posts/[id]"),
+      cacheOwner: vi.fn().mockResolvedValue(owner),
+    };
+    const dispatcher = createDispatcher(
+      baseOptions({
+        basePath: "/docs",
+        pprRoutes: {
+          "/docs/posts/[id]": { postponedState: "build-token", fallbackFilePath: shellFile },
+        },
+        handlerLoader: loader,
+        routeCacheKey: (pathname: string) => `/route-cache/APP_PAGE/OWNER/$${pathname}`,
+        localHandlerInvoker: (async () => {}) as any,
+        platformCache: {
+          read: async () => null,
+          readStored: async (key: string) => {
+            keys.push(key);
+            return key === "/route-cache/APP_PAGE/OWNER/$/posts/1"
+              ? {
+                  lastModified: Date.now(),
+                  value: {
+                    kind: "APP_PAGE",
+                    html: "<html>post 1</html>",
+                    headers: {},
+                    status: 200,
+                  },
+                }
+              : null;
+          },
+        },
+      }),
+    );
+    const res = mockRes();
+    await dispatcher.dispatch(mockReq("/docs/posts/1"), res, {
+      kind: "route",
+      pool: "ssr",
+      matchedPathname: "/docs/posts/[id]",
+      routeMatches: { id: "1" },
+    } as any);
+    expect(keys).toEqual(["/route-cache/APP_PAGE/OWNER/$/posts/1"]);
+    expect(res._body).toContain("post 1");
+  });
+
   it("never serves a STORED entry from the TEMPLATE key (sibling-sharing guard)", async () => {
     // Stored entries are written under concrete request paths; the template key exists only
     // for route-keyed fallback SHELLS in the build seed. A stored entry under the template
@@ -1010,4 +1113,149 @@ it("PPR dispatch does not replay another percent-encoded path", async () => {
     routeMatches: { id: "%41" },
   } as any);
   expect(res._body).toBe("literal percent 41");
+});
+
+// the PPR shell paths need the same HTML-limited-bot decision as the concrete
+// seed (03eee27). Resuming onto a shell whose head Next closed without metadata
+// (`x-next-prelude-metadata: 0`) hands such a bot a document whose head has none: the
+// entrypoint consumes supplied postponed state even for bots. So a bot document gets no shell
+// and no postponed state; browsers, RSC requests and shells with head metadata are unchanged.
+describe("an HTML-limited bot and a metadata-less PPR shell", () => {
+  const bot = { "user-agent": "Discordbot/2.0" };
+  const browser = { "user-agent": "Mozilla/5.0" };
+  const isHtmlLimitedBot = (ua: string | undefined) => typeof ua === "string" && /bot/i.test(ua);
+  const postponedOf = (req: IncomingMessage) =>
+    (req as any)[Symbol.for("NextInternalRequestMeta")]?.postponed as string | undefined;
+  function dispatcherWith(over: Record<string, unknown>) {
+    const calls: any[] = [];
+    const dispatcher = createDispatcher(
+      baseOptions({
+        isHtmlLimitedBot,
+        localHandlerInvoker: (async (a: any) => {
+          calls.push(a);
+        }) as any,
+        ...over,
+      }),
+    );
+    return { dispatcher, calls };
+  }
+  const buildShell = (marker: string | undefined) => ({
+    "/ppr-page": {
+      postponedState: "build-token",
+      fallbackFilePath: shellFile,
+      initialHeaders: {
+        "content-type": "text/html; charset=utf-8",
+        ...(marker ? { "x-next-prelude-metadata": marker } : {}),
+      },
+    },
+  });
+  const noEntry = { read: async () => null, readStored: async () => null };
+
+  it("resumes neither the build shell nor its postponed state for the bot", async () => {
+    const { dispatcher, calls } = dispatcherWith({
+      pprRoutes: buildShell("0"),
+      platformCache: noEntry,
+    });
+    const req = mockReq("/ppr-page", bot);
+    await dispatcher.dispatch(req, mockRes(), route);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].responsePrefix).toBeUndefined();
+    expect(postponedOf(req)).toBeUndefined();
+    // Minimal with nothing supplied: the entrypoint renders the complete document itself.
+    expect(calls[0].minimalMode).toBe(true);
+  });
+
+  it("keeps the build shell for a browser", async () => {
+    const { dispatcher, calls } = dispatcherWith({
+      pprRoutes: buildShell("0"),
+      platformCache: noEntry,
+    });
+    const req = mockReq("/ppr-page", browser);
+    await dispatcher.dispatch(req, mockRes(), route);
+    expect(calls[0].responsePrefix?.filePath).toBe(shellFile);
+    expect(postponedOf(req)).toBe("build-token");
+  });
+
+  it("keeps the build shell for the bot when its head carries the metadata", async () => {
+    const { dispatcher, calls } = dispatcherWith({
+      pprRoutes: buildShell(undefined),
+      platformCache: noEntry,
+    });
+    const req = mockReq("/ppr-page", bot);
+    await dispatcher.dispatch(req, mockRes(), route);
+    expect(calls[0].responsePrefix?.filePath).toBe(shellFile);
+    expect(postponedOf(req)).toBe("build-token");
+  });
+
+  it("keeps resuming a bot's RSC prefetch (no document head involved)", async () => {
+    const { dispatcher, calls } = dispatcherWith({
+      pprRoutes: buildShell("0"),
+      platformCache: noEntry,
+    });
+    const req = mockReq("/ppr-page", { ...bot, rsc: "1", "next-router-prefetch": "1" });
+    await dispatcher.dispatch(req, mockRes(), route);
+    expect(calls[0].responsePrefix).toBeUndefined();
+    expect(postponedOf(req)).toBe("build-token");
+  });
+
+  const storedShell = (marker: string) => ({
+    read: async () => null,
+    readStored: async () => ({
+      lastModified: Date.now(),
+      value: {
+        kind: "APP_PAGE",
+        html: "<html>stored shell</html>",
+        postponed: "stored-token",
+        headers: { "x-next-prelude-metadata": marker },
+        status: 200,
+      },
+    }),
+  });
+
+  it("judges a stored shell by the stored entry's own marker", async () => {
+    // Build shell has head metadata; the regenerated (stored) one does not.
+    const bots = dispatcherWith({
+      pprRoutes: buildShell(undefined),
+      platformCache: storedShell("0"),
+    });
+    const botReq = mockReq("/ppr-page", bot);
+    await bots.dispatcher.dispatch(botReq, mockRes(), route);
+    expect(bots.calls[0].responsePrefix).toBeUndefined();
+    expect(postponedOf(botReq)).toBeUndefined();
+
+    const browsers = dispatcherWith({
+      pprRoutes: buildShell(undefined),
+      platformCache: storedShell("0"),
+    });
+    const browserReq = mockReq("/ppr-page", browser);
+    await browsers.dispatcher.dispatch(browserReq, mockRes(), route);
+    expect(browsers.calls[0].responsePrefix?.content?.toString()).toBe("<html>stored shell</html>");
+    expect(postponedOf(browserReq)).toBe("stored-token");
+  });
+
+  it("sends the bot past a complete stored document whose head lacks metadata", async () => {
+    const complete = {
+      read: async () => null,
+      readStored: async () => ({
+        lastModified: Date.now(),
+        value: {
+          kind: "APP_PAGE",
+          html: "<html>complete, metadata streamed in body</html>",
+          headers: { "x-next-prelude-metadata": "0" },
+          status: 200,
+        },
+      }),
+    };
+    const bots = dispatcherWith({ pprRoutes: buildShell(undefined), platformCache: complete });
+    const botRes = mockRes();
+    await bots.dispatcher.dispatch(mockReq("/ppr-page", bot), botRes, route);
+    expect(bots.calls).toHaveLength(1);
+    expect(botRes._body).toBe("");
+
+    const browsers = dispatcherWith({ pprRoutes: buildShell(undefined), platformCache: complete });
+    const browserRes = mockRes();
+    await browsers.dispatcher.dispatch(mockReq("/ppr-page", browser), browserRes, route);
+    expect(browsers.calls).toHaveLength(0);
+    expect(browserRes._body).toContain("complete, metadata streamed in body");
+  });
 });

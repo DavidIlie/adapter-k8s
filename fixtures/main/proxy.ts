@@ -55,6 +55,11 @@ export function proxy(request: NextRequest) {
   // So "edge" on the response is positive evidence that the pool VERIFIED the proof and reused
   // the edge's verdict, and a pool name is positive evidence that it did not.
   response.headers.set("x-mw-tier", process.env.POOL_NAME ?? "edge");
+  // The scheme this pass saw. The edge never synthesizes `x-forwarded-proto` from `:scheme`, so
+  // behind a balancer that hands the traffic-extension callout no such header, edge middleware
+  // sees none — and the common `x-forwarded-proto !== "https"` redirect loops. The live suite
+  // asserts "https" together with x-mw-tier "edge" (Mythos forwarded-host follow-ups, finding 2).
+  response.headers.set("x-mw-forwarded-proto", request.headers.get("x-forwarded-proto") ?? "");
   return response;
 }
 

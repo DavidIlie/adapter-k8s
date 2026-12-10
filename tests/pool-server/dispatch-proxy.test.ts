@@ -4,7 +4,8 @@
 // hop-by-hop stripping, and the x-resolved-headers protocol.
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { createDispatcher } from "../../src/pool-server/dispatch.js";
-import { verifyDispatchProof } from "../../src/routing-common.js";
+import { applyIncomingRequestTrustBoundary } from "../../src/pool-server/server.js";
+import { INTERNAL_FORWARDED_HOST_HEADER, verifyDispatchProof } from "../../src/routing-common.js";
 import type { DispatcherOptions } from "../../src/pool-server/dispatch.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer, request as httpRequest, type Server } from "node:http";
@@ -556,6 +557,75 @@ describe("cross-pool proxy hardening", () => {
     expect(JSON.parse(seenInvokeQuery ?? "null")).toEqual({ item: ["one", "two"] });
   });
 
+  it("carries a differing trusted public host across a cross-pool hop via x-adapter-k8s-forwarded-host and never promotes spoofed values", async (ctx) => {
+    pinPoolDns();
+    const secret = "cross-pool-forwarded-host-secret";
+    const observed: Array<{
+      rawOverride: string | string[] | undefined;
+      trusted: boolean;
+      finalForwardedHost: string | string[] | undefined;
+      finalOverride: string | string[] | undefined;
+    }> = [];
+    await startTargetPool((req, res) => {
+      const rawOverride = req.headers[INTERNAL_FORWARDED_HOST_HEADER];
+      const trusted = applyIncomingRequestTrustBoundary(req, { internalSecret: secret });
+      observed.push({
+        rawOverride,
+        trusted,
+        finalForwardedHost: req.headers["x-forwarded-host"],
+        finalOverride: req.headers[INTERNAL_FORWARDED_HOST_HEADER],
+      });
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("ok");
+    }, ctx);
+
+    const optInFront = await track(
+      startFront(
+        {
+          kind: "route",
+          pool: "api",
+          matchedPathname: "/api/thing",
+          routeMatches: null,
+          resolvedHeaders: undefined,
+        },
+        { releaseName: "rel", internalSecret: secret, trustForwardedHost: true },
+      ),
+    );
+    const optInRes = await fetch(`http://127.0.0.1:${optInFront.port}/api/thing`, {
+      headers: { "x-forwarded-host": "public.example.com:8443, proxy.internal" },
+    });
+    expect(optInRes.status).toBe(200);
+    expect(observed[0]).toEqual({
+      rawOverride: "public.example.com:8443",
+      trusted: true,
+      finalForwardedHost: "public.example.com:8443",
+      finalOverride: undefined,
+    });
+
+    const defaultFront = await track(
+      startFront(
+        {
+          kind: "route",
+          pool: "api",
+          matchedPathname: "/api/thing",
+          routeMatches: null,
+          resolvedHeaders: undefined,
+        },
+        { releaseName: "rel", internalSecret: secret },
+      ),
+    );
+    const defaultRes = await fetch(`http://127.0.0.1:${defaultFront.port}/api/thing`, {
+      headers: { "x-forwarded-host": "spoofed.example" },
+    });
+    expect(defaultRes.status).toBe(200);
+    expect(observed[1]).toEqual({
+      rawOverride: undefined,
+      trusted: true,
+      finalForwardedHost: `127.0.0.1:${defaultFront.port}`,
+      finalOverride: undefined,
+    });
+  });
+
   it("produces a valid DNS hostname (no trailing hyphen) for over-long names", async (ctx) => {
     const lookedUp = pinPoolDns();
     await startTargetPool((_req, res) => {
@@ -1005,6 +1075,9 @@ describe("cross-pool proxy hardening", () => {
     // PROOF, never the raw secret (which must not be on the wire at all anymore).
     expect(seen["x-output-id"]).toBe("/api/thing");
     expect(seen["x-mw-evaluated"]).toBe("ran");
+    // No matches → no header. An empty `x-route-matches` fails the receiving pool's JSON parse,
+    // invalidates the verdict and re-runs middleware on the sibling (seen live on k3d).
+    expect(seen["x-route-matches"]).toBeUndefined();
     expect(seen["x-internal-secret"]).toBeUndefined();
     const proof = seen["x-internal-dispatch-proof"];
     expect(typeof proof).toBe("string");

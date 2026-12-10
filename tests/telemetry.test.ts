@@ -21,7 +21,9 @@ import {
 import { createPoolServer } from "../src/pool-server/server.js";
 import { recordDispatchProofRejected } from "../src/telemetry.js";
 import type { DispatchProofRejectionReason } from "../src/routing-common.js";
-import { createProcessHandler } from "../src/routing-service/server.js";
+import { createProcessHandler, createRoutingServer } from "../src/routing-service/server.js";
+import http2 from "node:http2";
+import { once as eventOnce } from "node:events";
 import {
   ProcessingRequestSchema,
   type ProcessingRequest,
@@ -203,7 +205,7 @@ describe("adapter-owned OpenTelemetry bindings", () => {
 
   // Runs BEFORE the rejection-counter test below on purpose: that counter is created lazily, so
   // a clean process exports exactly these four.
-  it("exports the four bounded request metrics", async () => {
+  it("exports the four bounded request metrics and the in-flight slot gauge", async () => {
     await meterProvider.forceFlush();
     const names = metricExporter
       .getMetrics()
@@ -216,6 +218,10 @@ describe("adapter-owned OpenTelemetry bindings", () => {
         "adapter_k8s.routing.request.duration",
         "adapter_k8s.pool.request.count",
         "adapter_k8s.pool.request.duration",
+        // Every routed request reserves a slot, so the gauge exists once one has run. Its
+        // held-past-timeout sibling, like the proof-rejection counter, appears only once a
+        // request has actually timed out.
+        "adapter_k8s.routing.in_flight",
       ]),
     );
   });
@@ -224,8 +230,8 @@ describe("adapter-owned OpenTelemetry bindings", () => {
     // A0-DP-2. The pool's proof-rejection branch used to be entirely silent, which is how a
     // canonicalization bug could keep trusted dispatch permanently off (middleware running twice
     // per request) with nothing to see in logs or metrics. Lazily created, so it appears only once
-    // a rejection has actually happened — which is also why the metric-set test below still lists
-    // four instruments for a clean process.
+    // a rejection has actually happened — which is also why the metric-set test below lists only
+    // the instruments every request creates.
     //
     // The label's value set is pinned BY TYPE as well as by assertion: `Record<union, true>` fails
     // to compile until a new DispatchProofRejectionReason member is listed here. `body-mismatch`
@@ -313,6 +319,61 @@ describe("adapter-owned OpenTelemetry bindings", () => {
       expect(routingSpan?.status.code).toBe(SpanStatusCode.ERROR);
     } finally {
       errorSpy.mockRestore();
+    }
+  });
+
+  it("exports routing active-streams gauge and deadline-exceeded counter", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const routingServer = createRoutingServer({
+      port: 0,
+      host: "127.0.0.1",
+      failOpen: false,
+      timeoutMs: 15,
+      handler: async () => new Promise(() => {}),
+    });
+    const { port } = await routingServer.start();
+    const client = http2.connect(`http://127.0.0.1:${port}`);
+    try {
+      await eventOnce(client, "connect");
+      // Exercise active-streams gauge over a real HTTP/2 stream.
+      const stream = client.request({ ":path": "/" });
+      stream.resume();
+      await eventOnce(stream, "end");
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Exercise deadline-exceeded counter via createProcessHandler timeout shed.
+      const proc = createProcessHandler(async () => new Promise(() => {}), false, 15);
+      const [timedOut] = await collect(proc(once(routingCallout())));
+      expect(timedOut?.response.case).toBe("immediateResponse");
+
+      await meterProvider.forceFlush();
+      const allMetrics = metricExporter
+        .getMetrics()
+        .flatMap((resource) => resource.scopeMetrics)
+        .flatMap((scope) => scope.metrics);
+
+      const streamsMetric = allMetrics.find(
+        (m) => m.descriptor.name === "adapter_k8s.routing.streams.active",
+      );
+      expect(streamsMetric).toBeDefined();
+      expect(streamsMetric!.dataPoints.at(-1)?.value).toBe(0);
+
+      const deadlineMetric = allMetrics.find(
+        (m) => m.descriptor.name === "adapter_k8s.routing.request.deadline_exceeded",
+      );
+      expect(deadlineMetric).toBeDefined();
+      expect(deadlineMetric!.dataPoints.at(-1)?.value).toBeGreaterThanOrEqual(1);
+      expect(deadlineMetric!.dataPoints.at(-1)?.attributes).toMatchObject({
+        "adapter_k8s.component": "routing-service",
+        "adapter_k8s.routing.result": "fail_closed",
+        "http.request.method": "GET",
+      });
+    } finally {
+      client.destroy();
+      await routingServer.stop({ graceMs: 50 });
+      errorSpy.mockRestore();
+      logSpy.mockRestore();
     }
   });
 });

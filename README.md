@@ -64,8 +64,10 @@ ordinary process redundancy, not the same cache, routing, and release protocol.
 
 ## Requirements
 
-- Node.js >= 20.16.0 on Node 20, or >= 22.3.0 on Node 22 and newer
-- Next.js >= 16.3.8 and < 17.0.0. The tested range is >= 16.3.8 and < 16.4.0;
+- Node.js >= 20.16.0 on Node 20, or >= 22.3.0 on Node 22 and newer (for build and CLI hosts)
+- Next.js >= 16.3.8 and < 17.0.0. The tested range is >= 16.3.8 and < 16.6.0
+  (pool-only e2e receipts on patches 16.4.5 and 16.5.0; full cluster topology was exercised on
+  the 16.3 canary lane—see `docs/verification.md`);
   newer stable 16.x minors warn at build time and pool startup until verified. Versions outside
   the accepted range and unpinned prereleases error by default. Set
   `ADAPTER_K8S_ALLOW_UNSUPPORTED_NEXT=1` in the build and runtime environments to turn those
@@ -78,10 +80,15 @@ ordinary process redundancy, not the same cache, routing, and release protocol.
 - `kubectl` and Helm >= 3.2 in PATH, plus a container runtime—`docker`, `podman`, or `nerdctl`.
   Helm 3 uses its client-side upgrade path; Helm 4 uses server-side apply.
 
-Emitted pool and routing-service images pin **Node 24**. The current `@next/routing` API exposes
-one case-sensitivity flag, while Next applies different defaults to custom and filesystem routes;
-the generated manifest uses Node 24 scoped regex modifiers to preserve that split exactly. Local
-`emulate` therefore also requires Node 24.
+Emitted pool and routing-service images track **Node 24** (`node:24-slim`) so upstream Node 24
+security releases keep flowing on rebuild, and both serving runtimes enforce **Node.js >= 24.12.0**
+plus a boot-time `(?i:…)` regexp self-test. The current `@next/routing` API exposes one
+case-sensitivity flag, while Next applies different defaults to custom and filesystem routes; the
+generated manifest wraps custom routes in scoped `(?i:…)` regexp modifiers (unsupported on
+Node <= 22), and Node 24 releases prior to 24.12.0 have a V8 regexp interpreter bug where the
+first interpreted run of `(?i:…)` can miss case-insensitive matches. Local `emulate` and the e2e
+serving harness therefore also require Node.js >= 24.12.0, while build/CLI hosts follow the
+broader `engines` range above.
 
 ### Reserved paths
 
@@ -110,16 +117,27 @@ npm install @next-community/adapter-k8s
 ### 2. Configure the adapter
 
 Next.js 16.2 promoted adapters to the top-level `adapterPath` option. Configure that official
-surface directly:
+surface directly (use `fileURLToPath(import.meta.resolve(...))` for ESM `next.config.mjs`, or
+`require.resolve(...)` for TypeScript `next.config.ts`, which Next.js transpiles to CommonJS):
 
 ```js
 // next.config.mjs
-import { createRequire } from "node:module";
-const require = createRequire(import.meta.url);
+import { fileURLToPath } from "node:url";
 
 export default {
+  adapterPath: fileURLToPath(import.meta.resolve("@next-community/adapter-k8s")),
+};
+```
+
+```ts
+// next.config.ts
+import type { NextConfig } from "next";
+
+const nextConfig: NextConfig = {
   adapterPath: require.resolve("@next-community/adapter-k8s"),
 };
+
+export default nextConfig;
 ```
 
 Or use Next's official zero-config deployment-platform environment variable. It must be exported

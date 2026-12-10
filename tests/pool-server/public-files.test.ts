@@ -6,6 +6,7 @@ import path from "node:path";
 import {
   collectPublicPathnames,
   decodePublicPathname,
+  publicRoutePathnames,
 } from "../../src/pool-server/public-files.js";
 
 describe("collectPublicPathnames", () => {
@@ -22,6 +23,17 @@ describe("collectPublicPathnames", () => {
 
   it("returns [] when there is no public/ directory", () => {
     expect(collectPublicPathnames(projectDir)).toEqual([]);
+  });
+
+  it("prefixes the routing pathnames with the basePath (and only then)", () => {
+    mkdirSync(path.join(projectDir, "public", "files"), { recursive: true });
+    writeFileSync(path.join(projectDir, "public", "file.txt"), "x");
+    writeFileSync(path.join(projectDir, "public", "files", "a.pdf"), "x");
+    expect(publicRoutePathnames(projectDir, "/basepath")).toEqual([
+      "/basepath/file.txt",
+      "/basepath/files/a.pdf",
+    ]);
+    expect(publicRoutePathnames(projectDir, "")).toEqual(["/file.txt", "/files/a.pdf"]);
   });
 
   it("enumerates files as root-absolute, forward-slash pathnames, sorted", () => {

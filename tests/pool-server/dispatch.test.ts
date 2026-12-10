@@ -6,11 +6,13 @@ import {
   extractRouteParams,
   getContentType,
   pagesDataRequestPathnameToPagePath,
+  strictRouteTemplate,
 } from "../../src/pool-server/dispatch.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ResolveResult } from "../../src/pool-server/resolve.js";
 import { writeFileSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
+import { createRequire } from "node:module";
 import os from "node:os";
 
 function mockReq(url: string, headers: Record<string, string> = {}): IncomingMessage {
@@ -73,6 +75,51 @@ describe("createDispatcher", () => {
     });
     expect(localizedRootPath).toBe("/");
     expect(extractRouteParams("/[[...slug]]", null, localizedRootPath!)).toBeUndefined();
+  });
+
+  it("extracts params with every interception marker form, with or without the marker", () => {
+    for (const marker of ["(.)", "(..)", "(..)(..)", "(...)"]) {
+      // Interception-rewritten invocation path carries the marker…
+      expect(extractRouteParams(`/[lang]/${marker}[id]`, null, `/en/${marker}42`)).toEqual({
+        lang: "en",
+        id: "42",
+      });
+      // …the public path does not, and the marker never leaks into the param.
+      expect(extractRouteParams(`/[lang]/${marker}[id]`, null, "/en/42")).toEqual({
+        lang: "en",
+        id: "42",
+      });
+      // Static intercepted segment, then a catch-all.
+      expect(
+        extractRouteParams(`/${marker}photos/[...rest]`, null, `/${marker}photos/a/b`),
+      ).toEqual({ rest: ["a", "b"] });
+      // Optional catch-all with nothing after the intercepted segment.
+      expect(extractRouteParams(`/${marker}feed/[[...rest]]`, null, "/feed")).toBeUndefined();
+    }
+  });
+
+  it("recovers params from a manifest-form pathname without decoding it twice", () => {
+    // Next keys prerender outputs by decodeNextPathname: a generated slug whose TEXT is
+    // `literal%20value` arrives as `/en/closed/literal%20value`. A second full decode produced
+    // `literal value`, which the closed matcher never generated (param-matching-routing).
+    expect(
+      extractRouteParams("/[lang]/closed/[slug]", null, "/en/closed/literal%20value", "manifest"),
+    ).toEqual({ lang: "en", slug: "literal%20value" });
+    expect(
+      extractRouteParams("/[lang]/closed/[slug]", null, "/en/closed/100%", "manifest"),
+    ).toEqual({ lang: "en", slug: "100%" });
+    // Only the delimiter escapes decodeNextPathname adds are undone.
+    expect(extractRouteParams("/x/[slug]", null, "/x/a%2Fb", "manifest")).toEqual({ slug: "a/b" });
+    expect(extractRouteParams("/x/[slug]", null, "/x/a%252Fb", "manifest")).toEqual({
+      slug: "a%2Fb",
+    });
+    expect(extractRouteParams("/x/[...parts]", null, "/x/space%20here/100%25", "manifest")).toEqual(
+      { parts: ["space%20here", "100%25"] },
+    );
+    // Raw request paths keep their single decode.
+    expect(extractRouteParams("/x/[slug]", null, "/x/hello%20world")).toEqual({
+      slug: "hello world",
+    });
   });
 
   it("extracts an i18n catch-all from the concrete rewritten prerender path", () => {
@@ -381,6 +428,54 @@ describe("createDispatcher", () => {
     expect(notFoundHandler).toHaveBeenCalledOnce();
     expect(res._status).toBe(404);
     expect(res._body).toBe("custom app 404");
+  });
+
+  it("carries the Pages handler's empty postponed marker into the App not-found render", async () => {
+    // Next 16.5 pages-handler.ts sets requestMeta.postponed = "" before render404 so the App
+    // Router not-found output renders fully dynamically (it cannot be resumed from here). The
+    // entrypoint replaces req meta with ctx.requestMeta, so a dropped "" was lost (G8).
+    const seen: Array<Record<string, unknown>> = [];
+    const notFoundHandler = vi.fn(
+      (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        ctx: { requestMeta: Record<string, unknown> },
+      ) => {
+        seen.push(ctx.requestMeta);
+        res.writeHead(res.statusCode);
+        res.end("app 404");
+      },
+    );
+    const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+    const dispatcher = createDispatcher({
+      handlerLoader: {
+        load: vi.fn(async (outputId: string) =>
+          outputId === "/_not-found" ? notFoundHandler : vi.fn(),
+        ),
+        has: vi.fn((outputId: string) => outputId === "/legacy" || outputId === "/_not-found"),
+        get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+      } as any,
+      poolName: "ssr",
+      buildId: "test123",
+      staticAssets: [],
+      localHandlerInvoker,
+    });
+    const req = mockReq("/legacy");
+    await dispatcher.dispatch(req, mockRes(), {
+      kind: "route",
+      pool: "ssr",
+      matchedPathname: "/legacy",
+      routeMatches: null,
+      resolvedHeaders: undefined,
+    });
+    const render404 = localHandlerInvoker.mock.calls[0]?.[0]?.render404;
+    (req as any)[Symbol.for("NextInternalRequestMeta")] = { postponed: "" };
+    await render404(req, mockRes());
+    expect(seen[0]?.postponed).toBe("");
+
+    const plainReq = mockReq("/legacy");
+    await render404(plainReq, mockRes());
+    expect(seen[1]).not.toHaveProperty("postponed");
   });
 
   it("provides an error callback that invokes the custom 500 entrypoint with error metadata", async () => {
@@ -1354,6 +1449,240 @@ describe("createDispatcher", () => {
       expect(localHandlerInvoker).not.toHaveBeenCalled();
     });
 
+    // a seed Next marked `x-next-prelude-metadata: 0` lacks
+    // metadata in its head, so an HTML-limited bot must reach the entrypoint (which forces a
+    // complete render for it) while browsers keep the stored shell. The bot test is Next's own
+    // shouldServeStreamingMetadata with the build's configured pattern.
+    describe.each([
+      ["the default bot list", undefined, "Discordbot", "MyBot"],
+      ["a custom htmlLimitedBots", "MyBot", "MyBot/1.0", "Discordbot"],
+    ])("an HTML-limited bot under %s", (_name, pattern, bot, notBot) => {
+      const { shouldServeStreamingMetadata } = createRequire(import.meta.url)(
+        "next/dist/server/lib/streaming-metadata",
+      ) as { shouldServeStreamingMetadata: (ua: string, pattern?: string) => boolean };
+      const isHtmlLimitedBot = (ua: string | undefined) =>
+        typeof ua === "string" && !shouldServeStreamingMetadata(ua, pattern);
+
+      function setup(marker: string | undefined) {
+        writeFileSync(path.join(tmpDir, "meta-shell.html"), "<p>shell without head metadata</p>");
+        const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+        const dispatcher = createDispatcher({
+          handlerLoader: {
+            load: vi.fn().mockResolvedValue(vi.fn()),
+            has: vi.fn((pathname: string) => pathname === "/meta"),
+            get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+          } as any,
+          poolName: "ssr",
+          buildId: "test123",
+          staticAssets: [
+            {
+              pathname: "/meta",
+              filePath: "meta-shell.html",
+              cacheControl: "public, max-age=0, must-revalidate",
+              prerender: true,
+              revalidate: 900,
+              ...(marker ? { headers: { "x-next-prelude-metadata": marker } } : {}),
+            },
+          ],
+          localHandlerInvoker,
+          isHtmlLimitedBot,
+        });
+        return { dispatcher, localHandlerInvoker };
+      }
+      const route = {
+        kind: "route" as const,
+        pool: "ssr",
+        matchedPathname: "/meta",
+        routeMatches: null,
+        resolvedHeaders: undefined,
+      };
+
+      it("sends the bot to the entrypoint for a metadata-less shell", async () => {
+        const { dispatcher, localHandlerInvoker } = setup("0");
+        await dispatcher.dispatch(mockReq("/meta", { "user-agent": bot }), mockRes(), route);
+        expect(localHandlerInvoker).toHaveBeenCalledOnce();
+      });
+
+      it("keeps serving the shell to anyone else", async () => {
+        const { dispatcher, localHandlerInvoker } = setup("0");
+        const res = mockRes();
+        await dispatcher.dispatch(mockReq("/meta", { "user-agent": notBot }), res, route);
+        expect(res._body).toBe("<p>shell without head metadata</p>");
+        expect(localHandlerInvoker).not.toHaveBeenCalled();
+      });
+
+      it("serves a shell with complete metadata to the bot as well", async () => {
+        const { dispatcher, localHandlerInvoker } = setup(undefined);
+        const res = mockRes();
+        await dispatcher.dispatch(mockReq("/meta", { "user-agent": bot }), res, route);
+        expect(res._body).toBe("<p>shell without head metadata</p>");
+        expect(localHandlerInvoker).not.toHaveBeenCalled();
+      });
+    });
+
+    it("serves cached segment prefetches under wildcard htmlLimitedBots while bypassing metadata-less HTML shells", async () => {
+      // Next 16.5 `metadata-streaming-cache-components-wildcard-bots`: with `htmlLimitedBots: /.*/`,
+      // Next's adapter contract emits `.segment.rsc` prerenders with `bypassFor: undefined`,
+      // `x-next-prelude-metadata` stripped, and `x-nextjs-postponed: 2`. Segment prefetches stay
+      // served from the cached prerender (matching Vercel), while metadata-less HTML documents
+      // still bypass to the handler for blocking metadata in `<head>`.
+      mkdirSync(
+        path.join(tmpDir, "dynamic-metadata", "partial.segments", "dynamic-metadata", "partial"),
+        {
+          recursive: true,
+        },
+      );
+      writeFileSync(
+        path.join(tmpDir, "dynamic-metadata", "partial.html"),
+        "<html><head></head><body>shell</body></html>",
+      );
+      writeFileSync(
+        path.join(
+          tmpDir,
+          "dynamic-metadata",
+          "partial.segments",
+          "dynamic-metadata",
+          "partial",
+          "__PAGE__.segment.rsc",
+        ),
+        "seeded-partial-segment",
+      );
+      const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          load: vi.fn().mockResolvedValue(vi.fn()),
+          has: vi.fn((pathname: string) => pathname === "/dynamic-metadata/partial"),
+          get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+        } as any,
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [
+          {
+            pathname: "/dynamic-metadata/partial",
+            filePath: "dynamic-metadata/partial.html",
+            cacheControl: "public, max-age=0, must-revalidate",
+            headers: {
+              "content-type": "text/html; charset=utf-8",
+              "x-next-prelude-metadata": "0",
+            },
+            prerender: true,
+            ppr: true,
+          },
+          {
+            pathname:
+              "/dynamic-metadata/partial.segments/dynamic-metadata/partial/__PAGE__.segment.rsc",
+            filePath:
+              "dynamic-metadata/partial.segments/dynamic-metadata/partial/__PAGE__.segment.rsc",
+            cacheControl: "public, max-age=0, must-revalidate",
+            headers: {
+              "content-type": "text/x-component",
+              "x-nextjs-postponed": "2",
+              "x-nextjs-prerender": "1",
+            },
+            prerender: true,
+          },
+        ],
+        localHandlerInvoker,
+        isHtmlLimitedBot: () => true,
+        rscConfig: {
+          header: "rsc",
+          suffix: ".rsc",
+          prefetchSegmentHeader: "next-router-segment-prefetch",
+          prefetchSegmentDirSuffix: ".segments",
+          prefetchSegmentSuffix: ".segment.rsc",
+        },
+      });
+      const browserUa =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0";
+
+      const segRes = mockRes();
+      await dispatcher.dispatch(
+        mockReq("/dynamic-metadata/partial?_rsc=abc", {
+          "user-agent": browserUa,
+          rsc: "1",
+          "next-router-prefetch": "1",
+          "next-router-segment-prefetch": "/dynamic-metadata/partial/__PAGE__",
+        }),
+        segRes,
+        {
+          kind: "route",
+          pool: "ssr",
+          matchedPathname:
+            "/dynamic-metadata/partial.segments/dynamic-metadata/partial/__PAGE__.segment.rsc",
+          routeMatches: null,
+          resolvedHeaders: undefined,
+        },
+      );
+      expect(segRes._status).toBe(200);
+      expect(segRes._body).toBe("seeded-partial-segment");
+      expect(segRes._headers["x-nextjs-postponed"]).toBe("2");
+      expect(segRes._headers["x-next-prelude-metadata"]).toBeUndefined();
+      expect(localHandlerInvoker).not.toHaveBeenCalled();
+
+      // Document requests still bypass the metadata-less shell so blocking metadata lands in <head>.
+      await dispatcher.dispatch(
+        mockReq("/dynamic-metadata/partial", { "user-agent": browserUa }),
+        mockRes(),
+        {
+          kind: "route",
+          pool: "ssr",
+          matchedPathname: "/dynamic-metadata/partial",
+          routeMatches: null,
+          resolvedHeaders: undefined,
+        },
+      );
+      expect(localHandlerInvoker).toHaveBeenCalledOnce();
+    });
+
+    // Next 16.5 e2e use-cache-route-handler-only: non-minimal, an OPTIONS request read the
+    // prerendered route handler's stored GET entry (200) and its regeneration stored the
+    // auto-implemented 204 as the route's entry, so the next GET answered 204. Only GET/HEAD
+    // may take the cache-owning non-minimal rung; other methods run the handler minimal.
+    it.each([
+      ["OPTIONS", true],
+      ["POST", true],
+      ["GET", false],
+      ["HEAD", false],
+    ])(
+      "invokes a prerendered route handler for %s with minimalMode %s",
+      async (method, minimal) => {
+        const calls: { minimalMode?: boolean }[] = [];
+        const dispatcher = createDispatcher({
+          handlerLoader: {
+            load: vi.fn().mockResolvedValue(vi.fn()),
+            has: vi.fn((pathname: string) => pathname === "/options-route"),
+            get: vi.fn().mockReturnValue({ runtime: "nodejs", type: "APP_ROUTE" }),
+          } as any,
+          poolName: "ssr",
+          buildId: "test123",
+          emulatePlatformCache: true,
+          staticAssets: [
+            {
+              pathname: "/options-route",
+              filePath: "options-route.body",
+              cacheControl: "public, max-age=0, must-revalidate",
+              prerender: true,
+              revalidate: 900,
+            },
+          ],
+          localHandlerInvoker: (async (args: { minimalMode?: boolean }) => {
+            calls.push(args);
+          }) as any,
+        });
+        const req = mockReq("/options-route");
+        req.method = method;
+        await dispatcher.dispatch(req, mockRes(), {
+          kind: "route",
+          pool: "ssr",
+          matchedPathname: "/options-route",
+          routeMatches: null,
+          resolvedHeaders: undefined,
+        });
+        expect(calls).toHaveLength(1);
+        expect(calls[0]!.minimalMode).toBe(minimal);
+      },
+    );
+
     it("prepends the build-time PPR shell to a document resume", async () => {
       writeFileSync(path.join(tmpDir, "ppr-shell.html"), "<html><body><p>shell</p>");
       const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
@@ -1715,6 +2044,186 @@ describe("createDispatcher", () => {
       expect(res._status).toBe(200);
       expect(res._body).toBe("seeded-segment-rsc");
       expect(localHandlerInvoker).not.toHaveBeenCalled();
+    });
+
+    it("never answers a verified draft navigation from a seeded RSC variant (L6)", async () => {
+      // A draft client navigation must render the draft; the seeded variant is PUBLISHED data.
+      const previous = process.env.__NEXT_PREVIEW_MODE_ID;
+      process.env.__NEXT_PREVIEW_MODE_ID = "preview-id-l6";
+      try {
+        mkdirSync(path.join(tmpDir, "index.segments"), { recursive: true });
+        writeFileSync(
+          path.join(tmpDir, "index.segments", "__PAGE__.segment.rsc"),
+          "published-segment-rsc",
+        );
+        const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+        const dispatcher = createDispatcher({
+          handlerLoader: {
+            load: vi.fn().mockResolvedValue(vi.fn()),
+            has: vi.fn((pathname: string) => pathname === "/"),
+            get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+          } as any,
+          poolName: "ssr",
+          buildId: "test123",
+          staticAssets: [
+            {
+              pathname: "/index.segments/__PAGE__.segment.rsc",
+              filePath: "index.segments/__PAGE__.segment.rsc",
+              cacheControl: "public, max-age=0, must-revalidate",
+              headers: { "content-type": "text/x-component" },
+              prerender: true,
+            },
+          ],
+          localHandlerInvoker,
+          rscConfig: {
+            header: "rsc",
+            suffix: ".rsc",
+            prefetchSegmentHeader: "next-router-segment-prefetch",
+            prefetchSegmentDirSuffix: ".segments",
+            prefetchSegmentSuffix: ".segment.rsc",
+          },
+        });
+        const resolution = {
+          kind: "route",
+          pool: "ssr",
+          matchedPathname: "/index.segments/__PAGE__.segment.rsc",
+          routeMatches: null,
+          resolvedHeaders: undefined,
+        } as const;
+        const rscHeaders = {
+          rsc: "1",
+          "next-router-prefetch": "1",
+          "next-router-segment-prefetch": "/__PAGE__",
+        };
+
+        const draft = mockRes();
+        await dispatcher.dispatch(
+          mockReq("/?_rsc=abc", { ...rscHeaders, cookie: "__prerender_bypass=preview-id-l6" }),
+          draft,
+          resolution,
+        );
+        expect(draft._body).not.toBe("published-segment-rsc");
+        expect(localHandlerInvoker).toHaveBeenCalledOnce();
+
+        // A forged bypass cookie is not draft mode: it still gets the seeded entry.
+        const forged = mockRes();
+        await dispatcher.dispatch(
+          mockReq("/?_rsc=abc", { ...rscHeaders, cookie: "__prerender_bypass=forged" }),
+          forged,
+          resolution,
+        );
+        expect(forged._body).toBe("published-segment-rsc");
+        expect(localHandlerInvoker).toHaveBeenCalledOnce();
+      } finally {
+        if (previous === undefined) delete process.env.__NEXT_PREVIEW_MODE_ID;
+        else process.env.__NEXT_PREVIEW_MODE_ID = previous;
+      }
+    });
+
+    it("never answers a verified draft non-segment .rsc navigation from Valkey or a seeded variant (L6 / M2)", async () => {
+      // pin the non-segment `.rsc` navigation path with Valkey wired (M2). A verified
+      // draft cookie or on-demand revalidation header must never read or serve published flight
+      // data from Valkey or the build `.rsc`; a forged cookie still takes the published Valkey
+      // fast path without invoking the handler.
+      const previous = process.env.__NEXT_PREVIEW_MODE_ID;
+      process.env.__NEXT_PREVIEW_MODE_ID = "preview-id-l6-valkey";
+      try {
+        mkdirSync(path.join(tmpDir, "blog"), { recursive: true });
+        writeFileSync(path.join(tmpDir, "blog", "first.rsc"), "published-build-rsc");
+        const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+        const read = vi.fn(async (key: string) =>
+          key === "/blog/first"
+            ? {
+                value: {
+                  kind: "APP_PAGE",
+                  html: "<p>published</p>",
+                  rscData: Buffer.from("published-valkey-rsc"),
+                  headers: { "x-nextjs-stale-time": "30" },
+                },
+              }
+            : null,
+        );
+        const dispatcher = createDispatcher({
+          handlerLoader: {
+            load: vi.fn().mockResolvedValue(vi.fn()),
+            has: vi.fn((pathname: string) => pathname === "/blog/[slug]"),
+            get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+          } as any,
+          poolName: "ssr",
+          buildId: "test123",
+          staticAssets: [
+            {
+              pathname: "/blog/first.rsc",
+              filePath: "blog/first.rsc",
+              cacheControl: "public, max-age=0, must-revalidate",
+              headers: { "content-type": "text/x-component" },
+              prerender: true,
+            },
+          ],
+          localHandlerInvoker,
+          outputIds: ["/blog/[slug]"],
+          incrementalCacheShared: true,
+          platformCache: {
+            read,
+            readStored: vi.fn().mockResolvedValue(null),
+          } as any,
+          rscConfig: { header: "rsc", suffix: ".rsc" },
+        });
+        const resolution = {
+          kind: "route",
+          pool: "ssr",
+          matchedPathname: "/blog/first.rsc",
+          routeMatches: { slug: "first" },
+          resolvedHeaders: undefined,
+        } as const;
+
+        // Verified draft cookie bypasses both Valkey and the build `.rsc` seed.
+        const draft = mockRes();
+        await dispatcher.dispatch(
+          mockReq("/blog/first?_rsc=abc", {
+            rsc: "1",
+            cookie: "__prerender_bypass=preview-id-l6-valkey",
+          }),
+          draft,
+          resolution,
+        );
+        expect(draft._body).not.toBe("published-valkey-rsc");
+        expect(draft._body).not.toBe("published-build-rsc");
+        expect(read).not.toHaveBeenCalled();
+        expect(localHandlerInvoker).toHaveBeenCalledTimes(1);
+
+        // Verified on-demand revalidation header also bypasses the published variant.
+        const reval = mockRes();
+        await dispatcher.dispatch(
+          mockReq("/blog/first?_rsc=abc", {
+            rsc: "1",
+            "x-prerender-revalidate": "preview-id-l6-valkey",
+          }),
+          reval,
+          resolution,
+        );
+        expect(reval._body).not.toBe("published-valkey-rsc");
+        expect(reval._body).not.toBe("published-build-rsc");
+        expect(read).not.toHaveBeenCalled();
+        expect(localHandlerInvoker).toHaveBeenCalledTimes(2);
+
+        // A forged bypass cookie is not draft mode: it gets the published Valkey M2 entry.
+        const forged = mockRes();
+        await dispatcher.dispatch(
+          mockReq("/blog/first?_rsc=abc", {
+            rsc: "1",
+            cookie: "__prerender_bypass=forged",
+          }),
+          forged,
+          resolution,
+        );
+        expect(forged._body).toBe("published-valkey-rsc");
+        expect(read).toHaveBeenCalledTimes(1);
+        expect(localHandlerInvoker).toHaveBeenCalledTimes(2);
+      } finally {
+        if (previous === undefined) delete process.env.__NEXT_PREVIEW_MODE_ID;
+        else process.env.__NEXT_PREVIEW_MODE_ID = previous;
+      }
     });
 
     it("schedules an E2E filesystem shell fill after serving a seeded segment prefetch", async () => {
@@ -2122,6 +2631,556 @@ describe("createDispatcher", () => {
       expect(localHandlerInvoker).not.toHaveBeenCalled();
     });
 
+    it("renders an RSC navigation once its build-static page regenerated partial", async () => {
+      // static-to-partial-rsc: revalidatePath turned a fully static page partial. Next's
+      // filesystem cache rewrote `.meta` with postponed state and keeps no rscData for it, so
+      // the build `.rsc` beside it is stale and the entrypoint must render the request.
+      mkdirSync(path.join(tmpDir, "blog"), { recursive: true });
+      writeFileSync(path.join(tmpDir, "blog", "first.rsc"), "build-era-rsc");
+      writeFileSync(path.join(tmpDir, "blog", "first.meta"), JSON.stringify({ status: 200 }));
+      const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          load: vi.fn().mockResolvedValue(vi.fn()),
+          has: vi.fn((pathname: string) => pathname === "/blog/[slug]"),
+          get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+        } as any,
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [
+          {
+            pathname: "/blog/first.rsc",
+            filePath: "blog/first.rsc",
+            cacheControl: "public, max-age=0, must-revalidate",
+            headers: { "content-type": "text/x-component" },
+            prerender: true,
+          },
+        ],
+        localHandlerInvoker,
+        outputIds: ["/blog/[slug]"],
+        entrypointOwnsPprShell: true,
+        rscConfig: { header: "rsc", suffix: ".rsc" },
+      });
+      const navigate = async () => {
+        const res = mockRes();
+        await dispatcher.dispatch(mockReq("/blog/first?_rsc=abc", { rsc: "1" }), res, {
+          kind: "route",
+          pool: "ssr",
+          matchedPathname: "/blog/first.rsc",
+          routeMatches: { slug: "first" },
+          resolvedHeaders: undefined,
+        });
+        return res;
+      };
+
+      expect((await navigate())._body).toBe("build-era-rsc");
+      expect(localHandlerInvoker).not.toHaveBeenCalled();
+
+      writeFileSync(
+        path.join(tmpDir, "blog", "first.meta"),
+        JSON.stringify({ status: 200, postponed: "state" }),
+      );
+      await navigate();
+      expect(localHandlerInvoker).toHaveBeenCalledOnce();
+    });
+
+    it("follows the current cache entry for an RSC navigation under a shared cache", async () => {
+      // The build `.rsc` is current only while the page's entry (stored regeneration, else the
+      // build seed) is fresh. read() applies tag expiry to both; null means revalidatePath made
+      // the build file stale (review M2), so the entrypoint must regenerate.
+      mkdirSync(path.join(tmpDir, "blog"), { recursive: true });
+      writeFileSync(path.join(tmpDir, "blog", "first.rsc"), "build-era-rsc");
+      const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+      let current: unknown = {
+        value: {
+          kind: "APP_PAGE",
+          html: "<p/>",
+          rscData: Buffer.from("seed-rsc"),
+          headers: { "x-nextjs-stale-time": "30", "x-next-cache-tags": "_N_T_/blog/first" },
+        },
+      };
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          load: vi.fn().mockResolvedValue(vi.fn()),
+          has: vi.fn((pathname: string) => pathname === "/blog/[slug]"),
+          get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+        } as any,
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [
+          {
+            pathname: "/blog/first.rsc",
+            filePath: "blog/first.rsc",
+            cacheControl: "public, max-age=0, must-revalidate",
+            headers: { "content-type": "text/x-component" },
+            prerender: true,
+          },
+        ],
+        localHandlerInvoker,
+        outputIds: ["/blog/[slug]"],
+        incrementalCacheShared: true,
+        platformCache: {
+          read: vi.fn(async (key: string) => (key === "/blog/first" ? current : null)),
+          readStored: vi.fn().mockResolvedValue(null),
+        } as any,
+        rscConfig: { header: "x-flight", suffix: ".rsc" },
+      });
+      const navigate = async () => {
+        const res = mockRes();
+        await dispatcher.dispatch(mockReq("/blog/first?_rsc=abc", { "x-flight": "1" }), res, {
+          kind: "route",
+          pool: "ssr",
+          matchedPathname: "/blog/first.rsc",
+          routeMatches: { slug: "first" },
+          resolvedHeaders: undefined,
+        });
+        return res;
+      };
+
+      const seeded = await navigate();
+      expect(seeded._body).toBe("seed-rsc");
+      // The entry's headers survive (the client's cache lifetime), tags never leave the pool,
+      // and the Vary names the configured RSC header.
+      expect(seeded._headers["x-nextjs-stale-time"]).toBe("30");
+      expect(seeded._headers["x-next-cache-tags"]).toBeUndefined();
+      expect(String(seeded._headers.vary)).toMatch(/^x-flight, next-router-state-tree/);
+      expect(localHandlerInvoker).not.toHaveBeenCalled();
+
+      current = {
+        value: { kind: "APP_PAGE", html: "<p/>", rscData: Buffer.from("regenerated-rsc") },
+      };
+      expect((await navigate())._body).toBe("regenerated-rsc");
+      expect(localHandlerInvoker).not.toHaveBeenCalled();
+
+      current = null; // tag-expired seed and no newer store
+      await navigate();
+      expect(localHandlerInvoker).toHaveBeenCalledTimes(1);
+
+      current = { value: { kind: "APP_PAGE", html: "<p/>", postponed: "state" } };
+      await navigate();
+      expect(localHandlerInvoker).toHaveBeenCalledTimes(2);
+    });
+
+    it("lets the entrypoint answer a concrete prefetch of a template fallback segment", async () => {
+      // prefetch-fallback-static / app-shell-root-params: the template's build segments are
+      // only the generic fallback; Next's cache owns the upgraded concrete page and any
+      // root-param shell, so a concrete request must reach the entrypoint.
+      mkdirSync(path.join(tmpDir, "p", "[slug].segments"), { recursive: true });
+      writeFileSync(path.join(tmpDir, "p", "[slug].segments", "__PAGE__.segment.rsc"), "fallback");
+      const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+      // The harness also fires a detached shell-fill render (discardResponse); only the
+      // foreground invocations answer the request.
+      const foregroundCalls = () =>
+        localHandlerInvoker.mock.calls.filter(([args]) => !args.discardResponse).length;
+      const make = (over: Record<string, unknown>) =>
+        createDispatcher({
+          handlerLoader: {
+            load: vi.fn().mockResolvedValue(vi.fn()),
+            has: vi.fn((pathname: string) => pathname === "/p/[slug]"),
+            get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+          } as any,
+          poolName: "ssr",
+          buildId: "test123",
+          staticAssets: [
+            {
+              pathname: "/p/[slug].segments/__PAGE__.segment.rsc",
+              filePath: "p/[slug].segments/__PAGE__.segment.rsc",
+              cacheControl: "public, max-age=0, must-revalidate",
+              headers: { "content-type": "text/x-component" },
+              prerender: true,
+            },
+          ],
+          localHandlerInvoker,
+          outputIds: ["/p/[slug]"],
+          rscConfig: {
+            header: "rsc",
+            suffix: ".rsc",
+            prefetchSegmentHeader: "next-router-segment-prefetch",
+            prefetchSegmentDirSuffix: ".segments",
+            prefetchSegmentSuffix: ".segment.rsc",
+          },
+          ...over,
+        });
+      const prefetch = async (dispatcher: ReturnType<typeof make>, url: string) => {
+        const res = mockRes();
+        await dispatcher.dispatch(
+          mockReq(`${url}?_rsc=abc`, {
+            rsc: "1",
+            "next-router-prefetch": "1",
+            "next-router-segment-prefetch": "/__PAGE__",
+          }),
+          res,
+          {
+            kind: "route",
+            pool: "ssr",
+            matchedPathname: "/p/[slug].segments/__PAGE__.segment.rsc",
+            routeMatches: { slug: "fresh" },
+            resolvedHeaders: undefined,
+          },
+        );
+        return res;
+      };
+
+      // No shared cache: nothing newer than the build fallback can exist.
+      expect((await prefetch(make({}), "/p/fresh"))._body).toBe("fallback");
+      expect(foregroundCalls()).toBe(0);
+      // The template's own pathname still reads its file.
+      expect((await prefetch(make({ entrypointOwnsPprShell: true }), "/p/[slug]"))._body).toBe(
+        "fallback",
+      );
+      expect(foregroundCalls()).toBe(0);
+
+      const detachedBefore = localHandlerInvoker.mock.calls.length - foregroundCalls();
+      await prefetch(make({ entrypointOwnsPprShell: true }), "/p/fresh");
+      expect(foregroundCalls()).toBe(1);
+      // The entrypoint schedules the upgrade itself; a detached shell-fill render of the same
+      // URL would join it and make this static prefetch wait for the concrete page.
+      expect(localHandlerInvoker.mock.calls.length - foregroundCalls()).toBe(detachedBefore);
+      await prefetch(
+        make({
+          incrementalCacheShared: true,
+          platformCache: {
+            read: vi.fn().mockResolvedValue(null),
+            readStored: vi.fn().mockResolvedValue(null),
+          },
+        }),
+        "/p/fresh",
+      );
+      expect(foregroundCalls()).toBe(2);
+    });
+
+    it("lets an open shell beneath a closed source route decide its own fallback mode", async () => {
+      // Next 16.5 `unstable_paramMatching`: the source route is closed (`fallback: false`) while
+      // more specific shells beneath it stay open. The entrypoint's PrerenderManifestMatcher
+      // takes the FIRST matching entry of the handler's own group; only that one may 404.
+      const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+      const template = "/[lang]/catalog/[top]/items/[bottom]";
+      const sourceRegex = /^\/([^/]+?)\/catalog\/([^/]+?)\/items\/([^/]+?)(?:\/)?$/;
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          load: vi.fn().mockResolvedValue(vi.fn()),
+          has: vi.fn((p: string) => p === template),
+          get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+        } as any,
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [],
+        localHandlerInvoker,
+        strictDynamicRoutes: [{ pageRegex: sourceRegex }],
+        prerenderDynamicRoutes: [
+          {
+            sourceRoute: template,
+            pageRegex: /^\/en\/catalog\/t1\/items\/([^/]+?)(?:\/)?$/,
+            strict: false,
+          },
+          {
+            sourceRoute: template,
+            pageRegex: /^\/en\/catalog\/([^/]+?)\/items\/([^/]+?)(?:\/)?$/,
+            strict: false,
+          },
+          { sourceRoute: template, pageRegex: sourceRegex, strict: true },
+        ],
+        prerenderedPaths: new Set(["/en/catalog/t1/items/b1"]),
+        buildIdForData: "test123",
+      });
+      const dispatchTo = async (url: string) => {
+        const res = mockRes();
+        await dispatcher.dispatch(mockReq(url), res as unknown as ServerResponse, {
+          kind: "route",
+          pool: "ssr",
+          matchedPathname: template,
+          routeMatches: null,
+          resolvedHeaders: undefined,
+        });
+        return res;
+      };
+
+      expect((await dispatchTo("/en/catalog/t1/items/novel-bottom"))._status).not.toBe(404);
+      expect((await dispatchTo("/en/catalog/novel-top/items/novel-bottom"))._status).not.toBe(404);
+      expect(localHandlerInvoker).toHaveBeenCalledTimes(2);
+      // Only the closed source entry matches an unlisted language.
+      expect((await dispatchTo("/fr/catalog/t1/items/b1"))._status).toBe(404);
+      expect(localHandlerInvoker).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps a closed route closed for RSC navigations and prefetches via its .rsc output", async () => {
+      // Next 16.5 emits `/blog/[slug].rsc` as a separate output and routing sends client
+      // navigations and prefetches there. Looking that id up found no prerender group, skipped
+      // the guard, and the minimal render answered `/blog/nope` 200 (review H1).
+      const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+      const regex = /^\/blog\/([^/]+?)(?:\/)?$/;
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          load: vi.fn().mockResolvedValue(vi.fn()),
+          has: vi.fn((p: string) => p === "/blog/[slug]" || p === "/blog/[slug].rsc"),
+          get: vi.fn().mockReturnValue({ runtime: "nodejs", type: "APP_PAGE", filePath: "x.js" }),
+        } as any,
+        poolName: "ssr",
+        buildId: "b",
+        staticAssets: [],
+        localHandlerInvoker,
+        rscConfig: {
+          header: "rsc",
+          suffix: ".rsc",
+          prefetchSegmentHeader: "next-router-segment-prefetch",
+          prefetchSegmentDirSuffix: ".segments",
+          prefetchSegmentSuffix: ".segment.rsc",
+        },
+        strictDynamicRoutes: [{ pageRegex: regex }],
+        prerenderDynamicRoutes: [
+          { sourceRoute: "/blog/[slug]", template: "/blog/[slug]", pageRegex: regex, strict: true },
+        ],
+        prerenderedPaths: new Set(["/blog/first"]),
+        buildIdForData: "b",
+      });
+      const dispatchRsc = async (
+        url: string,
+        matchedPathname: string,
+        headers: Record<string, string> = { rsc: "1" },
+        invokePath?: string,
+      ) => {
+        const res = mockRes();
+        await dispatcher.dispatch(
+          mockReq(url, headers),
+          res as unknown as ServerResponse,
+          {
+            kind: "route",
+            pool: "ssr",
+            matchedPathname,
+            routeMatches: { slug: url.split("/")[2]!.split("?")[0]! },
+            resolvedHeaders: undefined,
+            ...(invokePath ? { invokePath } : {}),
+          } as any,
+        );
+        return res;
+      };
+
+      expect((await dispatchRsc("/blog/nope?_rsc=a", "/blog/[slug].rsc"))._status).toBe(404);
+      expect(
+        (await dispatchRsc("/blog/nope?_rsc=a", "/blog/[slug].rsc", { rsc: "1" }, "/blog/nope.rsc"))
+          ._status,
+      ).toBe(404);
+      expect(
+        (
+          await dispatchRsc("/blog/nope?_rsc=a", "/blog/[slug].segments/__PAGE__.segment.rsc", {
+            rsc: "1",
+            "next-router-prefetch": "1",
+            "next-router-segment-prefetch": "/__PAGE__",
+          })
+        )._status,
+      ).toBe(404);
+      expect(localHandlerInvoker).not.toHaveBeenCalled();
+
+      // A generated path's flight request still reaches its handler.
+      await dispatchRsc("/blog/first?_rsc=a", "/blog/[slug].rsc", { rsc: "1" }, "/blog/first.rsc");
+      expect(localHandlerInvoker).toHaveBeenCalledOnce();
+    });
+
+    it("stays closed when a manifest-named handler has no group under that spelling", async () => {
+      // A group miss for a route the prerender manifest names is a lookup-spelling miss, not an
+      // unconstrained route: keep the any-match rule instead of failing open.
+      const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+      const regex = /^\/blog\/([^/]+?)(?:\/)?$/;
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          load: vi.fn().mockResolvedValue(vi.fn()),
+          has: vi.fn((p: string) => p === "/blog/[slug]"),
+          get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+        } as any,
+        poolName: "ssr",
+        buildId: "b",
+        staticAssets: [],
+        localHandlerInvoker,
+        strictDynamicRoutes: [{ pageRegex: regex }],
+        prerenderDynamicRoutes: [
+          // Group keyed by a different source spelling; the handler is named as an entry key.
+          {
+            sourceRoute: "/(blog)/blog/[slug]",
+            template: "/blog/[slug]",
+            pageRegex: regex,
+            strict: true,
+          },
+        ],
+        prerenderedPaths: new Set(["/blog/first"]),
+        buildIdForData: "b",
+      });
+      const res = mockRes();
+      await dispatcher.dispatch(mockReq("/blog/nope"), res as unknown as ServerResponse, {
+        kind: "route",
+        pool: "ssr",
+        matchedPathname: "/blog/[slug]",
+        routeMatches: { slug: "nope" },
+        resolvedHeaders: undefined,
+      });
+      expect(res._status).toBe(404);
+      expect(localHandlerInvoker).not.toHaveBeenCalled();
+    });
+
+    it("lets a less specific route serve a path a closed matcher rejected", async () => {
+      // `/overlap/[slug]` is closed; `/overlap/unlisted` belongs to the `[...rest]` catch-all
+      // (dynamic-params-request-modes). Only the HANDLER's own prerender entries decide.
+      const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+      const slugRegex = /^\/overlap\/([^/]+?)(?:\/)?$/;
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          load: vi.fn().mockResolvedValue(vi.fn()),
+          has: vi.fn((p: string) => p === "/overlap/[slug]" || p === "/overlap/[...rest]"),
+          get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+        } as any,
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [],
+        localHandlerInvoker,
+        strictDynamicRoutes: [{ pageRegex: slugRegex }],
+        prerenderDynamicRoutes: [
+          { sourceRoute: "/overlap/[slug]", pageRegex: slugRegex, strict: true },
+        ],
+        prerenderedPaths: new Set(["/overlap/known"]),
+        buildIdForData: "test123",
+      });
+      const res = mockRes();
+      await dispatcher.dispatch(mockReq("/overlap/unlisted"), res as unknown as ServerResponse, {
+        kind: "route",
+        pool: "ssr",
+        matchedPathname: "/overlap/[...rest]",
+        routeMatches: { rest: "unlisted" },
+        resolvedHeaders: undefined,
+      });
+      expect(res._status).not.toBe(404);
+      expect(localHandlerInvoker).toHaveBeenCalledOnce();
+
+      const closed = mockRes();
+      await dispatcher.dispatch(mockReq("/overlap/unlisted"), closed as unknown as ServerResponse, {
+        kind: "route",
+        pool: "ssr",
+        matchedPathname: "/overlap/[slug]",
+        routeMatches: { slug: "unlisted" },
+        resolvedHeaders: undefined,
+      });
+      expect(closed._status).toBe(404);
+      expect(localHandlerInvoker).toHaveBeenCalledOnce();
+    });
+
+    it("lets a Server Action forwarded to a closed route pattern reach its worker", async () => {
+      // Next 16.5 forwards a retained action to `POST /products/[slug]`; the entrypoint skips
+      // admission for every possible Server Action (dynamic-params-request-modes).
+      const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+      const slugRegex = /^\/products\/([^/]+?)(?:\/)?$/;
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          load: vi.fn().mockResolvedValue(vi.fn()),
+          has: vi.fn((p: string) => p === "/products/[slug]"),
+          get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+        } as any,
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [],
+        localHandlerInvoker,
+        strictDynamicRoutes: [{ pageRegex: slugRegex }],
+        prerenderDynamicRoutes: [
+          { sourceRoute: "/products/[slug]", pageRegex: slugRegex, strict: true },
+        ],
+        prerenderedPaths: new Set(["/products/known"]),
+        buildIdForData: "test123",
+      });
+      const route = {
+        kind: "route" as const,
+        pool: "ssr",
+        matchedPathname: "/products/[slug]",
+        routeMatches: null,
+        resolvedHeaders: undefined,
+      };
+      const action = mockReq("/products/[slug]", {
+        "next-action": "00abc",
+        "x-action-forwarded": "1",
+      });
+      (action as { method: string }).method = "POST";
+      const res = mockRes();
+      await dispatcher.dispatch(action, res as unknown as ServerResponse, route);
+      expect(res._status).not.toBe(404);
+      expect(localHandlerInvoker).toHaveBeenCalledOnce();
+
+      // A plain GET of the same pattern is still a closed-route miss.
+      const page = mockRes();
+      await dispatcher.dispatch(
+        mockReq("/products/[slug]"),
+        page as unknown as ServerResponse,
+        route,
+      );
+      expect(page._status).toBe(404);
+    });
+
+    it("applies the fallback:false guard beneath a basePath", async () => {
+      // prerender-manifest keys and routeRegex are basePath-free (G9).
+      const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          load: vi.fn().mockResolvedValue(vi.fn()),
+          has: vi.fn((p: string) => p === "/docs/blog/[slug]"),
+          get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+        } as any,
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [],
+        localHandlerInvoker,
+        basePath: "/docs",
+        strictDynamicRoutes: [{ pageRegex: /^\/blog\/([^/]+?)(?:\/)?$/ }],
+        prerenderDynamicRoutes: [
+          { sourceRoute: "/blog/[slug]", pageRegex: /^\/blog\/([^/]+?)(?:\/)?$/, strict: true },
+        ],
+        prerenderedPaths: new Set(["/blog/first"]),
+        buildIdForData: "test123",
+      });
+      const dispatchTo = async (url: string, slug: string) => {
+        const res = mockRes();
+        await dispatcher.dispatch(mockReq(url), res as unknown as ServerResponse, {
+          kind: "route",
+          pool: "ssr",
+          matchedPathname: "/docs/blog/[slug]",
+          routeMatches: { slug },
+          resolvedHeaders: undefined,
+        });
+        return res;
+      };
+      expect((await dispatchTo("/docs/blog/nope", "nope"))._status).toBe(404);
+      expect(localHandlerInvoker).not.toHaveBeenCalled();
+      await dispatchTo("/docs/blog/first", "first");
+      expect(localHandlerInvoker).toHaveBeenCalledOnce();
+    });
+
+    it("dispatches a concrete prerender to the route that generated it", async () => {
+      // `/optional` is the `parts: []` prerender of `/optional/[[...parts]]`, but the
+      // template-shape ranking prefers `/[slug]` (partial-fallback-shell-upgrade, Next 16.5).
+      const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          load: vi.fn().mockResolvedValue(vi.fn()),
+          has: vi.fn((p: string) => p === "/[slug]" || p === "/optional/[[...parts]]"),
+          get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+        } as any,
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [],
+        localHandlerInvoker,
+        outputIds: ["/[slug]", "/optional/[[...parts]]"],
+        prerenderSourceRoutes: new Map([["/optional", "/optional/[[...parts]]"]]),
+      });
+      const route = (pathname: string) => ({
+        kind: "route" as const,
+        pool: "ssr",
+        matchedPathname: pathname,
+        routeMatches: null,
+        resolvedHeaders: undefined,
+      });
+      await dispatcher.dispatch(mockReq("/optional"), mockRes() as any, route("/optional"));
+      expect(localHandlerInvoker.mock.calls[0]?.[0]?.matchedPathname).toBe(
+        "/optional/[[...parts]]",
+      );
+      // Without a srcRoute the template ranking still applies.
+      await dispatcher.dispatch(mockReq("/other"), mockRes() as any, route("/other"));
+      expect(localHandlerInvoker.mock.calls[1]?.[0]?.matchedPathname).toBe("/[slug]");
+    });
+
     it("404s a fallback:false path not in the prerendered set", async () => {
       const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
       const dispatcher = createDispatcher({
@@ -2240,6 +3299,114 @@ describe("createDispatcher", () => {
         routeMatches: { id: "anything" },
         resolvedHeaders: undefined,
       });
+      expect(res._status).not.toBe(404);
+      expect(localHandlerInvoker).toHaveBeenCalledOnce();
+    });
+
+    // Next 16.5 e2e dynamic-optional-routing "should fall back to top-level catch-all":
+    // `pages/get-static-paths/[[...slug]]` (fallback: false) beside a root
+    // `pages/[[...optionalName]]`. Routing hands `/get-static-paths/hello/world` to the ROOT
+    // catch-all (as `next start` does); the strict regex also matches that path, and the
+    // regex-only gate used to 404 it.
+    it("does NOT 404 a path routing gave to a different route, even when a strict regex matches", async () => {
+      const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+      const strict = {
+        template: "/get-static-paths/[[...slug]]",
+        pageRegex: /^\/get-static-paths(?:\/(.+?))?(?:\/)?$/,
+      };
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          load: vi.fn().mockResolvedValue(vi.fn()),
+          has: vi.fn((p: string) => p === "/[[...optionalName]]" || p === strict.template),
+          get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+        } as any,
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [],
+        localHandlerInvoker,
+        strictDynamicRoutes: [strict],
+        prerenderedPaths: new Set(["/get-static-paths/p1"]),
+        buildIdForData: "test123",
+      });
+
+      const res = mockRes();
+      await dispatcher.dispatch(
+        mockReq("/get-static-paths/hello/world"),
+        res as unknown as ServerResponse,
+        {
+          kind: "route",
+          pool: "ssr",
+          matchedPathname: "/[[...optionalName]]",
+          routeMatches: { nxtPoptionalName: "get-static-paths/hello/world" },
+          resolvedHeaders: undefined,
+        },
+      );
+      expect(res._status).not.toBe(404);
+      expect(localHandlerInvoker).toHaveBeenCalledOnce();
+
+      // The strict route itself still 404s a path it never generated.
+      const strictRes = mockRes();
+      await dispatcher.dispatch(
+        mockReq("/get-static-paths/hello/world"),
+        strictRes as unknown as ServerResponse,
+        {
+          kind: "route",
+          pool: "ssr",
+          matchedPathname: strict.template,
+          routeMatches: { nxtPslug: "hello/world" },
+          resolvedHeaders: undefined,
+        },
+      );
+      expect(strictRes._status).toBe(404);
+      expect(localHandlerInvoker).toHaveBeenCalledOnce();
+    });
+
+    // G1 x G2 merge: G2's H1 added a second any-match path (the prerender manifest NAMES the
+    // handler, but no group is keyed by that spelling). G1's "only while routing selected this
+    // strict route" predicate must apply there too, not only when no groups exist at all.
+    it("keeps G1's route-selection check inside the named-but-ungrouped any-match fallback", async () => {
+      const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
+      const strict = {
+        template: "/get-static-paths/[[...slug]]",
+        pageRegex: /^\/get-static-paths(?:\/(.+?))?(?:\/)?$/,
+      };
+      const dispatcher = createDispatcher({
+        handlerLoader: {
+          load: vi.fn().mockResolvedValue(vi.fn()),
+          has: vi.fn((p: string) => p === "/[[...optionalName]]" || p === strict.template),
+          get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+        } as any,
+        poolName: "ssr",
+        buildId: "test123",
+        staticAssets: [],
+        localHandlerInvoker,
+        strictDynamicRoutes: [strict],
+        prerenderDynamicRoutes: [
+          { sourceRoute: strict.template, pageRegex: strict.pageRegex, strict: true },
+          // The root catch-all is named by the manifest (as an entry's own key) but grouped under
+          // another spelling, so strictDynamicMiss takes the any-match fallback for it.
+          {
+            sourceRoute: "/[[...optionalName]]-shell",
+            template: "/[[...optionalName]]",
+            pageRegex: /^(?:\/(.+?))?(?:\/)?$/,
+            strict: false,
+          },
+        ],
+        prerenderedPaths: new Set(["/get-static-paths/p1"]),
+        buildIdForData: "test123",
+      });
+      const res = mockRes();
+      await dispatcher.dispatch(
+        mockReq("/get-static-paths/hello/world"),
+        res as unknown as ServerResponse,
+        {
+          kind: "route",
+          pool: "ssr",
+          matchedPathname: "/[[...optionalName]]",
+          routeMatches: { nxtPoptionalName: "get-static-paths/hello/world" },
+          resolvedHeaders: undefined,
+        },
+      );
       expect(res._status).not.toBe(404);
       expect(localHandlerInvoker).toHaveBeenCalledOnce();
     });
@@ -3592,21 +4759,28 @@ describe("createDispatcher", () => {
       }
     });
 
-    // L2: middlewareRedirectLocation consumes client-supplied x-forwarded-host/-proto.
-    // Only well-formed values may influence the relative-vs-absolute Location decision.
+    // L2: middlewareRedirectLocation reads the shared public-authority derivation.
+    // Client-supplied x-forwarded-host is ignored on the fail-safe path and honored only when
+    // proof-verified or explicitly opted in (trustForwardedHost: true); malformed values always
+    // fall back to Host.
     describe("middleware redirect Location with forwarded headers (L2)", () => {
-      function makeRedirectDispatcher() {
+      function makeRedirectDispatcher(trustForwardedHost?: boolean) {
         return createDispatcher({
           handlerLoader: { load: vi.fn(), has: vi.fn(), get: vi.fn() } as any,
           poolName: "ssr",
           buildId: "test123",
           staticAssets: [],
+          ...(trustForwardedHost !== undefined ? { trustForwardedHost } : {}),
         });
       }
 
-      async function dispatchRedirect(headers: Record<string, string>, target: string) {
+      async function dispatchRedirect(
+        headers: Record<string, string>,
+        target: string,
+        trustForwardedHost?: boolean,
+      ) {
         const res = mockRes();
-        await makeRedirectDispatcher().dispatch(
+        await makeRedirectDispatcher(trustForwardedHost).dispatch(
           mockReq("/old", headers),
           res as unknown as ServerResponse,
           {
@@ -3619,20 +4793,32 @@ describe("createDispatcher", () => {
         return res;
       }
 
-      it("honors a well-formed x-forwarded-host and x-forwarded-proto", async () => {
+      it("ignores an untrusted client x-forwarded-host on the default fail-safe path", async () => {
         const res = await dispatchRedirect(
           { "x-forwarded-host": "app.example.com:8443", "x-forwarded-proto": "https" },
           "https://app.example.com:8443/target",
         );
         expect(res._status).toBe(307);
-        // Same origin as the forwarded host → relative Location.
+        // Host is localhost, not the untrusted x-forwarded-host -> target stays absolute.
+        expect(res._headers["location"]).toBe("https://app.example.com:8443/target");
+      });
+
+      it("honors a well-formed x-forwarded-host and x-forwarded-proto when trustForwardedHost is opted in", async () => {
+        const res = await dispatchRedirect(
+          { "x-forwarded-host": "app.example.com:8443", "x-forwarded-proto": "https" },
+          "https://app.example.com:8443/target",
+          true,
+        );
+        expect(res._status).toBe(307);
+        // Same origin as the opted-in forwarded host → relative Location.
         expect(res._headers["location"]).toBe("/target");
       });
 
-      it("RED TEAM: ignores a malformed x-forwarded-host and falls back to Host", async () => {
+      it("RED TEAM: ignores a malformed x-forwarded-host and falls back to Host even when opted in", async () => {
         const res = await dispatchRedirect(
           { "x-forwarded-host": "http://evil.example/" },
           "http://localhost/target",
+          true,
         );
         expect(res._status).toBe(307);
         // The malformed value must not win — Host (localhost) decides → relative.
@@ -3648,14 +4834,15 @@ describe("createDispatcher", () => {
         expect(res._headers["location"]).toBe("/target");
       });
 
-      it("RED TEAM: an out-of-range forwarded port never throws into a 500", async () => {
+      it("RED TEAM: an out-of-range forwarded port falls back to Host and never throws into a 500", async () => {
         const res = await dispatchRedirect(
           { "x-forwarded-host": "localhost:99999" },
           "http://localhost/target",
+          true,
         );
         expect(res._status).toBe(307);
-        // URL construction fails defensively → absolute target, still a valid Location.
-        expect(res._headers["location"]).toBe("http://localhost/target");
+        // Out-of-range port is rejected by the shared validator → falls back to Host (localhost).
+        expect(res._headers["location"]).toBe("/target");
       });
     });
 
@@ -3744,4 +4931,70 @@ describe("getContentType", () => {
       expect(getContentType(p)).toBe(expected);
     });
   }
+});
+
+describe("strictRouteTemplate", () => {
+  it("reduces document, data and flight handler pathnames to the route key", () => {
+    expect(strictRouteTemplate("/blog/[slug]", "", "b1", [])).toBe("/blog/[slug]");
+    expect(strictRouteTemplate("/docs/blog/[slug]", "/docs", "b1", [])).toBe("/blog/[slug]");
+    expect(strictRouteTemplate("/_next/data/b1/blog/[slug].json", "", "b1", [])).toBe(
+      "/blog/[slug]",
+    );
+    expect(strictRouteTemplate("/_next/data/b1/index.json", "", "b1", [])).toBe("/");
+    expect(strictRouteTemplate("/blog/[slug].rsc", "", "b1", [])).toBe("/blog/[slug]");
+    expect(strictRouteTemplate("/blog/[slug].segments/_tree.segment.rsc", "", "b1", [])).toBe(
+      "/blog/[slug]",
+    );
+    expect(strictRouteTemplate("/en/blog/[slug]", "", "b1", ["en", "nl"])).toBe("/blog/[slug]");
+  });
+});
+
+// Next 16.5 e2e app-dir/not-found/conflict-route "with edge runtime": a root layout exporting
+// `runtime = "edge"` compiles `/_not-found` into the edge sandbox. The Node loader cannot import
+// that chunk, so an unmatched URL used to fall through to a bare text 404.
+describe("edge-runtime not-found", () => {
+  it("renders an edge /_not-found through the edge runner with a 404", async () => {
+    const edgeRouteRunner = vi.fn().mockResolvedValue({
+      response: new Response("<h1>This Is The Not Found Page</h1>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      }),
+      waitUntil: Promise.resolve(),
+    });
+    const load = vi.fn();
+    const dispatcher = createDispatcher({
+      handlerLoader: {
+        load,
+        has: vi.fn((p: string) => p === "/_not-found"),
+        get: vi.fn().mockReturnValue({
+          runtime: "edge",
+          type: "APP_PAGE",
+          filePath: ".next/server/edge/chunks/not-found.js",
+        }),
+      } as any,
+      poolName: "ssr",
+      buildId: "test123",
+      staticAssets: [],
+      edgeRouteRunner,
+    });
+    const req = mockReq("/random-content");
+    req.method = "POST";
+    const res = mockRes();
+
+    await dispatcher.dispatch(req, res as unknown as ServerResponse, { kind: "not-found" });
+
+    expect(load).not.toHaveBeenCalled();
+    expect(edgeRouteRunner).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "/_not-found",
+        request: expect.objectContaining({
+          url: "http://localhost/random-content",
+          method: "GET",
+          page: { name: "/_not-found" },
+        }),
+      }),
+    );
+    expect(res._status).toBe(404);
+    expect(res._body).toContain("This Is The Not Found Page");
+  });
 });
