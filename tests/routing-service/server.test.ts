@@ -41,13 +41,74 @@ async function* once<T>(value: T): AsyncGenerator<T> {
   yield value;
 }
 
-function makeRequestHeadersCallout(path: string): ProcessingRequest {
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+function makeRequestHeadersCallout(
+  reqPath: string,
+  extraHeaders: Array<{ key: string; value: string }> = [],
+): ProcessingRequest {
   return create(ProcessingRequestSchema, {
     request: {
       case: "requestHeaders",
-      value: { headers: { headers: [{ key: ":path", rawValue: enc.encode(path) }] } },
+      value: {
+        headers: {
+          headers: [
+            { key: ":path", rawValue: enc.encode(reqPath) },
+            ...extraHeaders.map(({ key, value }) => ({ key, rawValue: enc.encode(value) })),
+          ],
+        },
+      },
     },
   });
+}
+
+function encodeGrpcFrame(req: ProcessingRequest): Buffer {
+  const payload = Buffer.from(toBinary(ProcessingRequestSchema, req));
+  const frame = Buffer.alloc(5 + payload.length);
+  frame.writeUInt32BE(payload.length, 1);
+  payload.copy(frame, 5);
+  return frame;
+}
+
+function sendExtProcCallout(
+  client: http2.ClientHttp2Session,
+  frame: Buffer,
+): Promise<ProcessingResponse> {
+  const call = client.request({
+    ":method": "POST",
+    ":path": "/envoy.service.ext_proc.v3.ExternalProcessor/Process",
+    "content-type": "application/grpc",
+    te: "trailers",
+  });
+  const chunks: Buffer[] = [];
+  call.on("data", (chunk: Buffer) => chunks.push(chunk));
+  const done = new Promise<ProcessingResponse>((resolve, reject) => {
+    call.once("error", reject);
+    call.once("end", () => {
+      const body = Buffer.concat(chunks);
+      resolve(fromBinary(ProcessingResponseSchema, body.subarray(5, 5 + body.readUInt32BE(1))));
+    });
+  });
+  call.end(frame);
+  return done;
+}
+
+function expectUntrustedHandoff(res: ProcessingResponse | undefined): void {
+  expect(res?.response.case).toBe("requestHeaders");
+  if (res?.response.case !== "requestHeaders") throw new Error("wrong case");
+  const common = res.response.value.response!;
+  expect(common.status).toBe(CommonResponse_ResponseStatus.CONTINUE);
+  expect(common.clearRouteCache).toBe(true);
+  expect(common.headerMutation?.setHeaders ?? []).toEqual([]);
+  expect([...(common.headerMutation?.removeHeaders ?? [])].sort()).toEqual(
+    [...EDGE_STRIPPED_REQUEST_HEADERS].sort(),
+  );
 }
 
 async function collect(gen: AsyncGenerator<ProcessingResponse>): Promise<ProcessingResponse[]> {
@@ -55,6 +116,40 @@ async function collect(gen: AsyncGenerator<ProcessingResponse>): Promise<Process
   for await (const r of gen) out.push(r);
   return out;
 }
+
+function nonLoopbackProbeTargets(): Array<{ host: string; localAddress: string }> {
+  const preferred: Array<{ host: string; localAddress: string }> = [];
+  const secondary: Array<{ host: string; localAddress: string }> = [];
+  for (const entries of Object.values(os.networkInterfaces())) {
+    for (const entry of entries ?? []) {
+      if (entry.family !== "IPv4" || entry.internal) continue;
+      const target = { host: entry.address, localAddress: entry.address };
+      if (entry.address.startsWith("169.254.") || entry.netmask === "255.255.255.255") {
+        secondary.push(target);
+      } else {
+        preferred.push(target);
+      }
+    }
+  }
+  // Fall back to 127.0.0.2 (non-127.0.0.1 loopback) for isolated Linux containers without a NIC.
+  return [...preferred, ...secondary, { host: "127.0.0.1", localAddress: "127.0.0.2" }];
+}
+
+const POOL_WEB_CONTINUE: PlainProcessingResponse = {
+  requestHeaders: {
+    response: {
+      headerMutation: {
+        setHeaders: [
+          {
+            header: { key: "x-upstream-pool", value: "web" },
+            appendAction: "OVERWRITE_IF_EXISTS_OR_ADD",
+          },
+        ],
+      },
+      status: "CONTINUE",
+    },
+  },
+};
 
 describe("createRoutingServer", () => {
   let server: ReturnType<typeof createRoutingServer> | null = null;
@@ -83,19 +178,10 @@ describe("createRoutingServer", () => {
     } as PlainProcessingResponse);
   }
 
-  it("creates an HTTP/2 ext_proc server that can start and stop", async () => {
-    server = createRoutingServer({ handler: continueHandler(), port: 0 });
-    const address = await server.start();
-    expect(address.port).toBeGreaterThan(0);
-    await server.stop();
-    server = null;
-  });
-
   it("honors an explicit loopback bind for local emulation", async () => {
     server = createRoutingServer({ handler: continueHandler(), port: 0, host: "127.0.0.1" });
     await server.start();
-    const address = server.server.address();
-    expect(address).toMatchObject({ address: "127.0.0.1" });
+    expect(server.server.address()).toMatchObject({ address: "127.0.0.1" });
   });
 
   it("keeps accepting callouts during the readiness propagation window", async () => {
@@ -163,43 +249,25 @@ describe("createRoutingServer", () => {
   });
 
   it("tells the caller to reconnect while allowing an in-flight middleware verdict to finish", async () => {
-    let entered!: () => void;
-    let finish!: () => void;
-    const started = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-    const pending = new Promise<void>((resolve) => {
-      finish = resolve;
-    });
+    const started = deferred();
+    const pending = deferred();
     server = createRoutingServer({
       port: 0,
       host: "127.0.0.1",
       failOpen: false,
       handler: async () => {
-        entered();
-        await pending;
+        started.resolve();
+        await pending.promise;
         return { immediateResponse: { status: { code: 403 }, body: "denied during drain" } };
       },
     });
     const { port } = await server.start();
     const client = http2.connect(`http://127.0.0.1:${port}`);
-    const call = client.request({
-      ":method": "POST",
-      ":path": "/envoy.service.ext_proc.v3.ExternalProcessor/Process",
-      "content-type": "application/grpc",
-      te: "trailers",
-    });
-    const payload = Buffer.from(
-      toBinary(ProcessingRequestSchema, makeRequestHeadersCallout("/protected")),
+    const verdictPromise = sendExtProcCallout(
+      client,
+      encodeGrpcFrame(makeRequestHeadersCallout("/protected")),
     );
-    const frame = Buffer.alloc(5 + payload.length);
-    frame.writeUInt32BE(payload.length, 1);
-    payload.copy(frame, 5);
-    const chunks: Buffer[] = [];
-    call.on("data", (chunk) => chunks.push(chunk));
-    const ended = eventOnce(call, "end");
-    call.end(frame);
-    await started;
+    await started.promise;
     const goaway = eventOnce(client, "goaway");
     const stopped = server.stop();
     try {
@@ -209,19 +277,14 @@ describe("createRoutingServer", () => {
           new Promise((resolve) => setTimeout(() => resolve("no drain notice"), 200)),
         ]),
       ).resolves.toBe("draining");
-      finish();
-      await ended;
-      const body = Buffer.concat(chunks);
-      const verdict = fromBinary(
-        ProcessingResponseSchema,
-        body.subarray(5, 5 + body.readUInt32BE(1)),
-      );
+      pending.resolve();
+      const verdict = await verdictPromise;
       expect(verdict.response.case).toBe("immediateResponse");
       if (verdict.response.case === "immediateResponse")
         expect(verdict.response.value.status?.code).toBe(403);
       await stopped;
     } finally {
-      finish();
+      pending.resolve();
       client.destroy();
       await stopped;
       server = null;
@@ -231,14 +294,14 @@ describe("createRoutingServer", () => {
   it("keeps the plaintext h2c path working for emulate (no TLS env)", async () => {
     server = createRoutingServer({ handler: continueHandler(), port: 0 });
     const { port } = await server.start();
+    expect(port).toBeGreaterThan(0);
 
-    // An h2 client connects to the plaintext server — the local/emulate path is unchanged.
     const session = http2.connect(`http://127.0.0.1:${port}`);
-    await new Promise<void>((resolve, reject) => {
-      session.once("connect", () => resolve());
-      session.once("error", reject);
-    });
-    session.close();
+    try {
+      await eventOnce(session, "connect");
+    } finally {
+      session.close();
+    }
   });
 
   // H1b: the TLS ext_proc data path is HTTP/2-only (allowHTTP1: false). Health checks run
@@ -286,10 +349,7 @@ describe("createRoutingServer", () => {
 
     // HTTP/2 over TLS works — this is the GCP ext_proc data path.
     const session = http2.connect(`https://127.0.0.1:${port}`, { rejectUnauthorized: false });
-    await new Promise<void>((resolve, reject) => {
-      session.once("connect", () => resolve());
-      session.once("error", reject);
-    });
+    await eventOnce(session, "connect");
     session.destroy();
 
     // An HTTP/1.1 client is rejected at the ALPN layer (allowHTTP1: false) and never
@@ -330,14 +390,8 @@ describe("createRoutingServer", () => {
     const concurrency = 150;
     let inFlight = 0;
     let maxObservedStreams = 0;
-    let releaseAll!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      releaseAll = resolve;
-    });
-    let allEntered!: () => void;
-    const enteredPromise = new Promise<void>((resolve) => {
-      allEntered = resolve;
-    });
+    const gate = deferred();
+    const entered = deferred();
 
     server = createRoutingServer({
       port: 0,
@@ -348,23 +402,9 @@ describe("createRoutingServer", () => {
         if (server && server.activeStreams > maxObservedStreams) {
           maxObservedStreams = server.activeStreams;
         }
-        if (inFlight === concurrency) allEntered();
-        await gate;
-        return {
-          requestHeaders: {
-            response: {
-              headerMutation: {
-                setHeaders: [
-                  {
-                    header: { key: "x-upstream-pool", value: "web" },
-                    appendAction: "OVERWRITE_IF_EXISTS_OR_ADD",
-                  },
-                ],
-              },
-              status: "CONTINUE",
-            },
-          },
-        };
+        if (inFlight === concurrency) entered.resolve();
+        await gate.promise;
+        return POOL_WEB_CONTINUE;
       },
     });
     const { port } = await server.start();
@@ -373,38 +413,12 @@ describe("createRoutingServer", () => {
     });
     try {
       await eventOnce(client, "connect");
-      const payload = Buffer.from(
-        toBinary(ProcessingRequestSchema, makeRequestHeadersCallout("/burst")),
-      );
-      const frame = Buffer.alloc(5 + payload.length);
-      frame.writeUInt32BE(payload.length, 1);
-      payload.copy(frame, 5);
+      const frame = encodeGrpcFrame(makeRequestHeadersCallout("/burst"));
+      const results = Array.from({ length: concurrency }, () => sendExtProcCallout(client, frame));
 
-      const results = Array.from({ length: concurrency }, () => {
-        const call = client.request({
-          ":method": "POST",
-          ":path": "/envoy.service.ext_proc.v3.ExternalProcessor/Process",
-          "content-type": "application/grpc",
-          te: "trailers",
-        });
-        const chunks: Buffer[] = [];
-        call.on("data", (chunk: Buffer) => chunks.push(chunk));
-        const done = new Promise<ProcessingResponse>((resolve, reject) => {
-          call.once("error", reject);
-          call.once("end", () => {
-            const body = Buffer.concat(chunks);
-            resolve(
-              fromBinary(ProcessingResponseSchema, body.subarray(5, 5 + body.readUInt32BE(1))),
-            );
-          });
-        });
-        call.end(frame);
-        return done;
-      });
-
-      await enteredPromise;
+      await entered.promise;
       expect(maxObservedStreams).toBe(concurrency);
-      releaseAll();
+      gate.resolve();
 
       const responses = await Promise.all(results);
       expect(responses).toHaveLength(concurrency);
@@ -416,7 +430,7 @@ describe("createRoutingServer", () => {
       await new Promise((r) => setTimeout(r, 25));
       expect(server.activeStreams).toBe(0);
     } finally {
-      releaseAll();
+      gate.resolve();
       client.destroy();
     }
   });
@@ -431,15 +445,9 @@ describe("createRoutingServer", () => {
 
     const excess = 1100;
     const total = ROUTING_HTTP2_MAX_CONCURRENT_STREAMS + excess;
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const gate = deferred();
+    const accepted = deferred();
     let entered = 0;
-    let allAccepted!: () => void;
-    const acceptedPromise = new Promise<void>((resolve) => {
-      allAccepted = resolve;
-    });
 
     server = createRoutingServer({
       port: 0,
@@ -449,8 +457,8 @@ describe("createRoutingServer", () => {
       maxInFlightRequests: 0,
       handler: async () => {
         entered += 1;
-        if (entered === ROUTING_HTTP2_MAX_CONCURRENT_STREAMS) allAccepted();
-        await gate;
+        if (entered === ROUTING_HTTP2_MAX_CONCURRENT_STREAMS) accepted.resolve();
+        await gate.promise;
         return {
           requestHeaders: { response: { headerMutation: { setHeaders: [] }, status: "CONTINUE" } },
         };
@@ -467,13 +475,7 @@ describe("createRoutingServer", () => {
     });
     client.on("error", () => {});
 
-    const payload = Buffer.from(
-      toBinary(ProcessingRequestSchema, makeRequestHeadersCallout("/h1-burst")),
-    );
-    const frame = Buffer.alloc(5 + payload.length);
-    frame.writeUInt32BE(payload.length, 1);
-    payload.copy(frame, 5);
-
+    const frame = encodeGrpcFrame(makeRequestHeadersCallout("/h1-burst"));
     try {
       let ok = 0;
       const rstCodes = new Map<number, number>();
@@ -500,8 +502,8 @@ describe("createRoutingServer", () => {
         return done;
       });
 
-      await acceptedPromise;
-      release();
+      await accepted.promise;
+      gate.resolve();
       await Promise.all(donePromises);
 
       expect(goawayCode).toBeNull();
@@ -509,7 +511,7 @@ describe("createRoutingServer", () => {
       expect(rstCodes.get(http2.constants.NGHTTP2_REFUSED_STREAM)).toBe(excess);
       expect(rstCodes.size).toBe(1);
     } finally {
-      release();
+      gate.resolve();
       client.destroy();
     }
   }, 15_000);
@@ -520,35 +522,15 @@ describe("createRoutingServer", () => {
   it("enforces the pod-wide in-flight cap across multiple HTTP/2 sessions with untrusted pool hand-off (H2)", async () => {
     expect(ROUTING_MAX_IN_FLIGHT_REQUESTS).toBe(1024);
 
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const gate = deferred();
+    const parked = deferred();
     let entered = 0;
-    let twoParked!: () => void;
-    const parkedPromise = new Promise<void>((resolve) => {
-      twoParked = resolve;
-    });
 
     const handler = vi.fn(async () => {
       entered += 1;
-      if (entered === 2) twoParked();
-      await gate;
-      return {
-        requestHeaders: {
-          response: {
-            headerMutation: {
-              setHeaders: [
-                {
-                  header: { key: "x-upstream-pool", value: "web" },
-                  appendAction: "OVERWRITE_IF_EXISTS_OR_ADD" as const,
-                },
-              ],
-            },
-            status: "CONTINUE" as const,
-          },
-        },
-      };
+      if (entered === 2) parked.resolve();
+      await gate.promise;
+      return POOL_WEB_CONTINUE;
     });
 
     server = createRoutingServer({
@@ -559,33 +541,7 @@ describe("createRoutingServer", () => {
       handler,
     });
     const { port } = await server.start();
-
-    const payload = Buffer.from(
-      toBinary(ProcessingRequestSchema, makeRequestHeadersCallout("/h2-cap")),
-    );
-    const frame = Buffer.alloc(5 + payload.length);
-    frame.writeUInt32BE(payload.length, 1);
-    payload.copy(frame, 5);
-
-    const sendCallout = (client: http2.ClientHttp2Session) => {
-      const call = client.request({
-        ":method": "POST",
-        ":path": "/envoy.service.ext_proc.v3.ExternalProcessor/Process",
-        "content-type": "application/grpc",
-        te: "trailers",
-      });
-      const chunks: Buffer[] = [];
-      call.on("data", (chunk: Buffer) => chunks.push(chunk));
-      const done = new Promise<ProcessingResponse>((resolve, reject) => {
-        call.once("error", reject);
-        call.once("end", () => {
-          const body = Buffer.concat(chunks);
-          resolve(fromBinary(ProcessingResponseSchema, body.subarray(5, 5 + body.readUInt32BE(1))));
-        });
-      });
-      call.end(frame);
-      return done;
-    };
+    const frame = encodeGrpcFrame(makeRequestHeadersCallout("/h2-cap"));
 
     const client1 = http2.connect(`http://127.0.0.1:${port}`);
     const client2 = http2.connect(`http://127.0.0.1:${port}`);
@@ -599,34 +555,25 @@ describe("createRoutingServer", () => {
       ]);
 
       // Park 1 request on session 1 and 1 request on session 2 → pod-wide cap (2) is full.
-      const parked1 = sendCallout(client1);
-      const parked2 = sendCallout(client2);
-      await parkedPromise;
+      const parked1 = sendExtProcCallout(client1, frame);
+      const parked2 = sendExtProcCallout(client2, frame);
+      await parked.promise;
 
       // A 3rd request on a 3rd session MUST be handed off untrusted immediately (not 500).
-      const overflow = await sendCallout(client3);
-      expect(overflow.response.case).toBe("requestHeaders");
-      if (overflow.response.case !== "requestHeaders") throw new Error("wrong case");
-      const common = overflow.response.value.response!;
-      expect(common.status).toBe(CommonResponse_ResponseStatus.CONTINUE);
-      expect(common.clearRouteCache).toBe(true);
-      expect(common.headerMutation?.setHeaders ?? []).toEqual([]);
-      expect([...(common.headerMutation?.removeHeaders ?? [])].sort()).toEqual(
-        [...EDGE_STRIPPED_REQUEST_HEADERS].sort(),
-      );
+      expectUntrustedHandoff(await sendExtProcCallout(client3, frame));
       expect(handler).toHaveBeenCalledTimes(2);
 
       // Release the parked requests — both finish normally and free slots for the next request.
-      release();
+      gate.resolve();
       const [res1, res2] = await Promise.all([parked1, parked2]);
       expect(res1.response.case).toBe("requestHeaders");
       expect(res2.response.case).toBe("requestHeaders");
 
-      const afterDrain = await sendCallout(client3);
+      const afterDrain = await sendExtProcCallout(client3, frame);
       expect(afterDrain.response.case).toBe("requestHeaders");
       expect(handler).toHaveBeenCalledTimes(3);
     } finally {
-      release();
+      gate.resolve();
       warnSpy.mockRestore();
       client1.destroy();
       client2.destroy();
@@ -641,15 +588,15 @@ describe("routing readiness withdrawal", () => {
     const health = await startHealthServer(
       0,
       () => ready,
-      "127.0.0.1",
+      "0.0.0.0",
       () => {
         ready = false;
       },
     );
-    const probe = (path: string, method = "GET", localAddress = "127.0.0.1") =>
+    const probe = (reqPath: string, method = "GET", host = "127.0.0.1", localAddress = host) =>
       new Promise<number>((resolve, reject) => {
         const req = httpRequest(
-          { host: "127.0.0.1", port: health.port, path, method, localAddress, agent: false },
+          { host, port: health.port, path: reqPath, method, localAddress, agent: false },
           (res) => {
             res.resume();
             res.on("end", () => resolve(res.statusCode!));
@@ -658,9 +605,31 @@ describe("routing readiness withdrawal", () => {
         req.on("error", reject);
         req.end();
       });
+    const probeNonLoopbackDrain = async (): Promise<number> => {
+      let lastErr: unknown;
+      for (const { host, localAddress } of nonLoopbackProbeTargets()) {
+        try {
+          return await probe("/drain", "POST", host, localAddress);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (
+            code === "EADDRNOTAVAIL" ||
+            code === "ENETUNREACH" ||
+            code === "EHOSTUNREACH" ||
+            code === "EACCES" ||
+            code === "EPERM"
+          ) {
+            lastErr = err;
+            continue;
+          }
+          throw err;
+        }
+      }
+      throw lastErr ?? new Error("no reachable non-loopback IPv4 address for drain guard check");
+    };
     try {
       expect(await probe("/readyz")).toBe(200);
-      expect(await probe("/drain", "POST", "127.0.0.2")).toBe(403);
+      expect(await probeNonLoopbackDrain()).toBe(403);
       expect(await probe("/readyz")).toBe(200);
       expect(await probe("/drain", "POST")).toBe(200);
       expect(await probe("/readyz")).toBe(503);
@@ -783,41 +752,47 @@ describe("createProcessHandler fail behavior (Fix D)", () => {
     // handler must NOT be invoked for any of them.
     const handler = vi.fn();
     const proc = createProcessHandler(handler, true);
+    const cases: Array<{ req: ProcessingRequest; expectedCase: string; hasStatus: boolean }> = [
+      {
+        req: create(ProcessingRequestSchema, {
+          request: { case: "requestBody", value: { body: enc.encode("x") } },
+        }),
+        expectedCase: "requestBody",
+        hasStatus: true,
+      },
+      {
+        req: create(ProcessingRequestSchema, {
+          request: { case: "responseHeaders", value: { headers: { headers: [] } } },
+        }),
+        expectedCase: "responseHeaders",
+        hasStatus: true,
+      },
+      {
+        req: create(ProcessingRequestSchema, {
+          request: { case: "responseBody", value: { body: enc.encode("y") } },
+        }),
+        expectedCase: "responseBody",
+        hasStatus: true,
+      },
+      {
+        req: create(ProcessingRequestSchema, { request: { case: "requestTrailers", value: {} } }),
+        expectedCase: "requestTrailers",
+        hasStatus: false,
+      },
+      {
+        req: create(ProcessingRequestSchema, { request: { case: "responseTrailers", value: {} } }),
+        expectedCase: "responseTrailers",
+        hasStatus: false,
+      },
+    ];
 
-    const requestBodyCallout = create(ProcessingRequestSchema, {
-      request: { case: "requestBody", value: { body: enc.encode("x") } },
-    });
-    const [bodyRes] = await collect(proc(once(requestBodyCallout)));
-    expect(bodyRes!.response.case).toBe("requestBody");
-    if (bodyRes!.response.case !== "requestBody") throw new Error("wrong case");
-    expect(bodyRes!.response.value.response!.status).toBe(CommonResponse_ResponseStatus.CONTINUE);
-
-    const responseHeadersCallout = create(ProcessingRequestSchema, {
-      request: { case: "responseHeaders", value: { headers: { headers: [] } } },
-    });
-    const [rhRes] = await collect(proc(once(responseHeadersCallout)));
-    expect(rhRes!.response.case).toBe("responseHeaders");
-    if (rhRes!.response.case !== "responseHeaders") throw new Error("wrong case");
-    expect(rhRes!.response.value.response!.status).toBe(CommonResponse_ResponseStatus.CONTINUE);
-
-    const responseBodyCallout = create(ProcessingRequestSchema, {
-      request: { case: "responseBody", value: { body: enc.encode("y") } },
-    });
-    const [rbRes] = await collect(proc(once(responseBodyCallout)));
-    expect(rbRes!.response.case).toBe("responseBody");
-
-    const requestTrailersCallout = create(ProcessingRequestSchema, {
-      request: { case: "requestTrailers", value: {} },
-    });
-    const [rtRes] = await collect(proc(once(requestTrailersCallout)));
-    expect(rtRes!.response.case).toBe("requestTrailers");
-
-    const responseTrailersCallout = create(ProcessingRequestSchema, {
-      request: { case: "responseTrailers", value: {} },
-    });
-    const [resTrRes] = await collect(proc(once(responseTrailersCallout)));
-    expect(resTrRes!.response.case).toBe("responseTrailers");
-
+    for (const { req, expectedCase, hasStatus } of cases) {
+      const [res] = await collect(proc(once(req)));
+      expect(res!.response.case).toBe(expectedCase);
+      if (hasStatus && "response" in res!.response.value!) {
+        expect(res!.response.value.response!.status).toBe(CommonResponse_ResponseStatus.CONTINUE);
+      }
+    }
     expect(handler).not.toHaveBeenCalled();
   });
 
@@ -843,21 +818,7 @@ describe("createProcessHandler fail behavior (Fix D)", () => {
             };
           });
         }
-        return {
-          requestHeaders: {
-            response: {
-              headerMutation: {
-                setHeaders: [
-                  {
-                    header: { key: "x-upstream-pool", value: "web" },
-                    appendAction: "OVERWRITE_IF_EXISTS_OR_ADD" as const,
-                  },
-                ],
-              },
-              status: "CONTINUE" as const,
-            },
-          },
-        };
+        return POOL_WEB_CONTINUE;
       });
       const proc = createProcessHandler(handler, false, 15, 1);
 
@@ -872,12 +833,7 @@ describe("createProcessHandler fail behavior (Fix D)", () => {
       // 3. While the timed-out handler is still pending, new arrivals MUST shed untrusted
       //    rather than invoking another handler.
       const [shedRes] = await collect(proc(once(makeRequestHeadersCallout("/while-stalled"))));
-      expect(shedRes!.response.case).toBe("requestHeaders");
-      if (shedRes!.response.case !== "requestHeaders") throw new Error("wrong case");
-      expect(shedRes!.response.value.response!.headerMutation!.setHeaders).toEqual([]);
-      expect([...shedRes!.response.value.response!.headerMutation!.removeHeaders].sort()).toEqual(
-        [...EDGE_STRIPPED_REQUEST_HEADERS].sort(),
-      );
+      expectUntrustedHandoff(shedRes);
       expect(handler).toHaveBeenCalledTimes(2);
 
       // 4. Once the stalled handler finally settles (even with a late rejection!), the slot is
@@ -962,23 +918,12 @@ describe("createProcessHandler fail behavior (Fix D)", () => {
       const timeoutMs = 20;
       const handler = createRequestHandler(manifest, mw, { timeoutMs });
       const proc = createProcessHandler(handler, false, timeoutMs, cap);
-
       const makeReq = (i: number) =>
-        create(ProcessingRequestSchema, {
-          request: {
-            case: "requestHeaders",
-            value: {
-              headers: {
-                headers: [
-                  { key: ":path", rawValue: enc.encode(`/about?i=${i}`) },
-                  { key: ":method", rawValue: enc.encode("GET") },
-                  { key: ":authority", rawValue: enc.encode("example.com") },
-                  { key: ":scheme", rawValue: enc.encode("https") },
-                ],
-              },
-            },
-          },
-        });
+        makeRequestHeadersCallout(`/about?i=${i}`, [
+          { key: ":method", value: "GET" },
+          { key: ":authority", value: "example.com" },
+          { key: ":scheme", value: "https" },
+        ]);
 
       // Wave 1 (4 requests): fills the cap and times out (500 fail-closed), keeping all 4 live.
       const wave1 = await Promise.all(
@@ -996,17 +941,7 @@ describe("createProcessHandler fail behavior (Fix D)", () => {
       const wave23 = await Promise.all(
         Array.from({ length: cap * 2 }, (_, i) => collect(proc(once(makeReq(cap + i))))),
       );
-      for (const [res] of wave23) {
-        expect(res!.response.case).toBe("requestHeaders");
-        if (res!.response.case !== "requestHeaders") throw new Error("wrong case");
-        const common = res!.response.value.response!;
-        expect(common.status).toBe(CommonResponse_ResponseStatus.CONTINUE);
-        expect(common.clearRouteCache).toBe(true);
-        expect(common.headerMutation?.setHeaders ?? []).toEqual([]);
-        expect([...(common.headerMutation?.removeHeaders ?? [])].sort()).toEqual(
-          [...EDGE_STRIPPED_REQUEST_HEADERS].sort(),
-        );
-      }
+      for (const [res] of wave23) expectUntrustedHandoff(res);
       expect(peakLiveMiddleware).toBe(cap);
       expect(totalInvocations).toBe(cap);
 
