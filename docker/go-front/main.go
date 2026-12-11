@@ -44,6 +44,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -738,6 +739,63 @@ func declaresNoStore(cacheControls []string) bool {
 	return false
 }
 
+var (
+	cacheControlToken      = regexp.MustCompile("^[!#$%&'*+\\-.^`|~0-9A-Za-z]+$")
+	cacheControlQuoted     = regexp.MustCompile(`^"((?:[^"\\]|\\.)*)"$`)
+	cacheControlQuotedPair = regexp.MustCompile(`\\([\t !-~\x{0080}-\x{00ff}])`)
+	positiveCacheSeconds   = regexp.MustCompile(`^0*[1-9][0-9]*$`)
+)
+
+// cacheTagEligible mirrors src/cdn-tags.ts and src/cache-control.ts. Quoted field lists
+// can contain commas or directive names, which must not be interpreted on their own.
+func cacheTagEligible(cacheControl string) bool {
+	var sharedMaxAge, hasSharedMaxAge, maxAge, stale, veto bool
+	start := 0
+	quoted, escaped := false, false
+	for i := 0; i <= len(cacheControl); i++ {
+		if i < len(cacheControl) {
+			switch {
+			case escaped:
+				escaped = false
+			case quoted && cacheControl[i] == '\\':
+				escaped = true
+			case cacheControl[i] == '"':
+				quoted = !quoted
+			}
+			if cacheControl[i] != ',' || quoted {
+				continue
+			}
+		}
+		name, value, qualified := strings.Cut(cacheControl[start:i], "=")
+		start = i + 1
+		name = strings.ToLower(strings.TrimSpace(name))
+		if !qualified {
+			switch name {
+			case "immutable", "no-store", "no-cache", "private":
+				veto = true
+			}
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if match := cacheControlQuoted.FindStringSubmatch(value); match != nil {
+			value = cacheControlQuotedPair.ReplaceAllString(match[1], "$1")
+		} else if !cacheControlToken.MatchString(value) {
+			continue
+		}
+		positive := positiveCacheSeconds.MatchString(value)
+		switch name {
+		case "s-maxage":
+			hasSharedMaxAge = true
+			sharedMaxAge = sharedMaxAge || positive
+		case "max-age":
+			maxAge = maxAge || positive
+		case "stale-while-revalidate", "stale-if-error":
+			stale = stale || positive
+		}
+	}
+	return !veto && (stale || sharedMaxAge || (!hasSharedMaxAge && maxAge))
+}
+
 // --- Supervised child Go routes process ---
 
 // childSupervisor keeps the Go routes binary running on a loopback port. It mirrors
@@ -990,6 +1048,7 @@ type frontConfig struct {
 
 type goFront struct {
 	cfg                 frontConfig
+	cdnTag              string
 	coveredHeaders      []string
 	draining            atomic.Bool
 	inFlightVerifyBytes atomic.Int64
@@ -1035,6 +1094,9 @@ func newGoFront(cfg frontConfig) *goFront {
 		cfg.ProofHeaderNames = buildProofHeaderNames(cfg.Manifest)
 	}
 	f := &goFront{cfg: cfg, coveredHeaders: proofCoveredHeaderNames(cfg.ProofHeaderNames)}
+	if cfg.Manifest != nil && cfg.Manifest.BuildID != "" {
+		f.cdnTag = fmt.Sprintf("build-%x", sha256.Sum256([]byte(cfg.Manifest.BuildID)))
+	}
 	// Only the response HEAD is bounded here, so a streaming / SSE handler is not cut off
 	// mid-body. A whole-response deadline applies only where the route asked for one.
 	transport := &http.Transport{
@@ -1045,7 +1107,7 @@ func newGoFront(cfg frontConfig) *goFront {
 	}
 	f.childProxy = &httputil.ReverseProxy{
 		Rewrite:        f.rewriteChildRequest,
-		ModifyResponse: modifyChildResponse,
+		ModifyResponse: f.modifyChildResponse,
 		Transport:      transport,
 		FlushInterval:  -1,
 		ErrorHandler:   proxyErrorHandler,
@@ -1382,7 +1444,7 @@ func (f *goFront) rewriteChildRequest(p *httputil.ProxyRequest) {
 	h.Set("X-Matched-Path", d.outputID)
 }
 
-func modifyChildResponse(resp *http.Response) error {
+func (f *goFront) modifyChildResponse(resp *http.Response) error {
 	d := resp.Request.Context().Value(dispatchKey{}).(*dispatch)
 	mergeResolvedHeaders(resp.Header, d.resolvedHeaders)
 	stripInternalResponseHeaders(resp.Header)
@@ -1395,6 +1457,8 @@ func modifyChildResponse(resp *http.Response) error {
 	if d.noCache && !declaresNoStore(resp.Header.Values("Cache-Control")) {
 		resp.Header.Set("Cache-Control", "no-cache")
 		resp.Header.Del("Cache-Tag")
+	} else if !d.noCache && f.cdnTag != "" && cacheTagEligible(strings.Join(resp.Header.Values("Cache-Control"), ",")) {
+		resp.Header.Set("Cache-Tag", f.cdnTag)
 	}
 	return nil
 }
@@ -1564,6 +1628,9 @@ func loadManifests(configDir string) (*routingManifest, *poolManifest, map[strin
 		if err := json.Unmarshal(raw, into); err != nil {
 			return nil, nil, nil, fmt.Errorf("parse %s: %w", path, err)
 		}
+	}
+	if manifest.BuildID == "" {
+		manifest.BuildID = pool.BuildID
 	}
 
 	allowed := make(map[string]string)

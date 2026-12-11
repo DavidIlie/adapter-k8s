@@ -15,6 +15,7 @@ import {
   assertSafeReplicaCount,
   assertSafeTrustForwardedHost,
   escapeHelmActions,
+  MEMORY_UNIT_MULTIPLIERS,
   parseCpuQuantityMillicores,
   parseMemoryQuantityBytes,
   renderImagePullSecrets,
@@ -206,6 +207,32 @@ export interface DeploymentResourceLiterals {
   cpuLimit?: string | false;
   memoryLimit?: string;
   ephemeralStorage?: string;
+}
+
+function renderGoMemoryLimitEnv(memoryLimitValue: string, literal: string | undefined): string {
+  const entry = "\n            - name: GOMEMLIMIT\n              value: ";
+  const mib = 1024 ** 2;
+  const limitFraction = 0.8;
+  if (literal !== undefined) {
+    const bytes = parseMemoryQuantityBytes(literal) ?? 0;
+    const limitMiB = Math.floor((bytes * limitFraction) / mib);
+    return Number.isFinite(limitMiB) && limitMiB > 0 ? `${entry}"${limitMiB}MiB"` : "";
+  }
+
+  // Use Helm's effective memory limit so values overrides also change the Go ceiling.
+  const multipliers = Object.entries(MEMORY_UNIT_MULTIPLIERS)
+    .map(([unit, bytes]) => `"${unit}" "${bytes}"`)
+    .join(" ");
+  return `
+{{- $memory := toString ${memoryLimitValue} }}
+{{- if regexMatch "^[0-9]+([.][0-9]+)?([KMGTPE]i?)?$" $memory }}
+{{- $unit := regexFind "[KMGTPE]i?$" $memory }}
+{{- $amount := float64 (trimSuffix $unit $memory) }}
+{{- $bytes := mulf $amount (float64 (get (dict ${multipliers}) $unit)) }}
+{{- $limitMiB := int64 (floor (divf (mulf $bytes ${limitFraction}) ${mib})) }}
+{{- if gt $limitMiB 0 }}${entry}{{ printf "%dMiB" $limitMiB | quote }}
+{{- end }}
+{{- end }}`;
 }
 
 export function renderDeployment({
@@ -418,10 +445,9 @@ export function renderDeployment({
 
   // N60. Literal quantities are validated here too: a `.Values`-sourced quantity is
   // already checked in values-yaml.ts, but a direct literal reaches the pod spec here.
-  const valuesRef = (field: string) =>
-    `{{ (index .Values.pools "${poolName}").resources.${field} }}`;
-  const quantity = (literal: string | undefined, field: string, valuesPath: string): string => {
-    if (literal === undefined) return valuesRef(valuesPath);
+  const valuesPath = (field: string) => `(index .Values.pools "${poolName}").resources.${field}`;
+  const quantity = (literal: string | undefined, field: string, resource: string): string => {
+    if (literal === undefined) return `{{ ${valuesPath(resource)} }}`;
     assertSafeQuantity(literal, `pool "${poolName}" ${field}`);
     return literal;
   };
@@ -441,6 +467,10 @@ export function renderDeployment({
           `\n              cpu: "{{ . }}"` +
           `\n{{- end }}`;
   const memoryLimit = quantity(resources?.memoryLimit, "resources.memoryLimit", "limits.memory");
+  const goMemoryLimitEnv =
+    isGoOnlyPool && env?.GOMEMLIMIT === undefined
+      ? renderGoMemoryLimitEnv(valuesPath("limits.memory"), resources?.memoryLimit)
+      : "";
   const ephemeralStorage = resources?.ephemeralStorage ?? EPHEMERAL_STORAGE_REQUEST;
   assertSafeQuantity(ephemeralStorage, `pool "${poolName}" resources.ephemeralStorage`);
   // N85: same sink class as the quantities above. Validate this bare YAML scalar at the
@@ -845,7 +875,7 @@ ${containerPreStop}
           ports:
             - containerPort: ${middleCache || compression ? 3001 : 3000}
           env:${userEnv}
-${coreEnv}${internalSecretEnv}${valkeyEnv}${deploymentIdEnv}${providerNameEnv}${middleCacheEnv}${shutdownGraceEnv}${userEnvFrom}
+${coreEnv}${internalSecretEnv}${valkeyEnv}${deploymentIdEnv}${providerNameEnv}${middleCacheEnv}${shutdownGraceEnv}${goMemoryLimitEnv}${userEnvFrom}
           volumeMounts:
 ${retention ? retentionMount : ""}            # readOnlyRootFilesystem makes / read-only; Next still needs a writable
             # scratch dir, so /tmp is an emptyDir. NOT in-memory: a bare \`emptyDir: {}\`

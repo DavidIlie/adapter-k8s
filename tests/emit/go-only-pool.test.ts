@@ -76,9 +76,13 @@ describe("renderGoOnlyPoolDockerfile", () => {
     );
     expect(finalStage).toContain("FROM gcr.io/distroless/static-debian12:nonroot");
     expect(finalStage).toContain(
-      "COPY --from=go-front-build --chmod=0555 /go-front /usr/local/bin/go-front",
+      "COPY --from=go-front-build --chown=0:0 --chmod=0555 /go-front /usr/local/bin/go-front",
     );
-    expect(finalStage).toContain("COPY --chown=1000:1000 context/ .");
+    expect(dockerfile).toContain("chmod -R a=rX /runtime");
+    expect(dockerfile).toContain(
+      "chmod 0444 /runtime/config/routing-manifest.json /runtime/config/pool-manifest.json",
+    );
+    expect(finalStage).toContain("COPY --from=go-front-build --chown=0:0 /runtime/ .");
     expect(finalStage).toContain("ENV POOL_NAME=go-api");
     expect(finalStage).toContain("ENV NEXT_BUILD_ID=build-123");
     expect(finalStage).toContain("ENV BAKED_CONFIG_DIR=/app/config");
@@ -191,6 +195,24 @@ describe("renderDeployment — Go-only distroless pool support", () => {
     expect(yaml).not.toContain("path: /drain");
     expect(yaml).not.toContain("ADAPTER_K8S_PRESTOP_DRAIN_MS");
     expect(yaml).toContain("name: next-cache");
+    expect(yaml).not.toContain("GOMEMLIMIT");
+  });
+
+  it("derives the Go memory ceiling and defers to an explicit env value", () => {
+    const options = {
+      poolName: "go-api",
+      buildId: "build-123",
+      releaseName: "myapp",
+      isGoOnlyPool: true,
+      resources: { memoryLimit: "512Mi" },
+    };
+    expect(renderDeployment(options)).toContain(
+      '- name: GOMEMLIMIT\n              value: "409MiB"',
+    );
+
+    const overridden = renderDeployment({ ...options, env: { GOMEMLIMIT: "250MiB" } });
+    expect(overridden.match(/- name: "?GOMEMLIMIT"?\n/g)).toHaveLength(1);
+    expect(overridden).toContain('- name: "GOMEMLIMIT"\n              value: "250MiB"');
   });
 });
 

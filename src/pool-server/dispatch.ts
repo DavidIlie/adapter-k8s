@@ -14,6 +14,7 @@ import type { GoRouteInvoker } from "./go-runtime.js";
 import type { ResolveResult } from "./resolve.js";
 import type { StaticAssetEntry } from "../types.js";
 import {
+  FALLBACK_HOP_HEADER,
   INTERNAL_EXECUTION_DEADLINE_HEADER,
   INTERNAL_DISPATCH_HEADERS,
   INTERNAL_DISPATCH_PROOF_HEADER,
@@ -1073,7 +1074,7 @@ export function applyMiddlewareRequestHeaders(
       }
       continue;
     }
-    if (key.startsWith("x-middleware-")) continue;
+    if (key.startsWith("x-middleware-") || key === FALLBACK_HOP_HEADER) continue;
     nextHeaders[key] = value;
   }
   if (!nextHeaders.host && originalHost) nextHeaders.host = originalHost;
@@ -1952,7 +1953,7 @@ export async function invokeLocalHandlerOverHttp({
     for (const header of INTERNAL_DISPATCH_HEADERS) delete reqHeaders[header];
     // Go-only pool fallback hop guard: preserved across proxyToPool so a persistent proof
     // mismatch breaks the loop with 502, but never exposed to app route/page handlers.
-    delete reqHeaders["x-adapter-k8s-fallback-hop"];
+    delete reqHeaders[FALLBACK_HOP_HEADER];
     // Strip client connection-management headers from the internal loopback hop so `Connection:
     // close` stays scoped to the client↔pool connection; writeInnerResponse strips the loopback
     // hop's keep-alive while honoring an app's own `Connection: close` and `426 Upgrade`.
@@ -3359,6 +3360,11 @@ export function createDispatcher(options: DispatcherOptions) {
       res: ServerResponse,
       resolution: ResolveResult,
     ): Promise<void> {
+      // Only a pool-to-pool hop needs the loop guard. Keep the wire value outside
+      // req.headers so middleware's replacement set cannot erase or mint it.
+      const fallbackHop = req.headers[FALLBACK_HOP_HEADER];
+      delete req.headers[FALLBACK_HOP_HEADER];
+
       // A client that disconnects mid-response emits 'error' on the socket; without a
       // listener Node crashes the process. Guard the outer client response up front.
       guardStreamErrors(res);
@@ -4510,6 +4516,7 @@ export function createDispatcher(options: DispatcherOptions) {
               executionDeadlineAt,
               proofHeaderNames,
               forwardedHostOverride,
+              fallbackHop,
             );
           }
 
@@ -5552,6 +5559,7 @@ function proxyToPool(
   executionDeadlineAt?: number,
   proofHeaderNames?: readonly string[] | undefined,
   forwardedHostOverride?: string | undefined,
+  fallbackHop?: IncomingMessage["headers"][typeof FALLBACK_HOP_HEADER],
 ): Promise<void> {
   return new Promise((resolve) => {
     let deadlineExceeded = false;
@@ -5612,6 +5620,7 @@ function proxyToPool(
     // x-route-matches is asserted only when present above; never let an inherited value ride
     // through as trusted input when this hop has no matches to assert.
     if (!resolution.routeMatches) delete forwardHeaders["x-route-matches"];
+    if (fallbackHop !== undefined) forwardHeaders[FALLBACK_HOP_HEADER] = fallbackHop;
     if (forwardedHostOverride !== undefined) {
       forwardHeaders[INTERNAL_FORWARDED_HOST_HEADER] = forwardedHostOverride;
     } else {

@@ -346,11 +346,15 @@ WORKDIR /build
 COPY ${goFrontSource} ./main.go
 RUN go mod init adapter-k8s/go-front \\
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /go-front .
+COPY --chown=0:0 ${normalizedContext} /runtime/
+# Preserve execute permission on the staged Go routes binary at its manifest-defined path.
+RUN chmod -R a=rX /runtime \\
+ && chmod 0444 /runtime/config/routing-manifest.json /runtime/config/pool-manifest.json
 
 FROM ${baseImage}
 WORKDIR /app
-COPY --from=go-front-build --chmod=0555 /go-front /usr/local/bin/go-front
-COPY --chown=1000:1000 ${normalizedContext} .
+COPY --from=go-front-build --chown=0:0 --chmod=0555 /go-front /usr/local/bin/go-front
+COPY --from=go-front-build --chown=0:0 /runtime/ .
 ENV POOL_NAME=${poolName}
 ENV NEXT_BUILD_ID=${buildId}
 ENV BAKED_CONFIG_DIR=/app/config

@@ -145,6 +145,7 @@ export function createLocalResolver(
       // serialization, which differs from the wire only by WHATWG parsing — a step the proxy's
       // normalization starts with and repeats without effect.
       rawRequestTarget?: string | undefined,
+      disconnectSignal?: AbortSignal | undefined,
     ): Promise<ResolveResult> {
       const goProxyTarget = rawRequestTarget ?? url.pathname + url.search;
       let middlewareResponse: Response | null = null;
@@ -235,6 +236,7 @@ export function createLocalResolver(
                     host: ctx.url.host,
                     proto: ctx.url.protocol.slice(0, -1),
                     body: method !== "GET" && method !== "HEAD" ? ctx.requestBody : undefined,
+                    signal: disconnectSignal,
                   });
                 } else if (edgeMiddlewareRunner) {
                   // Path 0: Edge sandbox (for edge-compiled middleware)
@@ -286,7 +288,9 @@ export function createLocalResolver(
                 }
                 return {};
               } catch (err) {
-                console.error("[pool-server] Middleware execution failed:", err);
+                if (!disconnectSignal?.aborted || err !== disconnectSignal.reason) {
+                  console.error("[pool-server] Middleware execution failed:", err);
+                }
                 middlewareThrew = true;
                 return { bodySent: true };
               }
@@ -343,6 +347,7 @@ export function createLocalResolver(
             !skippedForConfigRedirect,
             middlewareRequestHeaders ?? undefined,
             rawRequestTarget,
+            disconnectSignal,
           );
         }
         return {
@@ -627,8 +632,19 @@ export async function resolvePlatformRequest(
   headers: Headers,
   method: string,
   requestBody: ReadableStream<Uint8Array>,
+  signal?: AbortSignal,
 ): Promise<PlatformResolveResult> {
-  const resolution = await resolver.resolve(url, headers, method, requestBody);
+  const resolution = await resolver.resolve(
+    url,
+    headers,
+    method,
+    requestBody,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    signal,
+  );
   if (
     resolution.kind === "not-found" ||
     (resolution.kind === "route" &&

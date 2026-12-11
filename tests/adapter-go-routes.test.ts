@@ -310,7 +310,11 @@ describe("route.go builds", () => {
     expect(goDockerfile).toContain("FROM golang:1.26-bookworm AS go-front-build");
     expect(goDockerfile).toContain("COPY go-front.go ./main.go");
     expect(goDockerfile).toContain("FROM gcr.io/distroless/static-debian12:nonroot");
-    expect(goDockerfile).toContain("COPY --chown=1000:1000 context/ .");
+    expect(goDockerfile).toContain(
+      "COPY --from=go-front-build --chown=0:0 --chmod=0555 /go-front /usr/local/bin/go-front",
+    );
+    expect(goDockerfile).toContain("COPY --from=go-front-build --chown=0:0 /runtime/ .");
+    expect(goDockerfile).not.toContain("--chown=1000:1000");
     expect(goDockerfile).toContain("USER 1000");
     expect(goDockerfile).toContain('ENTRYPOINT ["/usr/local/bin/go-front"]');
     expect(goDockerfile).not.toContain("GO_ROUTES_EXECUTABLE");

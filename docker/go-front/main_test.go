@@ -405,6 +405,42 @@ func TestMiddlewareCoveredResponsesAreForcedNoCache(t *testing.T) {
 	}
 }
 
+func TestCacheTagMatchesNodePoolPolicy(t *testing.T) {
+	const oldTag = "app-tag"
+	const buildTag = "build-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+	cases := []struct {
+		name        string
+		buildID     string
+		mwEvaluated string
+		policies    []string
+		want        string
+	}{
+		{"mutable response replaces the existing tag", "abc", "none", []string{"private=\"field,no-cache,field\", s-maxage=\"60\""}, buildTag},
+		{"an immutable asset keeps its own tag", "abc", "none", []string{"max-age=60", "immutable"}, oldTag},
+		{"zero shared max-age overrides browser max-age", "abc", "none", []string{"max-age=60", "s-maxage=0"}, oldTag},
+		{"stale-while-revalidate grants shared freshness", "abc", "none", []string{"s-maxage=0, stale-while-revalidate=60"}, buildTag},
+		{"stale-if-error grants shared freshness", "abc", "none", []string{"max-age=0, stale-if-error=60"}, buildTag},
+		{"private vetoes shared freshness", "abc", "none", []string{"private", "s-maxage=60"}, oldTag},
+		{"middleware-covered responses get no tag", "abc", "ran", []string{"s-maxage=60"}, ""},
+		{"a missing build ID leaves the header alone", "", "none", []string{"s-maxage=60"}, oldTag},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			manifest := &routingManifest{BuildID: tc.buildID}
+			front := newTestFront(t, manifest, func(w http.ResponseWriter, _ *http.Request) {
+				for _, policy := range tc.policies {
+					w.Header().Add("Cache-Control", policy)
+				}
+				w.Header().Set("Cache-Tag", oldTag)
+			}, nil)
+			res, _ := do(t, signedRequest(t, manifest, http.MethodGet, front.URL+"/api/go/1", goRouteHeaders(tc.mwEvaluated, nil), nil))
+			if got := res.Header.Get("Cache-Tag"); got != tc.want {
+				t.Fatalf("Cache-Tag = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestMiddlewareRequestHeadersReplaceTheRequestHeaders(t *testing.T) {
 	mwHeaders := `{
 		"x-auth-user": "alice",
