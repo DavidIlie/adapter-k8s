@@ -15,21 +15,11 @@ function basePlan(): Record<string, unknown> {
   return {
     apiVersion: "adapter-k8s.nextjs.org/v1alpha1",
     kind: "CompositionPlan",
-    metadata: {
-      releaseName: "test-app",
-      namespace: "test-app",
-      buildId: "build-123",
-    },
+    metadata: { releaseName: "test-app", namespace: "test-app", buildId: "build-123" },
     target: {
       fingerprint: TARGET_FINGERPRINT,
-      identity: {
-        kind: "unverified",
-        requireExplicitConfirmation: true,
-      },
-      access: {
-        kind: "kubeconfig-current-context",
-        requireExplicitConfirmation: true,
-      },
+      identity: { kind: "unverified", requireExplicitConfirmation: true },
+      access: { kind: "kubeconfig-current-context", requireExplicitConfirmation: true },
       registry: {
         repository: "ghcr.io/davidilie/test-app",
         authentication: { kind: "ambient-credentials" },
@@ -54,11 +44,7 @@ function basePlan(): Record<string, unknown> {
       routing: {
         protocol: "envoy-ext-proc-v3",
         failurePolicy: "closed",
-        dataplane: {
-          kind: "external-ext-proc",
-          transport: "h2c",
-          readiness: [],
-        },
+        dataplane: { kind: "external-ext-proc", transport: "h2c", readiness: [] },
       },
       cleanup: {
         kubernetes: { strategy: "adapter-release-v1", contributedObjects: [] },
@@ -71,12 +57,7 @@ function basePlan(): Record<string, unknown> {
   };
 }
 
-function addGkeTrafficExtension(raw: Record<string, unknown>): {
-  routing: Record<string, unknown>;
-  registration: Record<string, unknown>;
-  readiness: Record<string, unknown>;
-  gatewayAddress: Record<string, unknown>;
-} {
+function addGkeTrafficExtension(raw: Record<string, unknown>) {
   const operations = raw.operations as Record<string, unknown>;
   const routing = operations.routing as Record<string, unknown>;
   const dataplane = routing.dataplane as Record<string, unknown>;
@@ -159,15 +140,21 @@ function reverseKeys(value: unknown): unknown {
   );
 }
 
-describe("composition plan schema", () => {
-  it("parses a closed v1alpha1 plan", () => {
-    const plan = parseCompositionPlan(basePlan());
-    expect(plan.apiVersion).toBe("adapter-k8s.nextjs.org/v1alpha1");
-    expect(plan.requirements.kubernetes.minimumVersion).toBe("1.33.0");
-    expect(plan.operations.routing).not.toHaveProperty("registration");
+describe("composition plan schema & compatibility", () => {
+  it("parses a closed v1alpha1 plan with optional declarative telemetry while preserving legacy plan digests", () => {
+    const legacy = basePlan() as unknown as CompositionPlan;
+    const legacyDigest = fingerprintCompositionPlan(legacy);
+    const parsedLegacy = parseAndVerifyCompositionPlan(legacy, legacyDigest);
+    expect(parsedLegacy.apiVersion).toBe("adapter-k8s.nextjs.org/v1alpha1");
+    expect(parsedLegacy.operations.routing).not.toHaveProperty("registration");
+    expect(parsedLegacy.operations).not.toHaveProperty("telemetry");
+
+    const withTelemetry = basePlan();
+    (withTelemetry.operations as Record<string, unknown>).telemetry = [telemetrySource()];
+    expect(parseCompositionPlan(withTelemetry).operations.telemetry).toEqual([telemetrySource()]);
   });
 
-  it("authenticates versioned routing registration operations", () => {
+  it("validates GKE traffic-extension registration fields and cross-resource topology invariants", () => {
     const raw = basePlan();
     const { registration } = addGkeTrafficExtension(raw);
     expect(parseCompositionPlan(raw).operations.routing.registration).toEqual(registration);
@@ -178,23 +165,18 @@ describe("composition plan schema", () => {
     registration.addressName = "9-invalid";
     expect(() => parseCompositionPlan(raw)).toThrow(/global address name/i);
     registration.addressName = "test-app-ip";
-
     registration.kind = "exec-provider-plugin";
     expect(() => parseCompositionPlan(raw)).toThrow(/unknown routing registration operation/i);
-  });
 
-  it("revalidates GKE routing topology at the serialized-plan boundary", () => {
     const readinessMismatch = basePlan();
-    const readiness = addGkeTrafficExtension(readinessMismatch).readiness;
-    readiness.extensionName = "different-traffic-ext";
+    addGkeTrafficExtension(readinessMismatch).readiness.extensionName = "different-traffic-ext";
     expect(() => parseCompositionPlan(readinessMismatch)).toThrow(
       /must declare readiness matching/i,
     );
 
     const crossProject = basePlan();
     addGkeTrafficExtension(crossProject);
-    const target = crossProject.target as Record<string, unknown>;
-    target.identity = {
+    (crossProject.target as Record<string, unknown>).identity = {
       kind: "gke-resource",
       projectId: "cluster-project",
       clusterName: "test-app-cluster",
@@ -205,14 +187,13 @@ describe("composition plan schema", () => {
     );
 
     const disconnectedAddress = basePlan();
-    const gatewayAddress = addGkeTrafficExtension(disconnectedAddress).gatewayAddress;
-    gatewayAddress.value = "different-ip";
+    addGkeTrafficExtension(disconnectedAddress).gatewayAddress.value = "different-ip";
     expect(() => parseCompositionPlan(disconnectedAddress)).toThrow(
       /requires exactly one Gateway NamedAddress "test-app-ip"/i,
     );
   });
 
-  it("rejects unsafe GCP routing resource names throughout the plan", () => {
+  it("rejects unsafe GCP routing resource names across CDN and diagnostics", () => {
     const raw = basePlan();
     const operations = raw.operations as Record<string, unknown>;
     operations.cdn = {
@@ -236,27 +217,9 @@ describe("composition plan schema", () => {
     expect(() => parseCompositionPlan(raw)).toThrow(/traffic extension name/i);
 
     operations.diagnostics = [
-      {
-        kind: "gcp-global-address",
-        projectId: "sample-project",
-        name: "9-invalid",
-      },
+      { kind: "gcp-global-address", projectId: "sample-project", name: "9-invalid" },
     ];
     expect(() => parseCompositionPlan(raw)).toThrow(/global address name/i);
-  });
-
-  it("parses declarative provider telemetry without executing provider code", () => {
-    const raw = basePlan();
-    (raw.operations as Record<string, unknown>).telemetry = [telemetrySource()];
-    const parsed = parseCompositionPlan(raw);
-    expect(parsed.operations.telemetry).toEqual([telemetrySource()]);
-  });
-
-  it("keeps telemetry absent on older authenticated v1alpha1 plans", () => {
-    const legacy = basePlan() as unknown as CompositionPlan;
-    const legacyDigest = fingerprintCompositionPlan(legacy);
-    const parsed = parseAndVerifyCompositionPlan(legacy, legacyDigest);
-    expect(parsed.operations).not.toHaveProperty("telemetry");
   });
 
   it("rejects duplicate or malformed telemetry contributions", () => {
@@ -274,65 +237,55 @@ describe("composition plan schema", () => {
     expect(() => parseCompositionPlan(malformed)).toThrow(/invalid OpenTelemetry metric name/i);
   });
 
-  it("rejects unknown fields at every parsed boundary", () => {
-    const root = { ...basePlan(), command: "sh" };
-    expect(() => parseCompositionPlan(root)).toThrow(/unknown field.*command/i);
+  it("rejects unknown fields, unknown operation kinds, and unsupported plan versions", () => {
+    expect(() => parseCompositionPlan({ ...basePlan(), command: "sh" })).toThrow(
+      /unknown field.*command/i,
+    );
 
     const nested = basePlan();
-    (nested.operations as Record<string, unknown>).cache = {
-      kind: "none",
-      command: "gcloud",
-    };
+    (nested.operations as Record<string, unknown>).cache = { kind: "none", command: "gcloud" };
     expect(() => parseCompositionPlan(nested)).toThrow(
       /operations\.cache.*unknown field.*command/i,
     );
-  });
 
-  it("rejects unknown operation kinds before they reach an interpreter", () => {
-    const plan = basePlan();
-    (plan.operations as Record<string, unknown>).cache = {
+    const badKind = basePlan();
+    (badKind.operations as Record<string, unknown>).cache = {
       kind: "exec-provider-plugin",
       module: "./provider.mjs",
     };
-    expect(() => parseCompositionPlan(plan)).toThrow(
+    expect(() => parseCompositionPlan(badKind)).toThrow(
       /unknown cache operation "exec-provider-plugin"/i,
     );
+
+    const badVersion = basePlan();
+    badVersion.apiVersion = "adapter-k8s.nextjs.org/v2";
+    expect(() => parseCompositionPlan(badVersion)).toThrow(/expected.*v1alpha1/i);
   });
 
-  it("rejects unsupported plan versions instead of falling back", () => {
-    const plan = basePlan();
-    plan.apiVersion = "adapter-k8s.nextjs.org/v2";
-    expect(() => parseCompositionPlan(plan)).toThrow(/expected.*v1alpha1/i);
-  });
+  it("enforces the Kubernetes 1.33+ compatibility floor without a maximum across plan and server checks", () => {
+    for (const version of ["1.33.0", "1.36.0"]) {
+      const plan = basePlan();
+      (plan.requirements as { kubernetes: { minimumVersion: string } }).kubernetes.minimumVersion =
+        version;
+      expect(() => parseCompositionPlan(plan)).not.toThrow();
+    }
+    const tooOld = basePlan();
+    (tooOld.requirements as { kubernetes: { minimumVersion: string } }).kubernetes.minimumVersion =
+      "1.32.9";
+    expect(() => parseCompositionPlan(tooOld)).toThrow(/requires Kubernetes 1\.33\.0 or newer/i);
 
-  it("enforces the Kubernetes 1.33 compatibility floor without a maximum", () => {
-    const old = basePlan();
-    const oldRequirements = old.requirements as {
-      kubernetes: { minimumVersion: string };
-    };
-    oldRequirements.kubernetes.minimumVersion = "1.32.9";
-    expect(() => parseCompositionPlan(old)).toThrow(/requires Kubernetes 1\.33\.0 or newer/i);
-
-    const current = basePlan();
-    const currentRequirements = current.requirements as {
-      kubernetes: { minimumVersion: string };
-    };
-    currentRequirements.kubernetes.minimumVersion = "1.33.0";
-    expect(() => parseCompositionPlan(current)).not.toThrow();
-
-    const future = basePlan();
-    const futureRequirements = future.requirements as {
-      kubernetes: { minimumVersion: string };
-    };
-    futureRequirements.kubernetes.minimumVersion = "1.36.0";
-    expect(() => parseCompositionPlan(future)).not.toThrow();
+    expect(() => assertKubernetesServerVersion("v1.33.4+k3s1", "1.33.0")).not.toThrow();
+    expect(() => assertKubernetesServerVersion("v1.35.1-gke.100", "1.33.0")).not.toThrow();
+    expect(() => assertKubernetesServerVersion("v1.32.8", "1.33.0")).toThrow(
+      /older than.*1\.33\.0/i,
+    );
   });
 
   it("rejects cross-namespace readiness and dataplane references", () => {
     const readiness = basePlan();
-    const operations = readiness.operations as Record<string, unknown>;
-    const resources = operations.resources as Record<string, unknown>;
-    resources.readiness = [
+    (
+      (readiness.operations as Record<string, unknown>).resources as Record<string, unknown>
+    ).readiness = [
       {
         kind: "kubernetes-service-endpoints",
         service: { name: "foreign", namespace: "other", port: 3000 },
@@ -349,7 +302,6 @@ describe("composition plan schema", () => {
       unknown
     >;
     routing.protocol = "pool-local-v1";
-    routing.failurePolicy = "closed";
     routing.dataplane = {
       kind: "portable-http-origin",
       service: { name: "origin", namespace: "other", port: 3000 },
@@ -361,29 +313,25 @@ describe("composition plan schema", () => {
     );
   });
 
-  it.each(["service.name", "1service"])("rejects invalid Service name %s", (name) => {
-    const plan = basePlan();
-    const resources = (plan.operations as Record<string, unknown>).resources as Record<
-      string,
-      unknown
-    >;
-    resources.readiness = [
-      {
-        kind: "kubernetes-service-endpoints",
-        service: { name, namespace: "test-app", port: 3000 },
-        minimumReady: 1,
-      },
-    ];
-    expect(() => parseCompositionPlan(plan)).toThrow(/invalid Service name/i);
-  });
+  it("validates Kubernetes Service DNS-label, DNS-subdomain, and API group names", () => {
+    for (const badSvc of ["service.name", "1service"]) {
+      const plan = basePlan();
+      (
+        (plan.operations as Record<string, unknown>).resources as Record<string, unknown>
+      ).readiness = [
+        {
+          kind: "kubernetes-service-endpoints",
+          service: { name: badSvc, namespace: "test-app", port: 3000 },
+          minimumReady: 1,
+        },
+      ];
+      expect(() => parseCompositionPlan(plan)).toThrow(/invalid Service name/i);
+    }
 
-  it("applies the Service DNS-label rule to emitted manifests", () => {
-    const plan = basePlan();
-    const resources = (plan.operations as Record<string, unknown>).resources as Record<
-      string,
-      unknown
-    >;
-    resources.objects = [
+    const badManifestSvc = basePlan();
+    (
+      (badManifestSvc.operations as Record<string, unknown>).resources as Record<string, unknown>
+    ).objects = [
       {
         apiVersion: "v1",
         kind: "Service",
@@ -392,37 +340,28 @@ describe("composition plan schema", () => {
         body: { spec: { ports: [{ port: 3000 }] } },
       },
     ];
-    expect(() => parseCompositionPlan(plan)).toThrow(/invalid Service name/i);
-  });
+    expect(() => parseCompositionPlan(badManifestSvc)).toThrow(/invalid Service name/i);
 
-  it.each([
-    [{ "bad key": "value" }, /qualified name/i],
-    [{ "example.com/component": "bad/value" }, /label value/i],
-  ] as const)("rejects invalid Kubernetes metadata", (labels, message) => {
-    const plan = basePlan();
-    const resources = (plan.operations as Record<string, unknown>).resources as Record<
-      string,
-      unknown
-    >;
-    resources.objects = [
-      {
-        apiVersion: "v1",
-        kind: "ConfigMap",
-        resource: "configmaps",
-        metadata: { name: "settings", namespace: "test-app", labels },
-        body: { data: { enabled: "true" } },
-      },
+    for (const badSubdomain of ["bad..name", "bad.-name", `${"a".repeat(64)}.example`]) {
+      const plan = basePlan();
+      addGkeTrafficExtension(plan);
+      const objects = (
+        (plan.operations as Record<string, unknown>).resources as Record<string, unknown>
+      ).objects as Array<Record<string, unknown>>;
+      (objects[0]!.metadata as Record<string, unknown>).name = badSubdomain;
+      expect(() => parseCompositionPlan(plan)).toThrow(/Kubernetes object name/i);
+    }
+
+    const badGroup = basePlan();
+    (badGroup.requirements as { kubernetes: { resources: unknown[] } }).kubernetes.resources = [
+      { apiVersion: "bad..group/v1", resource: "widgets", optional: false },
     ];
-    expect(() => parseCompositionPlan(plan)).toThrow(message);
+    expect(() => parseCompositionPlan(badGroup)).toThrow(/Kubernetes API group/i);
   });
 
-  it("accepts empty label and annotation values", () => {
-    const plan = basePlan();
-    const resources = (plan.operations as Record<string, unknown>).resources as Record<
-      string,
-      unknown
-    >;
-    resources.objects = [
+  it("accepts empty label/annotation values and rejects malformed Kubernetes metadata keys/values", () => {
+    const valid = basePlan();
+    ((valid.operations as Record<string, unknown>).resources as Record<string, unknown>).objects = [
       {
         apiVersion: "v1",
         kind: "ConfigMap",
@@ -436,76 +375,50 @@ describe("composition plan schema", () => {
         body: { data: { enabled: "true" } },
       },
     ];
-    expect(parseCompositionPlan(plan).operations.resources.objects[0]?.metadata).toMatchObject({
+    expect(parseCompositionPlan(valid).operations.resources.objects[0]?.metadata).toMatchObject({
       labels: { "example.com/optional": "" },
       annotations: { "example.com/note": "" },
     });
+
+    for (const [labels, pattern] of [
+      [{ "bad key": "value" }, /qualified name/i],
+      [{ "example.com/component": "bad/value" }, /label value/i],
+    ] as const) {
+      const invalid = basePlan();
+      (
+        (invalid.operations as Record<string, unknown>).resources as Record<string, unknown>
+      ).objects = [
+        {
+          apiVersion: "v1",
+          kind: "ConfigMap",
+          resource: "configmaps",
+          metadata: { name: "settings", namespace: "test-app", labels },
+          body: { data: { enabled: "true" } },
+        },
+      ];
+      expect(() => parseCompositionPlan(invalid)).toThrow(pattern);
+    }
   });
 
-  it.each(["bad..name", "bad.-name", `${"a".repeat(64)}.example`])(
-    "rejects invalid DNS-subdomain object name %s",
-    (name) => {
-      const plan = basePlan();
-      addGkeTrafficExtension(plan);
-      const resources = (plan.operations as Record<string, unknown>).resources as Record<
-        string,
-        unknown
-      >;
-      const [object] = resources.objects as Array<Record<string, unknown>>;
-      (object!.metadata as Record<string, unknown>).name = name;
-      expect(() => parseCompositionPlan(plan)).toThrow(/Kubernetes object name/i);
-    },
-  );
-
-  it("rejects malformed DNS-subdomain API groups", () => {
-    const plan = basePlan();
-    const requirements = plan.requirements as Record<string, unknown>;
-    const kubernetes = requirements.kubernetes as Record<string, unknown>;
-    kubernetes.resources = [{ apiVersion: "bad..group/v1", resource: "widgets", optional: false }];
-    expect(() => parseCompositionPlan(plan)).toThrow(/Kubernetes API group/i);
-  });
-});
-
-describe("composition plan fingerprints", () => {
-  it("is invariant to object-key order", () => {
+  it("fingerprints are key-order invariant, change on semantic edits, and fail closed on digest mismatch", () => {
     const first = parseAndFingerprintCompositionPlan(basePlan());
-    const second = parseAndFingerprintCompositionPlan(reverseKeys(basePlan()));
-    expect(second.digest).toBe(first.digest);
-    expect(canonicalCompositionPlanJson(second.plan)).toBe(
+    const reversed = parseAndFingerprintCompositionPlan(reverseKeys(basePlan()));
+    expect(reversed.digest).toBe(first.digest);
+    expect(canonicalCompositionPlanJson(reversed.plan)).toBe(
       canonicalCompositionPlanJson(first.plan),
     );
-  });
 
-  it("changes when the plan changes semantically", () => {
-    const first = parseCompositionPlan(basePlan());
-    const changedRaw = basePlan();
-    const routing = (changedRaw.operations as Record<string, unknown>).routing as Record<
-      string,
-      unknown
-    >;
-    routing.failurePolicy = "open";
-    const changed = parseCompositionPlan(changedRaw);
-    expect(fingerprintCompositionPlan(changed)).not.toBe(fingerprintCompositionPlan(first));
-  });
+    const changed = basePlan();
+    (
+      (changed.operations as Record<string, unknown>).routing as Record<string, unknown>
+    ).failurePolicy = "open";
+    expect(fingerprintCompositionPlan(parseCompositionPlan(changed))).not.toBe(first.digest);
 
-  it("verifies the expected digest and fails closed on a mismatch", () => {
-    const { digest } = parseAndFingerprintCompositionPlan(basePlan());
-    expect(parseAndVerifyCompositionPlan(basePlan(), digest).metadata.buildId).toBe("build-123");
+    expect(parseAndVerifyCompositionPlan(basePlan(), first.digest).metadata.buildId).toBe(
+      "build-123",
+    );
     expect(() => parseAndVerifyCompositionPlan(basePlan(), `sha256:${"0".repeat(64)}`)).toThrow(
       /digest mismatch.*refusing to execute/i,
-    );
-  });
-});
-
-describe("Kubernetes server compatibility", () => {
-  it("accepts 1.33+ server versions, including vendor suffixes", () => {
-    expect(() => assertKubernetesServerVersion("v1.33.4+k3s1", "1.33.0")).not.toThrow();
-    expect(() => assertKubernetesServerVersion("v1.35.1-gke.100", "1.33.0")).not.toThrow();
-  });
-
-  it("rejects a server below the plan requirement", () => {
-    expect(() => assertKubernetesServerVersion("v1.32.8", "1.33.0")).toThrow(
-      /older than.*1\.33\.0/i,
     );
   });
 });

@@ -7,7 +7,14 @@ import {
   type OutgoingHttpHeaders,
   type ServerResponse,
 } from "node:http";
-import { connect, createServer } from "node:net";
+import {
+  allocateLoopbackPort,
+  buildGoChildEnv,
+  computeRestartBackoff,
+  delayUnref,
+  terminateGoChild,
+  waitForLoopbackListener,
+} from "../next-runtime/go-child-supervisor.js";
 import { EDGE_STRIPPED_REQUEST_HEADERS } from "../routing-common.js";
 
 /**
@@ -83,43 +90,10 @@ const DEFAULT_RESTART_BACKOFF_MS = 250;
 const DEFAULT_MAX_RESTART_BACKOFF_MS = 10_000;
 const DEFAULT_STABLE_AFTER_MS = 30_000;
 const DEFAULT_MAX_RAPID_CRASHES = 5;
-const READINESS_POLL_MS = 25;
-const READINESS_CONNECT_TIMEOUT_MS = 1_000;
-// Time between the port answering and the child being declared ready. See waitForListener.
-const READINESS_SETTLE_MS = 50;
 const DEFAULT_CLOSE_DRAIN_MS = 10_000;
 const DEFAULT_CLOSE_KILL_GRACE_MS = 2_000;
 
-/**
- * Environment variables the child must not inherit.
- *
- * A Go handler is application code and receives the application's runtime environment, as a
- * Node handler does. These are the exceptions: credentials of the adapter's own internal
- * protocols. `INTERNAL_HEADER_SECRET` authenticates dispatch headers between the routing tier
- * and pools; the preview-mode values authenticate on-demand revalidation, which skips
- * middleware. A Go handler has no API that consumes any of them, so handing them to a second
- * process only widens where they can leak from. `__NEXT_GO_TOKEN` selects the `next start`
- * worker protocol and is meaningless to an adapter executable.
- */
-const WITHHELD_ENV = new Set([
-  "INTERNAL_HEADER_SECRET",
-  "INTERNAL_SECRET",
-  "__NEXT_PREVIEW_MODE_ID",
-  "__NEXT_PREVIEW_MODE_SIGNING_KEY",
-  "__NEXT_PREVIEW_MODE_ENCRYPTION_KEY",
-  "__NEXT_GO_TOKEN",
-]);
-
-export function goChildEnv(base: NodeJS.ProcessEnv, port: number): NodeJS.ProcessEnv {
-  const env: Record<string, string> = {};
-  for (const [name, value] of Object.entries(base)) {
-    if (value === undefined || WITHHELD_ENV.has(name)) continue;
-    env[name] = value;
-  }
-  // The pool's own PORT (3000) must not reach the child: it would try to bind the pool's port.
-  env.PORT = String(port);
-  return env as NodeJS.ProcessEnv;
-}
+export const goChildEnv = buildGoChildEnv;
 
 const REQUEST_HOP_BY_HOP = new Set([
   "connection",
@@ -208,45 +182,6 @@ export function buildGoResponseHeaders(
     out[lower] = value;
   }
   return out;
-}
-
-/** An OS-assigned free loopback port. Released before use, so the caller must tolerate a race. */
-async function allocatePort(reserved: ReadonlySet<number>): Promise<number> {
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const port = await new Promise<number>((resolve, reject) => {
-      const probe = createServer();
-      probe.unref();
-      probe.once("error", reject);
-      probe.listen(0, "127.0.0.1", () => {
-        const address = probe.address();
-        const chosen = typeof address === "object" && address ? address.port : 0;
-        probe.close(() => resolve(chosen));
-      });
-    });
-    if (port > 0 && !reserved.has(port)) return port;
-  }
-  throw new Error("could not allocate a loopback port for the Go route process");
-}
-
-function canConnect(port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = connect({ host: "127.0.0.1", port });
-    const finish = (ok: boolean) => {
-      socket.removeAllListeners();
-      socket.on("error", () => {});
-      socket.destroy();
-      resolve(ok);
-    };
-    socket.setTimeout(READINESS_CONNECT_TIMEOUT_MS, () => finish(false));
-    socket.once("connect", () => finish(true));
-    socket.once("error", () => finish(false));
-  });
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms).unref?.();
-  });
 }
 
 type State = "idle" | "starting" | "ready" | "backoff" | "failed" | "closed";
@@ -363,12 +298,14 @@ export class GoProcessManager implements GoRouteInvoker {
     let port: number;
     let child: ChildProcess;
     try {
-      port = await allocatePort(this.reservedPorts);
+      port = await allocateLoopbackPort(this.reservedPorts, {
+        errorMessage: "could not allocate a loopback port for the Go route process",
+      });
       // The await above yields: close() may have run.
       if ((this.state as State) === "closed") return;
       child = spawn(this.options.executablePath, [], {
         cwd: this.options.cwd,
-        env: goChildEnv(this.options.env ?? process.env, port),
+        env: buildGoChildEnv(this.options.env ?? process.env, port),
         // The child's output is the application's log: write it straight to the pod log.
         // Nothing is piped, so a chatty handler can never block on a full pipe buffer.
         stdio: ["ignore", "inherit", "inherit"],
@@ -394,10 +331,16 @@ export class GoProcessManager implements GoRouteInvoker {
       this.afterExit(generation, signal ? `was killed by ${signal}` : `exited with code ${code}`);
     });
 
-    const listening = await this.waitForListener(generation);
+    const probe = await waitForLoopbackListener({
+      child,
+      port: generation.port,
+      timeoutMs: this.options.startupTimeoutMs,
+      hasExited: () => generation.exited,
+      isCancelled: () => this.state !== "starting" || this.current !== generation,
+    });
     if (generation.exited || this.current !== generation) return;
     if ((this.state as State) === "closed") return;
-    if (!listening) {
+    if (probe !== "ready") {
       this.log.error(
         `[pool-server] Go route process did not accept connections on 127.0.0.1:${port} ` +
           `within ${this.options.startupTimeoutMs}ms — killing it`,
@@ -411,28 +354,6 @@ export class GoProcessManager implements GoRouteInvoker {
     this.log.log(`[pool-server] ${this.reason}`);
   }
 
-  /**
-   * Wait until the child accepts TCP connections on its port.
-   *
-   * The port was free when it was picked but is not reserved, so something else in the pod (the
-   * pool opens its own loopback listeners) can take it first. The generated Go program panics
-   * when its listen fails, so that shows up as an exit — but a connect probe would still succeed
-   * against the other listener. Hence a port that answers only counts once the child is still
-   * alive a moment later.
-   */
-  private async waitForListener(generation: Generation): Promise<boolean> {
-    const deadline = Date.now() + this.options.startupTimeoutMs;
-    while (!generation.exited && this.state === "starting" && Date.now() < deadline) {
-      if (await canConnect(generation.port)) {
-        await delay(READINESS_SETTLE_MS);
-        if (generation.exited) return false;
-        return true;
-      }
-      await delay(READINESS_POLL_MS);
-    }
-    return false;
-  }
-
   private afterExit(generation: Generation | undefined, what: string): void {
     if (generation && this.current !== generation) return;
     this.current = undefined;
@@ -441,12 +362,17 @@ export class GoProcessManager implements GoRouteInvoker {
     // A child that served for a while and then died is an ordinary crash: restart promptly and
     // forget earlier failures. One that dies during startup, or right after it, is a crash
     // loop in the making and must back off.
-    const ranStable =
-      generation?.readyAt !== undefined &&
-      Date.now() - generation.readyAt >= this.options.stableAfterMs;
-    this.rapidCrashes = ranStable ? 0 : this.rapidCrashes + 1;
+    const next = computeRestartBackoff({
+      readyAtMs: generation?.readyAt,
+      stableAfterMs: this.options.stableAfterMs,
+      rapidCrashes: this.rapidCrashes,
+      maxRapidCrashes: this.options.maxRapidCrashes,
+      initialBackoffMs: this.options.restartBackoffMs,
+      maxBackoffMs: this.options.maxRestartBackoffMs,
+    });
+    this.rapidCrashes = next.rapidCrashes;
 
-    if (this.rapidCrashes > this.options.maxRapidCrashes) {
+    if (next.giveUp) {
       const reason =
         `Go route process ${what}; giving up after ${this.rapidCrashes} consecutive failed ` +
         `starts`;
@@ -457,18 +383,12 @@ export class GoProcessManager implements GoRouteInvoker {
       return;
     }
 
-    const backoff = ranStable
-      ? this.options.restartBackoffMs
-      : Math.min(
-          this.options.maxRestartBackoffMs,
-          this.options.restartBackoffMs * 2 ** Math.max(0, this.rapidCrashes - 1),
-        );
-    this.transition("backoff", `Go route process ${what}; restarting in ${backoff}ms`);
+    this.transition("backoff", `Go route process ${what}; restarting in ${next.backoffMs}ms`);
     this.log.error(`[pool-server] ${this.reason}`);
     this.restartTimer = setTimeout(() => {
       this.restartTimer = undefined;
       void this.launch();
-    }, backoff);
+    }, next.backoffMs);
     this.restartTimer.unref?.();
   }
 
@@ -511,16 +431,27 @@ export class GoProcessManager implements GoRouteInvoker {
       let headTimer: ReturnType<typeof setTimeout> | undefined;
       let durationTimer: ReturnType<typeof setTimeout> | undefined;
 
+      const method = (req.method ?? "GET").toUpperCase();
       const headers = buildGoRequestHeaders(req.headers, options.outputId);
       const body = options.bufferedBody;
-      if (body) headers["content-length"] = String(body.length);
+      if (body) {
+        headers["content-length"] = String(body.length);
+      } else if (method === "GET" || method === "HEAD") {
+        // No body is sent upstream on GET/HEAD; drop any client content-length so the
+        // child never stalls waiting for bytes that will not arrive.
+        delete headers["content-length"];
+      } else if (headers["content-length"] === undefined) {
+        // Hop-by-hop stripping removes transfer-encoding, and Node does not default to
+        // chunked framing for every method (e.g. DELETE, OPTIONS).
+        headers["transfer-encoding"] = "chunked";
+      }
 
       let upstreamReq: ClientRequest;
       try {
         upstreamReq = httpRequest({
           host: "127.0.0.1",
           port,
-          method: req.method ?? "GET",
+          method,
           path: options.destinationUrl,
           headers,
           // One connection per request. A pooled socket to a child that has since restarted
@@ -650,7 +581,7 @@ export class GoProcessManager implements GoRouteInvoker {
 
       if (body) {
         upstreamReq.end(body);
-      } else if (req.method === "GET" || req.method === "HEAD") {
+      } else if (method === "GET" || method === "HEAD") {
         // No body to wait for: finish the upstream request now so the handler does not sit
         // on an open request stream until the client's (already complete) request "ends".
         upstreamReq.end();
@@ -677,27 +608,20 @@ export class GoProcessManager implements GoRouteInvoker {
     this.restartTimer = undefined;
 
     if (this.inFlight.size > 0 && drainMs > 0) {
-      await Promise.race([Promise.allSettled(this.inFlight), delay(drainMs)]);
+      await Promise.race([Promise.allSettled(this.inFlight), delayUnref(drainMs)]);
     }
 
     const generation = this.current;
     if (generation && !generation.exited) {
-      const exited = new Promise<void>((resolve) => {
-        generation.child.once("exit", () => resolve());
-        generation.child.once("error", () => resolve());
+      await terminateGoChild(generation.child, {
+        killGraceMs,
+        isExited: () => generation.exited,
+        onForceKill: () => {
+          this.log.warn(
+            `[pool-server] Go route process ignored SIGTERM for ${killGraceMs}ms — sending SIGKILL`,
+          );
+        },
       });
-      generation.child.kill("SIGTERM");
-      const killTimer = setTimeout(() => {
-        if (generation.exited) return;
-        this.log.warn(
-          `[pool-server] Go route process ignored SIGTERM for ${killGraceMs}ms — sending SIGKILL`,
-        );
-        generation.child.kill("SIGKILL");
-      }, killGraceMs);
-      killTimer.unref?.();
-      // SIGKILL cannot be ignored; the extra bound only covers a kernel that never reports it.
-      await Promise.race([exited, delay(killGraceMs + 2_000)]);
-      clearTimeout(killTimer);
     }
     this.current = undefined;
     process.removeListener("exit", this.killOnExit);

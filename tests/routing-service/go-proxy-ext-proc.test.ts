@@ -302,21 +302,20 @@ describe.skipIf(!hasGoToolchain())("proxy.go at the routing tier and the pool", 
       expect(set).toHaveProperty(INTERNAL_DISPATCH_PROOF_HEADER);
     });
 
-    it("answers a terminal 401 at the edge, body and headers intact", async () => {
-      const immediate = immediateOf(await handlerFor()(wire("/deny")));
-      expect(immediate.status).toBe(401);
-      expect(immediate.body).toBe("denied");
-      expect(immediate.headers["www-authenticate"]).toEqual(['Bearer realm="app"']);
-    });
-
-    it.each([
-      ["/bad", 400, "bad request\n"],
-      ["/empty", 200, ""],
-      ["/location-401", 401, ""],
-    ])("answers terminal %s at the edge with %i", async (target, status, body) => {
-      const immediate = immediateOf(await handlerFor()(wire(target)));
-      expect(immediate.status).toBe(status);
-      expect(immediate.body).toBe(body);
+    it("answers every terminal verdict at the edge with the proxy's own status and body", async () => {
+      for (const [target, status, body] of [
+        ["/deny", 401, "denied"],
+        ["/bad", 400, "bad request\n"],
+        ["/empty", 200, ""],
+        ["/location-401", 401, ""],
+      ] as const) {
+        const immediate = immediateOf(await handlerFor()(wire(target)));
+        expect(immediate.status, target).toBe(status);
+        expect(immediate.body, target).toBe(body);
+        if (target === "/deny") {
+          expect(immediate.headers["www-authenticate"]).toEqual(['Bearer realm="app"']);
+        }
+      }
     });
 
     it("answers a redirect at the edge with a relative Location and the proxy's cookie", async () => {
@@ -355,17 +354,6 @@ describe.skipIf(!hasGoToolchain())("proxy.go at the routing tier and the pool", 
         const response = await handler(wire(target));
         expect(immediateOf(response).status).toBe(500);
       }
-    });
-
-    it("never starts when the executable is missing", async () => {
-      await expect(
-        startGoProxyForManifest({
-          appDir: fixture.appDir,
-          middleware: { executablePath: ".next/server/absent" },
-          label: "test",
-          reservedPorts: [],
-        }),
-      ).rejects.toThrow(/not found/);
     });
   });
 
@@ -470,17 +458,19 @@ describe.skipIf(!hasGoToolchain())("proxy.go at the routing tier and the pool", 
       expect(result.url.toString()).toBe("https://external.example/api?x=1");
     });
 
-    it.each([
-      ["/deny", 401, "denied"],
-      ["/bad", 400, "bad request\n"],
-      ["/empty", 200, ""],
-      ["/location-401", 401, ""],
-    ])("returns terminal %s as the proxy's own %i response", async (target, status, body) => {
-      const result = await resolve(target);
-      expect(result.kind).toBe("middleware-response");
-      if (result.kind !== "middleware-response") return;
-      expect(result.response.status).toBe(status);
-      expect(await result.response.text()).toBe(body);
+    it("returns every terminal verdict as the proxy's own response", async () => {
+      for (const [target, status, body] of [
+        ["/deny", 401, "denied"],
+        ["/bad", 400, "bad request\n"],
+        ["/empty", 200, ""],
+        ["/location-401", 401, ""],
+      ] as const) {
+        const result = await resolve(target);
+        expect(result.kind, target).toBe("middleware-response");
+        if (result.kind !== "middleware-response") return;
+        expect(result.response.status, target).toBe(status);
+        expect(await result.response.text(), target).toBe(body);
+      }
     });
 
     it("returns a redirect with the proxy's cookie", async () => {

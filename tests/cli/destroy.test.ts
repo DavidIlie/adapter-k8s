@@ -32,7 +32,7 @@ vi.mock("../../src/cli/exec.js");
 
 function successfulDestroyCommand(args: string[]) {
   const jsonOutput = args.includes("-o") && args[args.indexOf("-o") + 1] === "json";
-  return { exitCode: 0, stdout: jsonOutput ? '{"items":[]}' : "", stderr: "" };
+  return ok(jsonOutput ? '{"items":[]}' : "");
 }
 
 // L12: control what the interactive prompt "types" per test. `queue` answers multiple
@@ -48,6 +48,66 @@ vi.mock("node:readline", () => ({
     }),
   },
 }));
+
+const ok = (stdout = "") => ({ exitCode: 0, stdout, stderr: "" });
+const fail = (stderr = "") => ({ exitCode: 1, stdout: "", stderr });
+
+// Every test gets its own project directory; suites that start from an infrastructure.json
+// write it with writeInfra() in their own beforeEach.
+let tmpDir: string;
+const infraPath = () => path.join(tmpDir, ".k8s-adapter", "infrastructure.json");
+const writeInfra = (infra: Record<string, unknown>): void =>
+  writeFileSync(infraPath(), JSON.stringify(infra));
+const readInfra = (): Record<string, unknown> => JSON.parse(readFileSync(infraPath(), "utf8"));
+/** Destroy release "my-app"; non-interactive runs need the --yes this defaults to. */
+const destroy = (options: Partial<Parameters<typeof runDestroy>[0]> = { yes: true }) =>
+  runDestroy({ projectDir: tmpDir, releaseName: "my-app", ...options });
+/** Answer some commands specially; everything else succeeds like a healthy cluster/project. */
+function onExec(
+  intercept: (cmd: string, args: string[]) => ReturnType<typeof ok> | undefined | void,
+): void {
+  vi.mocked(exec.execCapture).mockImplementation(
+    async (cmd, args) => intercept(cmd, args) ?? successfulDestroyCommand(args),
+  );
+}
+const execLines = (): string[] =>
+  vi.mocked(exec.execCapture).mock.calls.map(([, args]) => args.join(" "));
+const helmUninstalled = (): boolean =>
+  vi
+    .mocked(exec.execCapture)
+    .mock.calls.some(([cmd, args]) => cmd === "helm" && args.includes("uninstall"));
+/** Whether anything destructive ran (helm uninstall, any delete, a bucket rm). */
+const anythingDeleted = (): boolean =>
+  execLines().some((line) => /uninstall|delete|\brm\b/.test(line));
+/** vitest's stdin is not a TTY; this makes the confirmation prompts reachable (reset after each test). */
+const interactive = (): void => {
+  Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+};
+const printedOutput = (): string =>
+  [...vi.mocked(console.log).mock.calls, ...vi.mocked(console.warn).mock.calls]
+    .map((call) => String(call[0]))
+    .join("\n");
+
+beforeEach(() => {
+  tmpDir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-destroy-test-"));
+  mkdirSync(path.join(tmpDir, ".k8s-adapter"), { recursive: true });
+  vi.clearAllMocks();
+  mockAnswer.value = "";
+  mockAnswer.queue = [];
+  onExec(() => undefined);
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.spyOn(process, "exit").mockImplementation(((code?: string | number | null) => {
+    throw new Error(`process.exit(${code})`);
+  }) as never);
+});
+afterEach(() => {
+  Object.defineProperty(process.stdin, "isTTY", { value: undefined, configurable: true });
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  rmSync(tmpDir, { recursive: true, force: true });
+});
 
 describe("isAlreadyGoneError", () => {
   it("treats genuine not-found errors as already deleted", () => {
@@ -137,14 +197,14 @@ describe("composition-plan cleanup", () => {
       },
     };
     vi.mocked(exec.execCapture)
-      .mockResolvedValueOnce({
-        exitCode: 0,
-        stdout: JSON.stringify({
-          metadata: { labels: { "adapter-k8s.dev/release": "my-app" } },
-        }),
-        stderr: "",
-      })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: "", stderr: "" });
+      .mockResolvedValueOnce(
+        ok(
+          JSON.stringify({
+            metadata: { labels: { "adapter-k8s.dev/release": "my-app" } },
+          }),
+        ),
+      )
+      .mockResolvedValueOnce(ok());
     await expect(removePlannedKubernetesObject(owned, false)).resolves.toBeNull();
     expect(vi.mocked(exec.execCapture).mock.calls[1]).toEqual([
       "kubectl",
@@ -153,25 +213,21 @@ describe("composition-plan cleanup", () => {
     ]);
 
     vi.mocked(exec.execCapture).mockReset();
-    vi.mocked(exec.execCapture).mockResolvedValue({
-      exitCode: 0,
-      stdout: JSON.stringify({
-        metadata: { labels: { "adapter-k8s.dev/release": "another-app" } },
-      }),
-      stderr: "",
-    });
+    vi.mocked(exec.execCapture).mockResolvedValue(
+      ok(
+        JSON.stringify({
+          metadata: { labels: { "adapter-k8s.dev/release": "another-app" } },
+        }),
+      ),
+    );
     await expect(removePlannedKubernetesObject(owned, false)).resolves.toMatch(
       /ownership label.*does not match/i,
     );
-    expect(vi.mocked(exec.execCapture)).toHaveBeenCalledTimes(1);
+    expect(exec.execCapture).toHaveBeenCalledTimes(1);
   });
 });
 
 describe("runDestroy — composition-plan trust boundary", () => {
-  let tmpDir: string;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let warnSpy: ReturnType<typeof vi.spyOn>;
-
   const targetFingerprint = (plan: CompositionPlan) => plan.target.fingerprint;
 
   function plan(options: {
@@ -282,16 +338,12 @@ describe("runDestroy — composition-plan trust boundary", () => {
       plans.map((value) => [compositionPlanConfigMapName("my-app", value.metadata.buildId), value]),
     );
     vi.mocked(exec.execCapture).mockImplementation(async (command, args) => {
-      if (command === "gcloud") return { exitCode: 0, stdout: "", stderr: "" };
+      if (command === "gcloud") return ok();
       if (command === "kubectl" && args.join(" ") === "config current-context") {
-        return { exitCode: 0, stdout: "home\n", stderr: "" };
+        return ok("home\n");
       }
       if (command === "kubectl" && args.at(-1) === "/version") {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({ gitVersion: "v1.35.0" }),
-          stderr: "",
-        };
+        return ok(JSON.stringify({ gitVersion: "v1.35.0" }));
       }
       const discovery = new Map<string, Array<{ name: string; kind: string }>>([
         ["/api/v1", [{ name: "services", kind: "Service" }]],
@@ -305,22 +357,14 @@ describe("runDestroy — composition-plan trust boundary", () => {
         ["/apis/discovery.k8s.io/v1", [{ name: "endpointslices", kind: "EndpointSlice" }]],
       ]);
       if (command === "kubectl" && discovery.has(args.at(-1)!)) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({ resources: discovery.get(args.at(-1)!) }),
-          stderr: "",
-        };
+        return ok(JSON.stringify({ resources: discovery.get(args.at(-1)!) }));
       }
       if (command === "kubectl" && args.includes("my-app-adapter-state")) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({ data: { "state.json": JSON.stringify(state) } }),
-          stderr: "",
-        };
+        return ok(JSON.stringify({ data: { "state.json": JSON.stringify(state) } }));
       }
       if (command === "kubectl" && args[0] === "get" && args[1] === "configmap") {
         const value = plansByName.get(args[2]!);
-        if (value) return { exitCode: 0, stdout: planConfigMap(value), stderr: "" };
+        if (value) return ok(planConfigMap(value));
       }
       if (
         command === "kubectl" &&
@@ -332,38 +376,19 @@ describe("runDestroy — composition-plan trust boundary", () => {
           ),
         )
       ) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             metadata: { labels: { "adapter-k8s.dev/release": "my-app" } },
           }),
-          stderr: "",
-        };
+        );
       }
       return successfulDestroyCommand(args);
     });
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
+    await destroy();
   }
 
-  beforeEach(() => {
-    tmpDir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-plan-trust-"));
-    mkdirSync(path.join(tmpDir, ".k8s-adapter"), { recursive: true });
-    vi.clearAllMocks();
-    logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    vi.spyOn(console, "error").mockImplementation(() => {});
-  });
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-    rmSync(tmpDir, { recursive: true, force: true });
-  });
-
   it("uses the verified plan namespace instead of stale infrastructure", async () => {
-    writeFileSync(
-      path.join(tmpDir, ".k8s-adapter", "infrastructure.json"),
-      JSON.stringify({ releaseName: "my-app", namespace: "wrong-namespace" }),
-    );
+    writeInfra({ releaseName: "my-app", namespace: "wrong-namespace" });
     const value = plan({ buildId: "build-2", namespace: "apps" });
     authorizeExternalCleanupLocally(value);
 
@@ -382,9 +407,7 @@ describe("runDestroy — composition-plan trust boundary", () => {
       plan({ buildId: "build-2", releaseName: "another-app", namespace: "apps" }),
     );
 
-    await expect(
-      runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true }),
-    ).rejects.toThrow(/Composition-plan release mismatch/);
+    await expect(destroy()).rejects.toThrow(/Composition-plan release mismatch/);
     expect(exec.execCapture).not.toHaveBeenCalled();
   });
 
@@ -396,12 +419,15 @@ describe("runDestroy — composition-plan trust boundary", () => {
     expect(vi.mocked(exec.execCapture).mock.calls.some(([command]) => command === "gcloud")).toBe(
       false,
     );
-    expect(vi.mocked(exec.execCapture)).toHaveBeenCalledWith(
+    expect(exec.execCapture).toHaveBeenCalledWith(
       "kubectl",
       ["delete", "configmaps", "custom-config", "-n", "default", "--ignore-not-found"],
       expect.objectContaining({ timeoutMs: expect.any(Number) }),
     );
-    const warnings = warnSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    const warnings = vi
+      .mocked(console.warn)
+      .mock.calls.map((call) => String(call[0]))
+      .join("\n");
     expect(warnings).toContain("External cleanup was NOT executed");
     expect(warnings).toContain(
       'global address "planted-ip": gcloud compute addresses delete planted-ip --global --project=project-123 --quiet',
@@ -414,7 +440,7 @@ describe("runDestroy — composition-plan trust boundary", () => {
 
     await destroyFromClusterPlans([value]);
 
-    expect(vi.mocked(exec.execCapture)).toHaveBeenCalledWith(
+    expect(exec.execCapture).toHaveBeenCalledWith(
       "gcloud",
       [
         "compute",
@@ -427,7 +453,9 @@ describe("runDestroy — composition-plan trust boundary", () => {
       ],
       expect.objectContaining({ timeoutMs: expect.any(Number) }),
     );
-    expect(warnSpy.mock.calls.flat().join("\n")).not.toContain("External cleanup was NOT executed");
+    expect(vi.mocked(console.warn).mock.calls.flat().join("\n")).not.toContain(
+      "External cleanup was NOT executed",
+    );
   });
 
   it("prints the exact union of retained resources from current and previous plans", async () => {
@@ -463,7 +491,10 @@ describe("runDestroy — composition-plan trust boundary", () => {
       }),
     ]);
 
-    const output = logSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    const output = vi
+      .mocked(console.log)
+      .mock.calls.map((call) => String(call[0]))
+      .join("\n");
     const clusterLine =
       '    • GKE cluster "shared-cluster": gcloud container clusters delete shared-cluster --region europe-west2 --project project-123';
     expect(output.split(clusterLine)).toHaveLength(2);
@@ -477,10 +508,6 @@ describe("runDestroy — composition-plan trust boundary", () => {
 });
 
 describe("runDestroy — confirmation gate (L12)", () => {
-  let tmpDir: string;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let warnSpy: ReturnType<typeof vi.spyOn>;
-
   const INFRA = {
     projectId: "deploy-project",
     region: "us-central1",
@@ -488,70 +515,31 @@ describe("runDestroy — confirmation gate (L12)", () => {
   };
 
   beforeEach(() => {
-    tmpDir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-destroy-test-"));
-    mkdirSync(path.join(tmpDir, ".k8s-adapter"), { recursive: true });
-    writeFileSync(path.join(tmpDir, ".k8s-adapter", "infrastructure.json"), JSON.stringify(INFRA));
-    vi.clearAllMocks();
-    vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) =>
-      successfulDestroyCommand(args),
-    );
-    logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    vi.spyOn(console, "error").mockImplementation(() => {});
+    writeInfra(INFRA);
   });
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-    rmSync(tmpDir, { recursive: true, force: true });
-  });
-
-  function printedOutput(): string {
-    return [...logSpy.mock.calls, ...warnSpy.mock.calls].map((c) => String(c[0])).join("\n");
-  }
 
   it("refuses to destroy non-interactively without --yes", async () => {
     // vitest runs with a non-TTY stdin
-    await expect(runDestroy({ projectDir: tmpDir, releaseName: "my-app" })).rejects.toThrow(
-      /--yes/,
-    );
+    await expect(destroy({})).rejects.toThrow(/--yes/);
 
     // Nothing may have been deleted.
-    const calls = vi.mocked(exec.execCapture).mock.calls.map(([, args]) => args.join(" "));
-    expect(
-      calls.some((a) => a.includes("uninstall") || a.includes("delete") || a.includes("rm")),
-    ).toBe(false);
-  });
-
-  it("--yes skips the prompt and deletes", async () => {
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
-
-    const calls = vi.mocked(exec.execCapture).mock.calls;
-    // helm is called via execCapture with ["uninstall", "my-app"]
-    expect(calls.some(([cmd, args]) => cmd === "helm" && args.includes("uninstall"))).toBe(true);
-    // custom role delete included
-    expect(calls.some(([, args]) => args.join(" ").includes("iam roles delete"))).toBe(true);
+    expect(anythingDeleted()).toBe(false);
   });
 
   it("refuses incomplete cache coordinates before deleting any resource", async () => {
-    writeFileSync(
-      path.join(tmpDir, ".k8s-adapter", "infrastructure.json"),
-      JSON.stringify({ ...INFRA, cacheRegion: "europe-west1" }),
+    writeInfra({ ...INFRA, cacheRegion: "europe-west1" });
+
+    await expect(destroy()).rejects.toThrow(
+      /incomplete managed-cache identity.*cacheProjectId=undefined/s,
     );
 
-    await expect(
-      runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true }),
-    ).rejects.toThrow(/incomplete managed-cache identity.*cacheProjectId=undefined/s);
-
-    expect(vi.mocked(exec.execCapture)).not.toHaveBeenCalled();
+    expect(exec.execCapture).not.toHaveBeenCalled();
   });
 
   it("deletes a fully identified cache even when the cluster project is absent", async () => {
-    writeFileSync(
-      path.join(tmpDir, ".k8s-adapter", "infrastructure.json"),
-      JSON.stringify({ cacheProjectId: "cache-project", cacheRegion: "europe-west1" }),
-    );
+    writeInfra({ cacheProjectId: "cache-project", cacheRegion: "europe-west1" });
 
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
+    await destroy();
 
     const cacheDelete = vi
       .mocked(exec.execCapture)
@@ -565,58 +553,40 @@ describe("runDestroy — confirmation gate (L12)", () => {
   });
 
   it("clears cache coordinates only after confirmed deletion", async () => {
-    writeFileSync(
-      path.join(tmpDir, ".k8s-adapter", "infrastructure.json"),
-      JSON.stringify({
-        ...INFRA,
-        cacheProjectId: "cache-project",
-        cacheRegion: "europe-west1",
-        cacheProvisioningPending: "true",
-      }),
-    );
+    writeInfra({
+      ...INFRA,
+      cacheProjectId: "cache-project",
+      cacheRegion: "europe-west1",
+      cacheProvisioningPending: "true",
+    });
 
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
+    await destroy();
 
-    const persisted = JSON.parse(
-      readFileSync(path.join(tmpDir, ".k8s-adapter", "infrastructure.json"), "utf8"),
-    );
+    const persisted = readInfra();
     expect(persisted).not.toHaveProperty("cacheProjectId");
     expect(persisted).not.toHaveProperty("cacheRegion");
     expect(persisted).not.toHaveProperty("cacheProvisioningPending");
   });
 
   it("preserves cache coordinates and fails when the coordination claim cannot be deleted", async () => {
-    writeFileSync(
-      path.join(tmpDir, ".k8s-adapter", "infrastructure.json"),
-      JSON.stringify({
-        ...INFRA,
-        cacheProjectId: "cache-project",
-        cacheRegion: "europe-west1",
-        cacheProvisioningPending: "true",
-      }),
-    );
-    vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
-      if (
-        cmd === "kubectl" &&
-        args[0] === "delete" &&
-        args[1] === "configmap" &&
-        args[2] === "my-app-cache-identity"
-      ) {
-        return { exitCode: 1, stdout: "", stderr: "forbidden by RBAC" };
-      }
-      return successfulDestroyCommand(args);
+    writeInfra({
+      ...INFRA,
+      cacheProjectId: "cache-project",
+      cacheRegion: "europe-west1",
+      cacheProvisioningPending: "true",
     });
-    vi.spyOn(process, "exit").mockImplementation(((code?: string | number | null) => {
-      throw new Error(`process.exit(${code})`);
-    }) as never);
-
-    await expect(
-      runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true }),
-    ).rejects.toThrow("process.exit(1)");
-
-    const persisted = JSON.parse(
-      readFileSync(path.join(tmpDir, ".k8s-adapter", "infrastructure.json"), "utf8"),
+    onExec((cmd, args) =>
+      cmd === "kubectl" &&
+      args[0] === "delete" &&
+      args[1] === "configmap" &&
+      args[2] === "my-app-cache-identity"
+        ? fail("forbidden by RBAC")
+        : undefined,
     );
+
+    await expect(destroy()).rejects.toThrow("process.exit(1)");
+
+    const persisted = readInfra();
     expect(persisted).toMatchObject({
       cacheProjectId: "cache-project",
       cacheRegion: "europe-west1",
@@ -625,70 +595,44 @@ describe("runDestroy — confirmation gate (L12)", () => {
   });
 
   it("finishes cache cleanup when a retry finds the cloud instance already absent", async () => {
-    writeFileSync(
-      path.join(tmpDir, ".k8s-adapter", "infrastructure.json"),
-      JSON.stringify({
-        ...INFRA,
-        cacheProjectId: "cache-project",
-        cacheRegion: "europe-west1",
-      }),
-    );
-    vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "gcloud" && args.includes("delete") && args.includes("my-app-cache")) {
-        return { exitCode: 1, stdout: "", stderr: "NOT_FOUND: instance was not found" };
-      }
-      return successfulDestroyCommand(args);
+    writeInfra({
+      ...INFRA,
+      cacheProjectId: "cache-project",
+      cacheRegion: "europe-west1",
     });
-
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
-
-    const persisted = JSON.parse(
-      readFileSync(path.join(tmpDir, ".k8s-adapter", "infrastructure.json"), "utf8"),
+    onExec((cmd, args) =>
+      cmd === "gcloud" && args.includes("delete") && args.includes("my-app-cache")
+        ? fail("NOT_FOUND: instance was not found")
+        : undefined,
     );
+
+    await destroy();
+
+    const persisted = readInfra();
     expect(persisted).not.toHaveProperty("cacheProjectId");
     expect(persisted).not.toHaveProperty("cacheRegion");
   });
 
   it("prompts for the release name on a TTY and proceeds on a match", async () => {
-    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    interactive();
     mockAnswer.value = "my-app";
-    try {
-      await runDestroy({ projectDir: tmpDir, releaseName: "my-app" });
-    } finally {
-      Object.defineProperty(process.stdin, "isTTY", { value: undefined, configurable: true });
-    }
-    expect(
-      vi
-        .mocked(exec.execCapture)
-        .mock.calls.some(([cmd, args]) => cmd === "helm" && args.includes("uninstall")),
-    ).toBe(true);
+    await destroy({});
+    expect(helmUninstalled()).toBe(true);
   });
 
   it("prompts on a TTY and aborts on a mismatch without deleting anything", async () => {
-    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    interactive();
     mockAnswer.value = "not-the-release";
-    try {
-      await expect(runDestroy({ projectDir: tmpDir, releaseName: "my-app" })).rejects.toThrow(
-        /aborted/,
-      );
-    } finally {
-      Object.defineProperty(process.stdin, "isTTY", { value: undefined, configurable: true });
-    }
-    const calls = vi.mocked(exec.execCapture).mock.calls.map(([, args]) => args.join(" "));
-    expect(
-      calls.some((a) => a.includes("uninstall") || a.includes("delete") || a.includes("rm ")),
-    ).toBe(false);
+    await expect(destroy({})).rejects.toThrow(/aborted/);
+    expect(anythingDeleted()).toBe(false);
   });
 
   it("prints the target project prominently and warns on gcloud project mismatch", async () => {
-    vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) => {
-      if (args.includes("config") && args.includes("get-value")) {
-        return { exitCode: 0, stdout: "other-project\n", stderr: "" };
-      }
-      return successfulDestroyCommand(args);
-    });
+    onExec((_cmd, args) =>
+      args.includes("config") && args.includes("get-value") ? ok("other-project\n") : undefined,
+    );
 
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
+    await destroy();
 
     const out = printedOutput();
     expect(out).toContain("Target GCP project: deploy-project");
@@ -697,20 +641,13 @@ describe("runDestroy — confirmation gate (L12)", () => {
   });
 
   it("tolerates gcloud config failure (no warning, destroy proceeds)", async () => {
-    vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) => {
-      if (args.includes("config") && args.includes("get-value")) {
-        return { exitCode: 1, stdout: "", stderr: "gcloud broken" };
-      }
-      return successfulDestroyCommand(args);
-    });
+    onExec((_cmd, args) =>
+      args.includes("config") && args.includes("get-value") ? fail("gcloud broken") : undefined,
+    );
 
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
+    await destroy();
     expect(printedOutput()).not.toContain("WARNING");
-    expect(
-      vi
-        .mocked(exec.execCapture)
-        .mock.calls.some(([cmd, args]) => cmd === "helm" && args.includes("uninstall")),
-    ).toBe(true);
+    expect(helmUninstalled()).toBe(true);
   });
 
   it.each([
@@ -719,32 +656,27 @@ describe("runDestroy — confirmation gate (L12)", () => {
   ])(
     "deletes the kept routing NetworkPolicy only when it is $label (perf review r2 P2)",
     async (c) => {
-      vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
-        if (
-          cmd === "kubectl" &&
-          args[0] === "get" &&
-          args[1] === "networkpolicy" &&
-          args[2] === "my-app-routing-service"
-        ) {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              kind: "NetworkPolicy",
-              metadata: {
-                name: "my-app-routing-service",
-                labels: {
-                  "app.kubernetes.io/name": "my-app",
-                  "app.kubernetes.io/component": c.component,
+      onExec((cmd, args) =>
+        cmd === "kubectl" &&
+        args[0] === "get" &&
+        args[1] === "networkpolicy" &&
+        args[2] === "my-app-routing-service"
+          ? ok(
+              JSON.stringify({
+                kind: "NetworkPolicy",
+                metadata: {
+                  name: "my-app-routing-service",
+                  labels: {
+                    "app.kubernetes.io/name": "my-app",
+                    "app.kubernetes.io/component": c.component,
+                  },
                 },
-              },
-            }),
-            stderr: "",
-          };
-        }
-        return successfulDestroyCommand(args);
-      });
+              }),
+            )
+          : undefined,
+      );
 
-      await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
+      await destroy();
       const deleted = vi
         .mocked(exec.execCapture)
         .mock.calls.some(
@@ -759,10 +691,10 @@ describe("runDestroy — confirmation gate (L12)", () => {
   );
 
   it("dry-run enumerates every planned deletion and executes nothing", async () => {
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", dryRun: true });
+    await destroy({ dryRun: true });
 
     // Absolutely nothing executed — not even the gcloud config check.
-    expect(vi.mocked(exec.execCapture)).not.toHaveBeenCalled();
+    expect(exec.execCapture).not.toHaveBeenCalled();
 
     const out = printedOutput();
     expect(out).toContain("[dry-run] helm uninstall my-app");
@@ -783,15 +715,17 @@ describe("runDestroy — confirmation gate (L12)", () => {
     expect(out).toContain("[dry-run] gcloud compute health-checks delete");
     expect(out).toContain("[dry-run] gcloud compute addresses delete");
     expect(out).toContain(`[dry-run] gcloud iam roles delete ${deployExtRoleId("my-app")}`);
+    // Cluster steps are planned, never run: pinning would mutate the operator's kubeconfig.
+    expect(out).toContain(
+      `[dry-run] Skipping "gcloud container clusters get-credentials" (it would mutate your kubeconfig).`,
+    );
+    expect(out).toContain("[dry-run] kubectl delete configmap -n default -l");
   });
 
   it("targets the configured namespace for release-scoped Kubernetes resources", async () => {
-    writeFileSync(
-      path.join(tmpDir, ".k8s-adapter", "infrastructure.json"),
-      JSON.stringify({ ...INFRA, namespace: "apps" }),
-    );
+    writeInfra({ ...INFRA, namespace: "apps" });
 
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", dryRun: true });
+    await destroy({ dryRun: true });
 
     const out = printedOutput();
     expect(out).toContain("helm uninstall my-app --namespace apps");
@@ -799,19 +733,19 @@ describe("runDestroy — confirmation gate (L12)", () => {
     expect(out).toContain("kubectl delete secret -n apps");
   });
 
-  it("deletes the deploy, CLI, and cutover service accounts", async () => {
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
-    const deleted = vi
+  it("--yes skips the prompt and deletes the release, its custom role, and all three service accounts", async () => {
+    await destroy();
+
+    expect(helmUninstalled()).toBe(true);
+    expect(execLines().some((line) => line.includes("iam roles delete"))).toBe(true);
+    const deletedAccounts = vi
       .mocked(exec.execCapture)
       .mock.calls.filter(
         ([cmd, args]) =>
-          cmd === "gcloud" &&
-          args[0] === "iam" &&
-          args[1] === "service-accounts" &&
-          args[2] === "delete",
+          cmd === "gcloud" && args.slice(0, 3).join(" ") === "iam service-accounts delete",
       )
       .map(([, args]) => args[3]);
-    expect(deleted).toEqual([
+    expect(deletedAccounts).toEqual([
       "my-app-deploy@deploy-project.iam.gserviceaccount.com",
       "my-app-cli@deploy-project.iam.gserviceaccount.com",
       cutoverCloudAccountEmail("my-app", "default", "deploy-project"),
@@ -821,59 +755,32 @@ describe("runDestroy — confirmation gate (L12)", () => {
   it("treats a missing CLI service account as normal, not a failure", async () => {
     // The expected state for any release inited BEFORE the S6 split: `<release>-cli` was never
     // created, so its deletion 404s and must not be reported as a leftover resource.
-    vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) => {
-      if (
-        args.includes("service-accounts") &&
-        args.includes("my-app-cli@deploy-project.iam.gserviceaccount.com")
-      ) {
-        return { exitCode: 1, stdout: "", stderr: "NOT_FOUND: Unknown service account" };
-      }
-      return successfulDestroyCommand(args);
-    });
+    onExec((_cmd, args) =>
+      args.includes("service-accounts") &&
+      args.includes("my-app-cli@deploy-project.iam.gserviceaccount.com")
+        ? fail("NOT_FOUND: Unknown service account")
+        : undefined,
+    );
 
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
+    await destroy();
     const out = printedOutput();
     expect(out).toContain("(service account not found or already deleted)");
     expect(out).not.toContain("WARNING: service account deletion failed");
     expect(out).not.toContain('my-app-cli@deploy-project.iam.gserviceaccount.com"');
   });
-
-  it("dry-run skips the confirmation gate entirely", async () => {
-    // No --yes, non-TTY — must still succeed because dry-run deletes nothing.
-    await expect(
-      runDestroy({ projectDir: tmpDir, releaseName: "my-app", dryRun: true }),
-    ).resolves.toBeUndefined();
-  });
 });
 
 describe("runDestroy — kubectl context pinning", () => {
-  let tmpDir: string;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-
   const INFRA = { projectId: "deploy-project", region: "us-central1" };
 
   beforeEach(() => {
-    tmpDir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-destroy-test-"));
-    mkdirSync(path.join(tmpDir, ".k8s-adapter"), { recursive: true });
-    writeFileSync(path.join(tmpDir, ".k8s-adapter", "infrastructure.json"), JSON.stringify(INFRA));
-    vi.clearAllMocks();
-    vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) =>
-      successfulDestroyCommand(args),
-    );
-    logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    vi.spyOn(console, "warn").mockImplementation(() => {});
-    vi.spyOn(console, "error").mockImplementation(() => {});
-  });
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-    rmSync(tmpDir, { recursive: true, force: true });
+    writeInfra(INFRA);
   });
 
   it("runs get-credentials BEFORE helm uninstall", async () => {
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
+    await destroy();
 
-    const calls = vi.mocked(exec.execCapture).mock.calls.map(([, args]) => args.join(" "));
+    const calls = execLines();
     const credIdx = calls.findIndex((a) => a.includes("get-credentials"));
     const helmIdx = calls.findIndex((a) => a.includes("uninstall"));
     expect(credIdx).toBeGreaterThanOrEqual(0);
@@ -881,71 +788,28 @@ describe("runDestroy — kubectl context pinning", () => {
     // ...and it targets this release's cluster explicitly.
     expect(calls[credIdx]).toContain("my-app-cluster");
     expect(calls[credIdx]).toContain("--project deploy-project");
+    expect(calls[helmIdx]).toContain("--namespace default");
   });
 
   it("aborts before ANY deletion when get-credentials fails", async () => {
-    vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) => {
-      if (args.includes("get-credentials")) {
-        return { exitCode: 1, stdout: "", stderr: "cluster not found" };
-      }
-      return successfulDestroyCommand(args);
-    });
-
-    await expect(
-      runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true }),
-    ).rejects.toThrow(/Failed to connect to cluster "my-app-cluster"/);
-    const calls = vi.mocked(exec.execCapture).mock.calls.map(([, args]) => args.join(" "));
-    expect(
-      calls.some((a) => a.includes("uninstall") || a.includes("delete") || a.includes("rm -r")),
-    ).toBe(false);
-  });
-
-  it("helm uninstall is pinned to the default namespace", async () => {
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
-    const helm = vi
-      .mocked(exec.execCapture)
-      .mock.calls.find(([cmd, args]) => cmd === "helm" && args.includes("uninstall"));
-    expect(helm?.[1]).toContain("--namespace");
-    expect(helm?.[1]).toContain("default");
-  });
-
-  it("dry-run does not run get-credentials and prints the skip line", async () => {
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", dryRun: true });
-    expect(vi.mocked(exec.execCapture)).not.toHaveBeenCalled();
-    const out = logSpy.mock.calls.map((c) => String(c[0])).join("\n");
-    expect(out).toContain(
-      `[dry-run] Skipping "gcloud container clusters get-credentials" (it would mutate your kubeconfig).`,
+    onExec((_cmd, args) =>
+      args.includes("get-credentials") ? fail("cluster not found") : undefined,
     );
+
+    await expect(destroy()).rejects.toThrow(/Failed to connect to cluster "my-app-cluster"/);
+    expect(anythingDeleted()).toBe(false);
   });
 });
 
 describe("runDestroy — adapter state ConfigMap cleanup", () => {
-  let tmpDir: string;
-  let warnSpy: ReturnType<typeof vi.spyOn>;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-
   const INFRA = { projectId: "deploy-project", region: "us-central1" };
 
   beforeEach(() => {
-    tmpDir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-destroy-test-"));
-    mkdirSync(path.join(tmpDir, ".k8s-adapter"), { recursive: true });
-    writeFileSync(path.join(tmpDir, ".k8s-adapter", "infrastructure.json"), JSON.stringify(INFRA));
-    vi.clearAllMocks();
-    vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) =>
-      successfulDestroyCommand(args),
-    );
-    logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    vi.spyOn(console, "error").mockImplementation(() => {});
-  });
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-    rmSync(tmpDir, { recursive: true, force: true });
+    writeInfra(INFRA);
   });
 
   it("deletes the adapter state ConfigMaps (state + routing-manifest snapshots) after helm uninstall", async () => {
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
+    await destroy();
 
     const calls = vi.mocked(exec.execCapture).mock.calls;
     const cmDelete = calls.find(
@@ -969,28 +833,20 @@ describe("runDestroy — adapter state ConfigMap cleanup", () => {
   it("counts an adapter state ConfigMap delete failure and preserves local state", async () => {
     const localState = path.join(tmpDir, ".k8s-adapter", "state.json");
     writeFileSync(localState, JSON.stringify({ buildId: "old", previousBuildId: null }));
-    vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
-      if (
-        cmd === "kubectl" &&
-        args[0] === "delete" &&
-        args[1] === "configmap" &&
-        args.includes("app.kubernetes.io/name=my-app,app.kubernetes.io/managed-by=adapter-k8s")
-      ) {
-        return { exitCode: 1, stdout: "", stderr: "forbidden by RBAC" };
-      }
-      return successfulDestroyCommand(args);
-    });
-    vi.spyOn(process, "exit").mockImplementation(((code?: string | number | null) => {
-      throw new Error(`process.exit(${code})`);
-    }) as never);
+    onExec((cmd, args) =>
+      cmd === "kubectl" &&
+      args[0] === "delete" &&
+      args[1] === "configmap" &&
+      args.includes("app.kubernetes.io/name=my-app,app.kubernetes.io/managed-by=adapter-k8s")
+        ? fail("forbidden by RBAC")
+        : undefined,
+    );
 
-    await expect(
-      runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true }),
-    ).rejects.toThrow("process.exit(1)");
+    await expect(destroy()).rejects.toThrow("process.exit(1)");
     expect(
-      warnSpy.mock.calls.some((c) =>
-        String(c[0]).includes("could not delete adapter state ConfigMaps"),
-      ),
+      vi
+        .mocked(console.warn)
+        .mock.calls.some((c) => String(c[0]).includes("could not delete adapter state ConfigMaps")),
     ).toBe(true);
     expect(existsSync(localState)).toBe(true);
   });
@@ -1002,19 +858,13 @@ describe("runDestroy — adapter state ConfigMap cleanup", () => {
   ])("counts a retained %s delete failure", async (_description, selector) => {
     const localState = path.join(tmpDir, ".k8s-adapter", "state.json");
     writeFileSync(localState, JSON.stringify({ buildId: "old", previousBuildId: null }));
-    vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "kubectl" && args[0] === "delete" && args.some((arg) => arg.includes(selector))) {
-        return { exitCode: 1, stdout: "", stderr: "forbidden by RBAC" };
-      }
-      return successfulDestroyCommand(args);
-    });
-    vi.spyOn(process, "exit").mockImplementation(((code?: string | number | null) => {
-      throw new Error(`process.exit(${code})`);
-    }) as never);
+    onExec((cmd, args) =>
+      cmd === "kubectl" && args[0] === "delete" && args.some((arg) => arg.includes(selector))
+        ? fail("forbidden by RBAC")
+        : undefined,
+    );
 
-    await expect(
-      runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true }),
-    ).rejects.toThrow("process.exit(1)");
+    await expect(destroy()).rejects.toThrow("process.exit(1)");
     expect(existsSync(localState)).toBe(true);
   });
 
@@ -1029,13 +879,9 @@ describe("runDestroy — adapter state ConfigMap cleanup", () => {
     writeFileSync(defaultState, "{}");
     writeFileSync(otherVariant, "{}");
     writeFileSync(path.join(stateDir, "infrastructure.production.json"), JSON.stringify(INFRA));
-    process.env.ADAPTER_K8S_CONFIG = "production";
+    vi.stubEnv("ADAPTER_K8S_CONFIG", "production");
 
-    try {
-      await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
-    } finally {
-      delete process.env.ADAPTER_K8S_CONFIG;
-    }
+    await destroy();
 
     expect(existsSync(currentState)).toBe(false);
     expect(existsSync(currentTemp)).toBe(false);
@@ -1044,58 +890,25 @@ describe("runDestroy — adapter state ConfigMap cleanup", () => {
     expect(existsSync(path.join(stateDir, "infrastructure.json"))).toBe(true);
     expect(existsSync(path.join(stateDir, "infrastructure.production.json"))).toBe(true);
   });
-
-  it("dry-run prints the ConfigMap delete without executing it", async () => {
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", dryRun: true });
-    expect(vi.mocked(exec.execCapture)).not.toHaveBeenCalled();
-    const out = logSpy.mock.calls.map((c) => String(c[0])).join("\n");
-    expect(out).toContain("[dry-run] kubectl delete configmap -n default -l");
-  });
 });
 
 describe("runDestroy — unpinnable kubectl context (C1)", () => {
-  let tmpDir: string;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let warnSpy: ReturnType<typeof vi.spyOn>;
-
   // No region → context pinning is impossible.
   const INFRA_NO_REGION = { projectId: "deploy-project" };
 
   beforeEach(() => {
-    tmpDir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-destroy-test-"));
-    mkdirSync(path.join(tmpDir, ".k8s-adapter"), { recursive: true });
-    writeFileSync(
-      path.join(tmpDir, ".k8s-adapter", "infrastructure.json"),
-      JSON.stringify(INFRA_NO_REGION),
+    writeInfra(INFRA_NO_REGION);
+    onExec((_cmd, args) =>
+      args.includes("current-context")
+        ? ok("gke_other-project_us-west1_some-cluster\n")
+        : undefined,
     );
-    vi.clearAllMocks();
-    mockAnswer.value = "";
-    mockAnswer.queue = [];
-    vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) => {
-      if (args.includes("current-context")) {
-        return { exitCode: 0, stdout: "gke_other-project_us-west1_some-cluster\n", stderr: "" };
-      }
-      return successfulDestroyCommand(args);
-    });
-    logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    vi.spyOn(console, "error").mockImplementation(() => {});
   });
-
-  afterEach(() => {
-    mockAnswer.queue = [];
-    vi.restoreAllMocks();
-    rmSync(tmpDir, { recursive: true, force: true });
-  });
-
-  function printedOutput(): string {
-    return [...logSpy.mock.calls, ...warnSpy.mock.calls].map((c) => String(c[0])).join("\n");
-  }
 
   it("--yes: prints the CURRENT kubectl context loudly and proceeds without pinning", async () => {
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
+    await destroy();
 
-    const calls = vi.mocked(exec.execCapture).mock.calls.map(([, args]) => args.join(" "));
+    const calls = execLines();
     // Pinning never ran (nothing to pin with)...
     expect(calls.some((a) => a.includes("get-credentials"))).toBe(false);
     // ...but the current context was fetched and surfaced before anything was deleted.
@@ -1109,58 +922,29 @@ describe("runDestroy — unpinnable kubectl context (C1)", () => {
   });
 
   it("TTY: requires explicit confirmation of the current context before deleting", async () => {
-    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    interactive();
     mockAnswer.queue = ["my-app", "yes"]; // release-name gate, then context confirmation
-    try {
-      await runDestroy({ projectDir: tmpDir, releaseName: "my-app" });
-    } finally {
-      Object.defineProperty(process.stdin, "isTTY", { value: undefined, configurable: true });
-    }
-    expect(
-      vi
-        .mocked(exec.execCapture)
-        .mock.calls.some(([cmd, args]) => cmd === "helm" && args.includes("uninstall")),
-    ).toBe(true);
+    await destroy({});
+    expect(helmUninstalled()).toBe(true);
   });
 
   it("TTY: aborts without deleting anything when the context is NOT confirmed", async () => {
-    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    interactive();
     mockAnswer.queue = ["my-app", "no"];
-    try {
-      await expect(runDestroy({ projectDir: tmpDir, releaseName: "my-app" })).rejects.toThrow(
-        /kubectl context was not confirmed/,
-      );
-    } finally {
-      Object.defineProperty(process.stdin, "isTTY", { value: undefined, configurable: true });
-    }
-    const calls = vi.mocked(exec.execCapture).mock.calls.map(([, args]) => args.join(" "));
-    expect(
-      calls.some((a) => a.includes("uninstall") || a.includes("delete") || a.includes("rm -r")),
-    ).toBe(false);
-  });
-
-  it("non-TTY without --yes refuses (context cannot be confirmed)", async () => {
-    // The release-name gate already requires --yes non-interactively; with --yes the
-    // context confirmation is skipped too — so exercise the context gate directly by
-    // simulating a TTY release-name confirmation... not possible non-interactively.
-    // What must hold: without --yes on a non-TTY stdin, destroy never reaches deletion.
-    await expect(runDestroy({ projectDir: tmpDir, releaseName: "my-app" })).rejects.toThrow(
-      /--yes/,
-    );
-    const calls = vi.mocked(exec.execCapture).mock.calls.map(([, args]) => args.join(" "));
-    expect(calls.some((a) => a.includes("uninstall") || a.includes("delete"))).toBe(false);
+    await expect(destroy({})).rejects.toThrow(/kubectl context was not confirmed/);
+    expect(anythingDeleted()).toBe(false);
   });
 
   it("dry-run prints that pinning is impossible without executing anything", async () => {
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", dryRun: true });
-    expect(vi.mocked(exec.execCapture)).not.toHaveBeenCalled();
+    await destroy({ dryRun: true });
+    expect(exec.execCapture).not.toHaveBeenCalled();
     const out = printedOutput();
     expect(out).toContain("kubectl context pinning is impossible");
   });
 
   it("missing infrastructure.json entirely also triggers the context confirmation", async () => {
     rmSync(path.join(tmpDir, ".k8s-adapter", "infrastructure.json"));
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
+    await destroy();
     const out = printedOutput();
     expect(out).toContain("could NOT be pinned");
     expect(out).toContain("gke_other-project_us-west1_some-cluster");
@@ -1175,30 +959,12 @@ describe("runDestroy — unpinnable kubectl context (C1)", () => {
 // helm-owned (`managed-by: Helm`) rather than carrying the adapter's own managed-by label.
 // ---------------------------------------------------------------------------
 describe("destroy: retained internal-dispatch Secrets", () => {
-  let tmpDir: string;
-
   beforeEach(() => {
-    tmpDir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-destroy-secret-"));
-    mkdirSync(path.join(tmpDir, ".k8s-adapter"), { recursive: true });
-    writeFileSync(
-      path.join(tmpDir, ".k8s-adapter", "infrastructure.json"),
-      JSON.stringify({ projectId: "deploy-project", region: "us-central1" }),
-    );
-    vi.clearAllMocks();
-    vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) =>
-      successfulDestroyCommand(args),
-    );
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    vi.spyOn(console, "error").mockImplementation(() => {});
-  });
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-    rmSync(tmpDir, { recursive: true, force: true });
+    writeInfra({ projectId: "deploy-project", region: "us-central1" });
   });
 
   it("sweeps them by component label, which helm uninstall leaves behind", async () => {
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
+    await destroy();
 
     const del = vi
       .mocked(exec.execCapture)
@@ -1218,7 +984,7 @@ describe("destroy: retained internal-dispatch Secrets", () => {
   });
 
   it("sweeps retained routing snapshots left behind by Helm", async () => {
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
+    await destroy();
 
     const del = vi
       .mocked(exec.execCapture)
@@ -1240,17 +1006,12 @@ describe("destroy: retained internal-dispatch Secrets", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     vi.mocked(exec.execCapture).mockImplementation((async (_c: string, args: string[]) => {
       if (args[0] === "delete" && args[1] === "secret") {
-        return { exitCode: 1, stdout: "", stderr: "forbidden" };
+        return fail("forbidden");
       }
       return successfulDestroyCommand(args);
     }) as never);
-    vi.spyOn(process, "exit").mockImplementation(((code?: string | number | null) => {
-      throw new Error(`process.exit(${code})`);
-    }) as never);
 
-    await expect(
-      runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true }),
-    ).rejects.toThrow("process.exit(1)");
+    await expect(destroy()).rejects.toThrow("process.exit(1)");
     expect(warn).toHaveBeenCalledWith(
       expect.stringMatching(/could not delete the internal-dispatch Secrets/),
     );
@@ -1259,29 +1020,8 @@ describe("destroy: retained internal-dispatch Secrets", () => {
 });
 
 describe("destroy: retained rollout resources", () => {
-  let tmpDir: string;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let errorSpy: ReturnType<typeof vi.spyOn>;
-
   beforeEach(() => {
-    tmpDir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-destroy-rollout-"));
-    mkdirSync(path.join(tmpDir, ".k8s-adapter"), { recursive: true });
-    writeFileSync(
-      path.join(tmpDir, ".k8s-adapter", "infrastructure.json"),
-      JSON.stringify({ projectId: "deploy-project", region: "us-central1", namespace: "apps" }),
-    );
-    vi.clearAllMocks();
-    vi.mocked(exec.execCapture).mockImplementation(async (_cmd, args) =>
-      successfulDestroyCommand(args),
-    );
-    logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-    vi.spyOn(console, "warn").mockImplementation(() => {});
-    errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-  });
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-    rmSync(tmpDir, { recursive: true, force: true });
+    writeInfra({ projectId: "deploy-project", region: "us-central1", namespace: "apps" });
   });
 
   function rolloutDelete(kind: "deployment" | "hpa" | "service"): string[] | undefined {
@@ -1293,16 +1033,19 @@ describe("destroy: retained rollout resources", () => {
   }
 
   it("dry-run includes the rollout-resource sweeps without executing them", async () => {
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", dryRun: true });
+    await destroy({ dryRun: true });
 
-    expect(vi.mocked(exec.execCapture)).not.toHaveBeenCalled();
-    const output = logSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(exec.execCapture).not.toHaveBeenCalled();
+    const output = vi
+      .mocked(console.log)
+      .mock.calls.map((call) => String(call[0]))
+      .join("\n");
     expect(output).toContain("[dry-run] kubectl delete deployment -n apps -l");
     expect(output).toContain("[dry-run] kubectl delete hpa -n apps -l");
   });
 
   it("deletes retained Deployments, Services and HPAs by dedicated release ownership and namespace", async () => {
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
+    await destroy();
 
     const expectedSelector =
       "adapter-k8s.dev/release=my-app," +
@@ -1329,41 +1072,31 @@ describe("destroy: retained rollout resources", () => {
   });
 
   it("treats retained rollout resources that are already gone as success", async () => {
-    vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "kubectl" && args[0] === "delete" && ["deployment", "hpa"].includes(args[1]!)) {
-        return {
-          exitCode: 1,
-          stdout: "",
-          stderr: `Error from server (NotFound): ${args[1]}s not found`,
-        };
-      }
-      return successfulDestroyCommand(args);
-    });
+    onExec((cmd, args) =>
+      cmd === "kubectl" && args[0] === "delete" && ["deployment", "hpa"].includes(args[1]!)
+        ? fail(`Error from server (NotFound): ${args[1]}s not found`)
+        : undefined,
+    );
 
-    await expect(
-      runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true }),
-    ).resolves.toBeUndefined();
+    await expect(destroy()).resolves.toBeUndefined();
     expect(rolloutDelete("deployment")).toBeDefined();
     expect(rolloutDelete("hpa")).toBeDefined();
   });
 
   it("reports a real rollout-resource deletion error as an incomplete destroy", async () => {
-    vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "kubectl" && args[0] === "delete" && args[1] === "deployment") {
-        return { exitCode: 1, stdout: "", stderr: "forbidden by RBAC" };
-      }
-      return successfulDestroyCommand(args);
-    });
-    vi.spyOn(process, "exit").mockImplementation(((code?: string | number | null) => {
-      throw new Error(`process.exit(${code})`);
-    }) as never);
-
-    await expect(
-      runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true }),
-    ).rejects.toThrow("process.exit(1)");
-    expect(errorSpy.mock.calls.map((call) => String(call[0])).join("\n")).toContain(
-      "retained pool Deployments",
+    onExec((cmd, args) =>
+      cmd === "kubectl" && args[0] === "delete" && args[1] === "deployment"
+        ? fail("forbidden by RBAC")
+        : undefined,
     );
+
+    await expect(destroy()).rejects.toThrow("process.exit(1)");
+    expect(
+      vi
+        .mocked(console.error)
+        .mock.calls.map((call) => String(call[0]))
+        .join("\n"),
+    ).toContain("retained pool Deployments");
   });
 
   it("deletes a legacy unlabeled HPA only through its exact owned Deployment target", async () => {
@@ -1371,7 +1104,7 @@ describe("destroy: retained rollout resources", () => {
     const hpaName = "my-app-web-build-a-hpa";
     const foreignDeployment = "my-app-foreign-build-a";
     const foreignHpa = "my-app-foreign-build-a-hpa";
-    vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
+    onExec((cmd, args) => {
       if (cmd === "kubectl" && args[0] === "get" && args[1] === "deployments") {
         return {
           exitCode: 0,
@@ -1430,10 +1163,8 @@ describe("destroy: retained rollout resources", () => {
         };
       }
       if (cmd === "kubectl" && args[0] === "get" && args[1] === "hpa") {
-        return {
-          exitCode: 0,
-          stderr: "",
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             items: [
               {
                 metadata: { name: hpaName },
@@ -1477,12 +1208,12 @@ describe("destroy: retained rollout resources", () => {
               },
             ],
           }),
-        };
+        );
       }
-      return successfulDestroyCommand(args);
+      return undefined;
     });
 
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
+    await destroy();
 
     const exactHpaDeletes = vi
       .mocked(exec.execCapture)
@@ -1498,15 +1229,12 @@ describe("destroy: retained rollout resources", () => {
   });
 
   it("fails honestly when legacy HPA ownership cannot be discovered through RBAC", async () => {
-    vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "kubectl" && args[0] === "get" && args[1] === "deployments") {
-        return { exitCode: 1, stdout: "", stderr: "forbidden by RBAC" };
-      }
-      return successfulDestroyCommand(args);
-    });
-    await expect(
-      runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true }),
-    ).rejects.toThrow(
+    onExec((cmd, args) =>
+      cmd === "kubectl" && args[0] === "get" && args[1] === "deployments"
+        ? fail("forbidden by RBAC")
+        : undefined,
+    );
+    await expect(destroy()).rejects.toThrow(
       /Could not discover versioned pool Deployment identities.*No resources were deleted/s,
     );
     expect(
@@ -1519,12 +1247,10 @@ describe("destroy: retained rollout resources", () => {
   });
 
   it("fails honestly when the HPA ownership listing is invalid JSON", async () => {
-    vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
+    onExec((cmd, args) => {
       if (cmd === "kubectl" && args[0] === "get" && args[1] === "deployments") {
-        return {
-          exitCode: 0,
-          stderr: "",
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             items: [
               {
                 metadata: {
@@ -1554,16 +1280,16 @@ describe("destroy: retained rollout resources", () => {
               },
             ],
           }),
-        };
+        );
       }
       if (cmd === "kubectl" && args[0] === "get" && args[1] === "hpa") {
-        return { exitCode: 0, stdout: "not-json", stderr: "" };
+        return ok("not-json");
       }
-      return successfulDestroyCommand(args);
+      return undefined;
     });
-    await expect(
-      runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true }),
-    ).rejects.toThrow(/Could not validate retained HPAs.*No resources were deleted/s);
+    await expect(destroy()).rejects.toThrow(
+      /Could not validate retained HPAs.*No resources were deleted/s,
+    );
     expect(
       vi
         .mocked(exec.execCapture)
@@ -1621,49 +1347,43 @@ describe("destroy: retained rollout resources", () => {
                 },
               },
     });
-    vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
+    onExec((cmd, args) => {
       if (cmd === "kubectl" && args[0] === "get" && args.includes("-l")) {
         if (args[1] === "service") {
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout: JSON.stringify({
+          return ok(
+            JSON.stringify({
               items: [
                 item("service", "my-app-legacy", "legacy"),
                 item("service", "my-app-routing-service", "routing-service"),
               ],
             }),
-          };
+          );
         }
         if (args[1] === "poddisruptionbudget") {
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout: JSON.stringify({
+          return ok(
+            JSON.stringify({
               items: [
                 item("poddisruptionbudget", "my-app-legacy-pdb", "legacy"),
                 item("poddisruptionbudget", "my-app-routing-service-pdb", "routing-service"),
               ],
             }),
-          };
+          );
         }
         if (args[1] === "healthcheckpolicy") {
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout: JSON.stringify({
+          return ok(
+            JSON.stringify({
               items: [
                 item("healthcheckpolicy", "my-app-legacy-hcp", "legacy"),
                 item("healthcheckpolicy", "my-app-routing-service-hcp", "routing-service"),
               ],
             }),
-          };
+          );
         }
       }
-      return successfulDestroyCommand(args);
+      return undefined;
     });
 
-    await runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true });
+    await destroy();
 
     const exactDeletes = vi
       .mocked(exec.execCapture)
@@ -1698,46 +1418,38 @@ describe("destroy: retained rollout resources", () => {
   });
 
   it("does not delete a retained stable resource whose name disagrees with its component", async () => {
-    vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "kubectl" && args[0] === "get" && args[1] === "service") {
-        return {
-          exitCode: 0,
-          stderr: "",
-          stdout: JSON.stringify({
-            items: [
-              {
-                metadata: {
-                  name: "my-app-not-legacy",
-                  labels: {
-                    "adapter-k8s.dev/release": "my-app",
-                    "app.kubernetes.io/name": "my-app",
-                    "app.kubernetes.io/component": "legacy",
+    onExec((cmd, args) =>
+      cmd === "kubectl" && args[0] === "get" && args[1] === "service"
+        ? ok(
+            JSON.stringify({
+              items: [
+                {
+                  metadata: {
+                    name: "my-app-not-legacy",
+                    labels: {
+                      "adapter-k8s.dev/release": "my-app",
+                      "app.kubernetes.io/name": "my-app",
+                      "app.kubernetes.io/component": "legacy",
+                    },
+                    annotations: {
+                      "meta.helm.sh/release-name": "my-app",
+                      "meta.helm.sh/release-namespace": "apps",
+                    },
                   },
-                  annotations: {
-                    "meta.helm.sh/release-name": "my-app",
-                    "meta.helm.sh/release-namespace": "apps",
+                  spec: {
+                    selector: {
+                      "app.kubernetes.io/name": "my-app",
+                      "app.kubernetes.io/component": "legacy",
+                    },
                   },
                 },
-                spec: {
-                  selector: {
-                    "app.kubernetes.io/name": "my-app",
-                    "app.kubernetes.io/component": "legacy",
-                  },
-                },
-              },
-            ],
-          }),
-        };
-      }
-      return successfulDestroyCommand(args);
-    });
-    vi.spyOn(process, "exit").mockImplementation(((code?: string | number | null) => {
-      throw new Error(`process.exit(${code})`);
-    }) as never);
+              ],
+            }),
+          )
+        : undefined,
+    );
 
-    await expect(
-      runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true }),
-    ).rejects.toThrow("process.exit(1)");
+    await expect(destroy()).rejects.toThrow("process.exit(1)");
     expect(
       vi
         .mocked(exec.execCapture)
@@ -1749,42 +1461,28 @@ describe("destroy: retained rollout resources", () => {
   });
 
   it("treats an absent HealthCheckPolicy API as a generic-cluster no-op", async () => {
-    vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "kubectl" && args[0] === "get" && args[1] === "healthcheckpolicy") {
-        return {
-          exitCode: 1,
-          stdout: "",
-          stderr: 'error: the server doesn\'t have a resource type "healthcheckpolicy"',
-        };
-      }
-      return successfulDestroyCommand(args);
-    });
+    onExec((cmd, args) =>
+      cmd === "kubectl" && args[0] === "get" && args[1] === "healthcheckpolicy"
+        ? fail('error: the server doesn\'t have a resource type "healthcheckpolicy"')
+        : undefined,
+    );
 
-    await expect(
-      runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true }),
-    ).resolves.toBeUndefined();
+    await expect(destroy()).resolves.toBeUndefined();
   });
 
   it("does not mistake HealthCheckPolicy RBAC denial for an absent optional API", async () => {
-    vi.mocked(exec.execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "kubectl" && args[0] === "get" && args[1] === "healthcheckpolicy") {
-        return {
-          exitCode: 1,
-          stdout: "",
-          stderr: 'forbidden: could not find the requested resource "healthcheckpolicies"',
-        };
-      }
-      return successfulDestroyCommand(args);
-    });
-    vi.spyOn(process, "exit").mockImplementation(((code?: string | number | null) => {
-      throw new Error(`process.exit(${code})`);
-    }) as never);
-
-    await expect(
-      runDestroy({ projectDir: tmpDir, releaseName: "my-app", yes: true }),
-    ).rejects.toThrow("process.exit(1)");
-    expect(errorSpy.mock.calls.map((call) => String(call[0])).join("\n")).toContain(
-      "retained stable pool HealthCheckPolicies",
+    onExec((cmd, args) =>
+      cmd === "kubectl" && args[0] === "get" && args[1] === "healthcheckpolicy"
+        ? fail('forbidden: could not find the requested resource "healthcheckpolicies"')
+        : undefined,
     );
+
+    await expect(destroy()).rejects.toThrow("process.exit(1)");
+    expect(
+      vi
+        .mocked(console.error)
+        .mock.calls.map((call) => String(call[0]))
+        .join("\n"),
+    ).toContain("retained stable pool HealthCheckPolicies");
   });
 });

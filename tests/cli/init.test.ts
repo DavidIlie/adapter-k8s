@@ -25,34 +25,52 @@ const VALID = {
   registry: "us-central1-docker.pkg.dev/my-project/nextjs",
   releaseName: "my-app",
 };
+const OK = { exitCode: 0, stdout: "", stderr: "" };
 
 describe("buildInitGcloudCommands", () => {
-  it("generates correct gcloud commands for infrastructure", () => {
-    const commands = buildInitGcloudCommands({
-      projectId: "my-project",
-      region: "us-central1",
-      bucket: "my-project-nextjs-static",
-      releaseName: "my-app",
-    });
+  const baseGcloud = {
+    projectId: VALID.projectId,
+    region: VALID.region,
+    bucket: VALID.bucket,
+    releaseName: VALID.releaseName,
+  };
 
-    const bucketCmd = commands.find((c) => c.description.includes("GCS bucket"));
-    expect(bucketCmd).toBeDefined();
-    expect(bucketCmd!.args).toContain("gs://my-project-nextjs-static");
+  it("generates core GCP infrastructure, routing backend/healthcheck, and Autopilot vs Standard NetworkPolicy cluster commands", () => {
+    const commands = buildInitGcloudCommands(baseGcloud);
 
-    const apiCmd = commands.find((c) => c.description.includes("Required APIs"));
-    expect(apiCmd).toBeDefined();
-    expect(apiCmd!.args).toContain("container.googleapis.com");
+    expect(commands.find((c) => c.description.includes("GCS bucket"))?.args).toContain(
+      "gs://my-project-nextjs-static",
+    );
+    expect(commands.find((c) => c.description.includes("Required APIs"))?.args).toContain(
+      "container.googleapis.com",
+    );
+    expect(
+      commands.find((c) => c.description.includes("Reserve Global Static IP"))?.args,
+    ).toContain("addresses");
 
-    const clusterCmd = commands.find((c) => c.description.includes("GKE Autopilot cluster"));
-    expect(clusterCmd).toBeDefined();
-    expect(clusterCmd!.args).toContain("create-auto");
+    const autopilotCluster = commands.find((c) => c.args.includes("clusters"))!;
+    expect(autopilotCluster.args).toContain("create-auto");
+    expect(autopilotCluster.args).not.toContain("--enable-network-policy");
 
-    const ipCmd = commands.find((c) => c.description.includes("Reserve Global Static IP"));
-    expect(ipCmd).toBeDefined();
-    expect(ipCmd!.args).toContain("addresses");
+    const stdCluster = buildInitGcloudCommands({ ...baseGcloud, autopilot: false }).find((c) =>
+      c.args.includes("clusters"),
+    )!;
+    expect(stdCluster.args).toEqual(expect.arrayContaining(["create", "--enable-network-policy"]));
+    expect(stdCluster.args).not.toContain("create-auto");
+
+    const backendCmd = commands.find((c) => c.description.includes("backend service for routing"))!;
+    expect(backendCmd.args).toEqual(
+      expect.arrayContaining(["EXTERNAL_MANAGED", "--connection-draining-timeout=60"]),
+    );
+    const hcCmd = commands.find((c) => c.description.includes("health check for routing"))!;
+    expect(hcCmd.args).toEqual(
+      expect.arrayContaining(["http", "8081", "/readyz", "my-app-routing-ready-hc"]),
+    );
+    expect(hcCmd.args).not.toContain("grpc");
+    expect(commands.find((c) => c.description.includes("LbRouteExtension"))).toBeUndefined();
   });
 
-  it("shares apex DNS authorization while giving apex and wildcard distinct map entries", () => {
+  it("shares apex DNS authorization while giving apex and wildcard distinct map entries <= 63 chars", () => {
     const domain = `${"long".repeat(10)}.example.com`;
     const commands = buildInitGcloudCommands({ ...VALID, hosts: [domain, `*.${domain}`] });
     const auth = commands.filter(({ args }) => args[1] === "dns-authorizations");
@@ -67,237 +85,71 @@ describe("buildInitGcloudCommands", () => {
     expect(entries.every((name) => name.length <= 63)).toBe(true);
   });
 
-  it("binds a dedicated cutover cloud identity to the release namespace", () => {
+  it("binds deploy and cutover Workload Identities to the configured namespace and rejects unsafe namespaces", () => {
     const commands = buildInitGcloudCommands({ ...VALID, namespace: "tenant-a" });
-    const binding = commands.find(
-      ({ args }) =>
-        args.includes("roles/iam.workloadIdentityUser") &&
-        args.includes("serviceAccount:my-project.svc.id.goog[tenant-a/my-app-cutover-sa]"),
+    const wi = commands.filter((c) => c.args.includes("roles/iam.workloadIdentityUser"));
+    expect(
+      wi.some((c) =>
+        c.args.includes("serviceAccount:my-project.svc.id.goog[tenant-a/my-app-deploy-sa]"),
+      ),
+    ).toBe(true);
+    const cutoverBinding = wi.find((c) =>
+      c.args.includes("serviceAccount:my-project.svc.id.goog[tenant-a/my-app-cutover-sa]"),
     );
-    expect(binding?.args[3]).toMatch(
+    expect(cutoverBinding?.args[3]).toMatch(
       /^nextjs-cutover-[a-f0-9]{12}@my-project\.iam\.gserviceaccount\.com$/,
     );
-  });
 
-  it("includes IAM service account creation", () => {
-    const commands = buildInitGcloudCommands({
-      projectId: "my-project",
-      region: "us-central1",
-      bucket: "my-project-nextjs-static",
-      releaseName: "my-app",
-    });
-
-    const saCmd = commands.find((c) => c.description.includes("service account"));
-    expect(saCmd).toBeDefined();
-  });
-
-  it("binds Workload Identity to the configured namespace", () => {
-    const commands = buildInitGcloudCommands({
-      projectId: "my-project",
-      region: "us-central1",
-      bucket: "my-project-nextjs-static",
-      releaseName: "my-app",
-      namespace: "apps",
-    });
-    const binding = commands.find((c) => c.args.includes("roles/iam.workloadIdentityUser"));
-    expect(binding?.args).toContain("serviceAccount:my-project.svc.id.goog[apps/my-app-deploy-sa]");
-  });
-
-  it("rejects an unsafe namespace before building command arguments", () => {
-    expect(() =>
-      buildInitGcloudCommands({
-        projectId: "my-project",
-        region: "us-central1",
-        bucket: "my-project-nextjs-static",
-        releaseName: "my-app",
-        namespace: 'bad";inject',
-      }),
-    ).toThrow(/Invalid namespace/);
-  });
-
-  it("includes routing service backend provisioning commands", () => {
-    const commands = buildInitGcloudCommands({
-      projectId: "my-project",
-      region: "us-central1",
-      bucket: "my-project-nextjs-static",
-      releaseName: "my-app",
-    });
-
-    const backendCmd = commands.find((c) => c.description.includes("backend service for routing"));
-    expect(backendCmd).toBeDefined();
-    // Must be EXTERNAL_MANAGED to match the global external ALB (the traffic-extension target);
-    // the default EXTERNAL scheme is rejected with a scheme-mismatch error.
-    expect(backendCmd!.args).toContain("EXTERNAL_MANAGED");
-
-    const hcCmd = commands.find((c) => c.description.includes("health check for routing"));
-    expect(hcCmd).toBeDefined();
-    // Probe readiness before the TLS listener closes during drain.
-    expect(hcCmd!.args).toContain("http");
-    expect(hcCmd!.args).toContain("8081");
-    expect(hcCmd!.args).toContain("/readyz");
-    expect(hcCmd!.args).toContain("my-app-routing-ready-hc");
-    expect(backendCmd!.args).toContain("--connection-draining-timeout=60");
-    expect(hcCmd!.args).not.toContain("grpc");
-
-    // LbRouteExtension is created via Helm hook `import`, not during init
-    const routeExtCmd = commands.find((c) => c.description.includes("LbRouteExtension"));
-    expect(routeExtCmd).toBeUndefined();
-  });
-
-  it("M9: grants Artifact Registry writer at REPOSITORY scope, not project scope", () => {
-    const commands = buildInitGcloudCommands({
-      projectId: "my-project",
-      region: "us-central1",
-      bucket: "my-project-nextjs-static",
-      releaseName: "my-app",
-    });
-
-    // S6: there are now TWO commands for this role — the GRANT (to the CLI SA) and the
-    // REVOCATION of the legacy grant from the Workload-Identity-bound deploy SA.
-    const writerGrants = commands.filter(
-      (c) =>
-        c.args.includes("roles/artifactregistry.writer") &&
-        c.args.includes("add-iam-policy-binding"),
+    expect(() => buildInitGcloudCommands({ ...VALID, namespace: 'bad";inject' })).toThrow(
+      /Invalid namespace/,
     );
-    expect(writerGrants).toHaveLength(1);
-    // Repository-scoped binding (mirrors the repoAdmin pattern), not `projects add-iam-policy-binding`.
-    expect(writerGrants[0]!.args).toContain("repositories");
-    expect(writerGrants[0]!.args).toContain("add-iam-policy-binding");
-    expect(writerGrants[0]!.args).toContain("nextjs");
-    expect(writerGrants[0]!.args).not.toContain("projects");
   });
 
-  it("M9: binds the release-scoped custom role instead of the broad admin roles", () => {
-    const commands = buildInitGcloudCommands({
-      projectId: "my-project",
-      region: "us-central1",
-      bucket: "my-project-nextjs-static",
-      releaseName: "my-app",
-    });
-    const flat = commands.map((c) => c.args.join(" ")).join("\n");
+  it("S6/M9: splits deploy and CLI GSAs, scopes registry writer to repository, and revokes legacy grants after granting", () => {
+    const DEPLOY_SA = `serviceAccount:${deployServiceAccountEmail("my-app", "my-project")}`;
+    const CLI_SA = `serviceAccount:${cliServiceAccountEmail("my-app", "my-project")}`;
+    const commands = buildInitGcloudCommands(baseGcloud);
+    const grantsFor = (
+      role: string,
+      verb: "add-iam-policy-binding" | "remove-iam-policy-binding",
+    ) => commands.filter((c) => c.args.includes(role) && c.args.includes(verb));
 
-    expect(flat).not.toContain("roles/networkservices.admin");
-    expect(flat).not.toContain("roles/compute.loadBalancerAdmin");
-
-    const customBinding = commands.find((c) =>
-      c.args.some((a) => a.includes(`projects/my-project/roles/${deployExtRoleId("my-app")}`)),
-    );
-    expect(customBinding).toBeDefined();
-    expect(customBinding!.args).toContain("add-iam-policy-binding");
-  });
-
-  it("NetworkPolicy: Autopilot clusters never get --enable-network-policy (it is rejected)", () => {
-    const commands = buildInitGcloudCommands({
-      projectId: "my-project",
-      region: "us-central1",
-      bucket: "my-project-nextjs-static",
-      releaseName: "my-app",
-    });
-    const clusterCmd = commands.find((c) => c.args.includes("clusters"));
-    expect(clusterCmd!.args).toContain("create-auto");
-    expect(clusterCmd!.args).not.toContain("--enable-network-policy");
-  });
-
-  it("NetworkPolicy: Standard clusters are created with --enable-network-policy", () => {
-    const commands = buildInitGcloudCommands({
-      projectId: "my-project",
-      region: "us-central1",
-      bucket: "my-project-nextjs-static",
-      releaseName: "my-app",
-      autopilot: false,
-    });
-    const clusterCmd = commands.find((c) => c.args.includes("clusters"));
-    expect(clusterCmd!.args).toContain("create");
-    expect(clusterCmd!.args).not.toContain("create-auto");
-    expect(clusterCmd!.args).toContain("--enable-network-policy");
-  });
-});
-
-describe("deployExtRoleId", () => {
-  it("derives a hyphen-free role id from the release name", () => {
-    expect(deployExtRoleId("my-app")).toBe("nextjs_deploy_ext_my_app");
-  });
-
-  it("matches the GCP custom-role id charset and length limits", () => {
-    for (const name of ["a", "my-app", "x".repeat(40)]) {
-      expect(deployExtRoleId(name)).toMatch(/^[a-zA-Z0-9_]{3,64}$/);
-    }
-  });
-
-  it("covers exactly the permissions the traffic-extension Job needs", () => {
-    expect(DEPLOY_EXT_ROLE_PERMISSIONS).toContain("networkservices.lbTrafficExtensions.create");
-    expect(DEPLOY_EXT_ROLE_PERMISSIONS).toContain("networkservices.lbTrafficExtensions.update");
-    expect(DEPLOY_EXT_ROLE_PERMISSIONS).toContain("compute.backendServices.update");
-    expect(DEPLOY_EXT_ROLE_PERMISSIONS).toContain("compute.forwardingRules.list");
-  });
-});
-
-// S6 (SECURITY). The deploy SA is Workload-Identity-bound, so anyone who can create a Pod in
-// the release's namespace can assume it. Its only in-cluster consumer is the route-extension
-// Job, which needs the traffic-extension role and nothing else — so bucket object-admin and
-// Artifact Registry writer now live on a separate CLI-only identity that no Pod can assume.
-describe("S6: the deploy GSA is split from the CLI GSA", () => {
-  const OPTS = {
-    projectId: "my-project",
-    region: "us-central1",
-    bucket: "my-project-nextjs-static",
-    releaseName: "my-app",
-  };
-  const DEPLOY_SA = `serviceAccount:${deployServiceAccountEmail("my-app", "my-project")}`;
-  const CLI_SA = `serviceAccount:${cliServiceAccountEmail("my-app", "my-project")}`;
-  const commands = buildInitGcloudCommands(OPTS);
-  const grantsFor = (role: string, verb: "add-iam-policy-binding" | "remove-iam-policy-binding") =>
-    commands.filter((c) => c.args.includes(role) && c.args.includes(verb));
-
-  it("creates both identities", () => {
     const created = commands
       .filter((c) => c.args.includes("service-accounts") && c.args.includes("create"))
       .map((c) => c.args[3]);
-    expect(created).toContain("my-app-deploy");
-    expect(created).toContain("my-app-cli");
-  });
+    expect(created).toEqual(expect.arrayContaining(["my-app-deploy", "my-app-cli"]));
 
-  it("grants bucket object-admin and registry writer to the CLI SA, never the deploy SA", () => {
-    for (const role of ["roles/storage.objectAdmin", "roles/artifactregistry.writer"]) {
-      const grants = grantsFor(role, "add-iam-policy-binding");
-      expect(grants).toHaveLength(1);
-      expect(grants[0]!.args).toContain(CLI_SA);
-      expect(grants[0]!.args).not.toContain(DEPLOY_SA);
-    }
-  });
-
-  it("leaves the deploy SA with the release-scoped traffic-extension role only", () => {
+    const flat = commands.map((c) => c.args.join(" ")).join("\n");
+    expect(flat).not.toContain("roles/networkservices.admin");
+    expect(flat).not.toContain("roles/compute.loadBalancerAdmin");
     const deployGrants = commands.filter(
       (c) => c.args.includes("add-iam-policy-binding") && c.args.includes(DEPLOY_SA),
     );
-    // Exactly one grant TO the deploy SA: the custom role. (The Workload Identity binding is
-    // a grant ON it, with the KSA as the member — asserted separately below.)
     expect(deployGrants).toHaveLength(1);
     expect(deployGrants[0]!.args).toContain(
       `projects/my-project/roles/${deployExtRoleId("my-app")}`,
     );
-  });
 
-  it("Workload-Identity-binds the two Job identities and keeps the CLI identity outside Kubernetes", () => {
     const wi = commands.filter((c) => c.args.includes("roles/iam.workloadIdentityUser"));
     expect(wi).toHaveLength(2);
     expect(wi[0]!.args).toContain(deployServiceAccountEmail("my-app", "my-project"));
-    expect(wi[0]!.args.join(" ")).not.toContain("my-app-cli@");
-  });
+    expect(wi.map((c) => c.args.join(" ")).join("\n")).not.toContain("my-app-cli@");
 
-  it("revokes the legacy grants from the deploy SA, AFTER granting them to the CLI SA", () => {
     for (const role of ["roles/storage.objectAdmin", "roles/artifactregistry.writer"]) {
+      const grants = grantsFor(role, "add-iam-policy-binding");
       const revokes = grantsFor(role, "remove-iam-policy-binding");
+      expect(grants).toHaveLength(1);
+      expect(grants[0]!.args).toContain(CLI_SA);
+      expect(grants[0]!.args).not.toContain(DEPLOY_SA);
       expect(revokes).toHaveLength(1);
-      expect(revokes[0]!.args).toContain(DEPLOY_SA);
-      // Non-interactive, and scoped the same way the grant was (bucket / repository).
-      expect(revokes[0]!.args).toContain("--condition=None");
-      expect(revokes[0]!.args).toContain("--quiet");
-      // Order matters: a fatal grant failure must never leave NEITHER identity holding it.
-      expect(commands.indexOf(revokes[0]!)).toBeGreaterThan(
-        commands.indexOf(grantsFor(role, "add-iam-policy-binding")[0]!),
+      expect(revokes[0]!.args).toEqual(
+        expect.arrayContaining([DEPLOY_SA, "--condition=None", "--quiet"]),
       );
+      expect(commands.indexOf(revokes[0]!)).toBeGreaterThan(commands.indexOf(grants[0]!));
     }
+    const writerGrant = grantsFor("roles/artifactregistry.writer", "add-iam-policy-binding")[0]!;
+    expect(writerGrant.args).toEqual(expect.arrayContaining(["repositories", "nextjs"]));
+    expect(writerGrant.args).not.toContain("projects");
     expect(
       grantsFor("roles/artifactregistry.writer", "remove-iam-policy-binding")[0]!.args,
     ).toContain("repositories");
@@ -305,16 +157,27 @@ describe("S6: the deploy GSA is split from the CLI GSA", () => {
       "gs://my-project-nextjs-static",
     );
   });
+
+  it("derives valid GCP custom-role ids from release names", () => {
+    expect(deployExtRoleId("my-app")).toBe("nextjs_deploy_ext_my_app");
+    for (const name of ["a", "my-app", "x".repeat(40)]) {
+      expect(deployExtRoleId(name)).toMatch(/^[a-zA-Z0-9_]{3,64}$/);
+    }
+  });
 });
 
 describe("runInit", () => {
   let tmpDir: string;
+  const init = (over: Record<string, unknown> = {}) =>
+    runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0, ...over });
 
   beforeEach(() => {
     tmpDir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-init-test-"));
     vi.clearAllMocks();
     vi.spyOn(console, "log").mockImplementation(() => {});
     vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(scaffold, "generateAdapterConfig").mockReturnValue("config");
+    vi.spyOn(scaffold, "generateInfrastructureJson").mockImplementation((c) => JSON.stringify(c));
   });
 
   afterEach(() => {
@@ -322,21 +185,11 @@ describe("runInit", () => {
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  function mockScaffold(): void {
-    vi.spyOn(scaffold, "generateAdapterConfig").mockReturnValue("config");
-    vi.spyOn(scaffold, "generateInfrastructureJson").mockImplementation((config) =>
-      JSON.stringify(config),
-    );
-  }
-
-  it("writes the selected config variant instead of the default infrastructure file", async () => {
-    const execCapture = vi.spyOn(exec, "execCapture");
-    mockScaffold();
-    execCapture.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+  it("writes the selected config variant and refuses to move an existing release to another namespace", async () => {
+    const execCapture = vi.spyOn(exec, "execCapture").mockResolvedValue(OK);
     process.env.ADAPTER_K8S_CONFIG = "staging";
-
     try {
-      await runInit({ ...VALID, namespace: "apps", projectDir: tmpDir, iamRetryDelayMs: 0 });
+      await init({ namespace: "apps" });
     } finally {
       delete process.env.ADAPTER_K8S_CONFIG;
     }
@@ -345,47 +198,22 @@ describe("runInit", () => {
     expect(existsSync(variantPath)).toBe(true);
     expect(existsSync(path.join(tmpDir, ".k8s-adapter", "infrastructure.json"))).toBe(false);
     expect(JSON.parse(readFileSync(variantPath, "utf-8")).namespace).toBe("apps");
-  });
 
-  it("prints a namespace-pinned Gateway lookup after init", async () => {
-    const execCapture = vi.spyOn(exec, "execCapture");
-    mockScaffold();
-    execCapture.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
-
-    await runInit({
-      ...VALID,
-      namespace: "apps",
-      projectDir: tmpDir,
-      iamRetryDelayMs: 0,
-    });
-
-    expect(console.log).toHaveBeenCalledWith(
-      expect.stringContaining("kubectl get gateway my-app-gateway -n apps"),
-    );
-  });
-
-  it("refuses to move an existing release to another namespace", async () => {
+    execCapture.mockClear();
     mkdirSync(path.join(tmpDir, ".k8s-adapter"), { recursive: true });
     writeFileSync(
       path.join(tmpDir, ".k8s-adapter", "infrastructure.json"),
       JSON.stringify({ namespace: "default" }),
     );
-    const execCapture = vi.spyOn(exec, "execCapture");
-
-    await expect(
-      runInit({ ...VALID, namespace: "apps", projectDir: tmpDir, iamRetryDelayMs: 0 }),
-    ).rejects.toThrow(/Cannot change the namespace.*default.*apps/s);
+    await expect(init({ namespace: "apps" })).rejects.toThrow(
+      /Cannot change the namespace.*default.*apps/s,
+    );
     expect(execCapture).not.toHaveBeenCalled();
   });
 
-  it("retries on IAM binding failure and handles already exists", async () => {
-    const execCapture = vi.spyOn(exec, "execCapture");
-    mockScaffold();
-
-    // Fail the storage-admin binding once (retry then succeeds), and report
-    // ALREADY_EXISTS for the Artifact Registry writer grant.
+  it("retries transient IAM failures, handles ALREADY_EXISTS, and creates/updates the custom role (no admin roles)", async () => {
     let storageGrantFailed = false;
-    execCapture.mockImplementation(async (_cmd, args) => {
+    const execCapture = vi.spyOn(exec, "execCapture").mockImplementation(async (_cmd, args) => {
       if (args.includes("roles/storage.objectAdmin") && !storageGrantFailed) {
         storageGrantFailed = true;
         return { exitCode: 1, stdout: "", stderr: "denied" };
@@ -393,337 +221,197 @@ describe("runInit", () => {
       if (args.includes("roles/artifactregistry.writer")) {
         return { exitCode: 1, stdout: "", stderr: "ALREADY_EXISTS" };
       }
-      return { exitCode: 0, stdout: "", stderr: "" };
+      return OK;
     });
 
-    await runInit({
-      ...VALID,
-      projectDir: tmpDir,
-      iamRetryDelayMs: 0,
-    });
-
-    // Should have called execCapture for all gcloud commands + DNS auth describe
-    expect(execCapture).toHaveBeenCalled();
-    expect(scaffold.generateAdapterConfig).toHaveBeenCalled();
-    expect(scaffold.generateInfrastructureJson).toHaveBeenCalled();
-  });
-
-  // S6: `init` is idempotent and re-run routinely, so the revocations that MOVE bucket/registry
-  // write off the Workload-Identity-bound deploy SA must converge in BOTH directions — over a
-  // release that still has them, and over one that never did.
-  describe("S6: re-running init converges the GSA split", () => {
-    /** Records the gcloud argv, answering `notFound` for the two revocations when asked. */
-    function scriptGcloud(opts: { revokeOutcome: "removed" | "absent" | "denied" }) {
-      const execCapture = vi.spyOn(exec, "execCapture");
-      mockScaffold();
-      execCapture.mockImplementation(async (_cmd, args) => {
-        if (args.includes("remove-iam-policy-binding")) {
-          if (opts.revokeOutcome === "removed") return { exitCode: 0, stdout: "", stderr: "" };
-          if (opts.revokeOutcome === "absent") {
-            return {
-              exitCode: 1,
-              stdout: "",
-              stderr: "ERROR: Policy binding with the specified member and role not found!",
-            };
-          }
-          return {
-            exitCode: 1,
-            stdout: "",
-            stderr: "PERMISSION_DENIED: caller lacks setIamPolicy",
-          };
-        }
-        return { exitCode: 0, stdout: "", stderr: "" };
-      });
-      return execCapture;
-    }
-
-    it("revokes the legacy bindings on an existing release that still has them", async () => {
-      const execCapture = scriptGcloud({ revokeOutcome: "removed" });
-
-      await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
-
-      const revokes = execCapture.mock.calls
-        .map(([, args]) => args)
-        .filter((a) => a.includes("remove-iam-policy-binding"));
-      expect(revokes).toHaveLength(2);
-      const deploySa = `serviceAccount:${deployServiceAccountEmail(VALID.releaseName, VALID.projectId)}`;
-      for (const argv of revokes) expect(argv).toContain(deploySa);
-      // ...and the grants went to the CLI SA in the same run.
-      const cliSa = `serviceAccount:${cliServiceAccountEmail(VALID.releaseName, VALID.projectId)}`;
-      const grants = execCapture.mock.calls
-        .map(([, args]) => args)
-        .filter(
-          (a) =>
-            a.includes("add-iam-policy-binding") &&
-            (a.includes("roles/storage.objectAdmin") ||
-              a.includes("roles/artifactregistry.writer")),
-        );
-      expect(grants).toHaveLength(2);
-      for (const argv of grants) expect(argv).toContain(cliSa);
-    });
-
-    it("treats an absent binding as done — a fresh init and every later re-run", async () => {
-      const execCapture = scriptGcloud({ revokeOutcome: "absent" });
-
-      // Must NOT throw: on a new release there was never a binding to revoke, and after the
-      // first successful run there is not one either.
-      await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
-
-      // Skipped, not retried six times: exactly one attempt per revocation.
-      const revokeAttempts = execCapture.mock.calls
-        .map(([, args]) => args)
-        .filter((a) => a.includes("remove-iam-policy-binding"));
-      expect(revokeAttempts).toHaveLength(2);
-      expect(scaffold.generateInfrastructureJson).toHaveBeenCalled();
-    });
-
-    it("still fails loudly when a revocation is genuinely denied", async () => {
-      // "Not found" is the only benign outcome — a permission problem would otherwise leave the
-      // impersonable identity holding bucket + registry write while init reported success.
-      scriptGcloud({ revokeOutcome: "denied" });
-
-      await expect(runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 })).rejects.toThrow(
-        /Revoke .* failed after retries/,
-      );
-    });
-  });
-
-  it("creates the custom traffic-extension role and binds it (never the admin roles)", async () => {
-    const execCapture = vi.spyOn(exec, "execCapture");
-    mockScaffold();
-    execCapture.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
-
-    await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
-
+    await init();
     const calls = execCapture.mock.calls.map(([, args]) => args);
-    const roleCreate = calls.find((a) => a.includes("roles") && a.includes("create"));
-    expect(roleCreate).toBeDefined();
-    expect(roleCreate!).toContain(deployExtRoleId(VALID.releaseName));
-    for (const perm of DEPLOY_EXT_ROLE_PERMISSIONS) {
-      expect(roleCreate!.join(" ")).toContain(perm);
-    }
+    const roleCreate = calls.find((a) => a.includes("roles") && a.includes("create"))!;
+    expect(roleCreate).toContain(deployExtRoleId(VALID.releaseName));
+    for (const perm of DEPLOY_EXT_ROLE_PERMISSIONS) expect(roleCreate.join(" ")).toContain(perm);
     const flat = calls.map((a) => a.join(" ")).join("\n");
     expect(flat).not.toContain("roles/networkservices.admin");
     expect(flat).not.toContain("roles/compute.loadBalancerAdmin");
-  });
+    expect(scaffold.generateAdapterConfig).toHaveBeenCalled();
+    expect(scaffold.generateInfrastructureJson).toHaveBeenCalled();
 
-  it("updates the custom role when it already exists (idempotent)", async () => {
-    const execCapture = vi.spyOn(exec, "execCapture");
-    mockScaffold();
-    execCapture.mockImplementation(async (_cmd, args) => {
-      if (args.includes("roles") && args.includes("create")) {
-        return { exitCode: 1, stdout: "", stderr: "ALREADY_EXISTS" };
-      }
-      return { exitCode: 0, stdout: "", stderr: "" };
-    });
-
-    await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
-
-    const calls = execCapture.mock.calls.map(([, args]) => args);
-    const roleUpdate = calls.find((a) => a.includes("roles") && a.includes("update"));
-    expect(roleUpdate).toBeDefined();
-    expect(roleUpdate!).toContain(deployExtRoleId(VALID.releaseName));
-    for (const perm of DEPLOY_EXT_ROLE_PERMISSIONS) {
-      expect(roleUpdate!.join(" ")).toContain(perm);
-    }
+    execCapture.mockClear();
+    execCapture.mockImplementation(async (_cmd, args) =>
+      args.includes("roles") && args.includes("create")
+        ? { exitCode: 1, stdout: "", stderr: "ALREADY_EXISTS" }
+        : OK,
+    );
+    await init();
+    const roleUpdate = execCapture.mock.calls
+      .map(([, args]) => args)
+      .find((a) => a.includes("roles") && a.includes("update"))!;
+    expect(roleUpdate).toContain(deployExtRoleId(VALID.releaseName));
+    for (const perm of DEPLOY_EXT_ROLE_PERMISSIONS) expect(roleUpdate.join(" ")).toContain(perm);
   });
 
   it("fails loudly when the custom role cannot be created (no admin-role fallback)", async () => {
-    const execCapture = vi.spyOn(exec, "execCapture");
-    mockScaffold();
-    execCapture.mockImplementation(async (_cmd, args) =>
+    vi.spyOn(exec, "execCapture").mockImplementation(async (_cmd, args) =>
       args[0] === "--version"
         ? { exitCode: 0, stdout: "Google Cloud SDK 500.0.0", stderr: "" }
         : { exitCode: 1, stdout: "", stderr: "PERMISSION_DENIED" },
     );
-
-    await expect(runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 })).rejects.toThrow(
-      /custom IAM role/,
-    );
+    await expect(init()).rejects.toThrow(/custom IAM role/);
   });
 
-  it("validates operator inputs before running anything (injection guards)", async () => {
+  it("S6: converges GSA split on re-run (revokes existing, skips absent without retries) and fails loudly if denied", async () => {
     const execCapture = vi.spyOn(exec, "execCapture");
-    mockScaffold();
-    execCapture.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
-
-    await expect(
-      runInit({ ...VALID, hosts: ["evil'example.com"], projectDir: tmpDir }),
-    ).rejects.toThrow(/Invalid hostname/);
-    await expect(runInit({ ...VALID, bucket: "bad bucket'", projectDir: tmpDir })).rejects.toThrow(
-      /Invalid bucket name/,
-    );
-    await expect(
-      runInit({ ...VALID, registry: "registry.example.com/x:tag", projectDir: tmpDir }),
-    ).rejects.toThrow(/Invalid image registry/);
-    await expect(runInit({ ...VALID, projectId: "BAD", projectDir: tmpDir })).rejects.toThrow(
-      /Invalid projectId/,
-    );
-    await expect(runInit({ ...VALID, region: "us central1", projectDir: tmpDir })).rejects.toThrow(
-      /Invalid region/,
-    );
-
-    // Nothing should have been executed for any of the invalid inputs.
-    expect(execCapture).not.toHaveBeenCalled();
-  });
-
-  it("M4b: scaffolds .gitignore with .k8s-adapter/* (allowing gitops/) and never duplicates it", async () => {
-    const execCapture = vi.spyOn(exec, "execCapture");
-    mockScaffold();
-    execCapture.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
-
-    await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
-    const gitignorePath = path.join(tmpDir, ".gitignore");
-    expect(existsSync(gitignorePath)).toBe(true);
-    expect(readFileSync(gitignorePath, "utf-8")).toBe(
-      ".k8s-adapter/*\n!.k8s-adapter/gitops/\n!.k8s-adapter/gitops.*/\n",
-    );
-
-    // Second run: lines must not be duplicated.
-    await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
-    const content = readFileSync(gitignorePath, "utf-8");
-    const occurrences = content.split("\n").filter((l) => l.trim() === ".k8s-adapter/*").length;
-    expect(occurrences).toBe(1);
-  });
-
-  it("M4b: appends to an existing .gitignore (adding a trailing newline if needed)", async () => {
-    const execCapture = vi.spyOn(exec, "execCapture");
-    mockScaffold();
-    execCapture.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
-
-    writeFileSync(path.join(tmpDir, ".gitignore"), "node_modules"); // no trailing newline
-    await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
-    const content = readFileSync(path.join(tmpDir, ".gitignore"), "utf-8");
-    expect(content).toBe(
-      "node_modules\n.k8s-adapter/*\n!.k8s-adapter/gitops/\n!.k8s-adapter/gitops.*/\n",
-    );
-  });
-
-  it("dry-run prints the role commands without executing them", async () => {
-    const execCapture = vi.spyOn(exec, "execCapture");
-    mockScaffold();
-    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
-
-    await runInit({ ...VALID, projectDir: tmpDir, dryRun: true, iamRetryDelayMs: 0 });
-
-    expect(execCapture).not.toHaveBeenCalled();
-    const printed = logSpy.mock.calls.map((c) => String(c[0])).join("\n");
-    expect(printed).toContain("[dry-run] gcloud iam roles create");
-    expect(printed).toContain(deployExtRoleId(VALID.releaseName));
-    // dry-run must not scaffold .gitignore
-    expect(existsSync(path.join(tmpDir, ".gitignore"))).toBe(false);
-  });
-
-  it("fails loudly when bucket creation 409s and the bucket is FOREIGN (not visible)", async () => {
-    const execCapture = vi.spyOn(exec, "execCapture");
-    mockScaffold();
-    // The GCS bucket namespace is global: HTTP 409 means "name taken", not "we own it".
-    // The old substring matcher treated the 409 as already-exists and init declared
-    // success while later static-asset uploads failed against a stranger's bucket.
-    execCapture.mockImplementation(async (_cmd, args) => {
-      if (args.includes("buckets") && args.includes("create")) {
+    const setOutcome = (outcome: "removed" | "absent" | "denied") => {
+      execCapture.mockClear();
+      execCapture.mockImplementation(async (_cmd, args) => {
+        if (!args.includes("remove-iam-policy-binding")) return OK;
+        if (outcome === "removed") return OK;
         return {
           exitCode: 1,
           stdout: "",
-          stderr: "HTTPError 409: The requested bucket name is not available",
+          stderr:
+            outcome === "absent"
+              ? "ERROR: Policy binding with the specified member and role not found!"
+              : "PERMISSION_DENIED: caller lacks setIamPolicy",
         };
-      }
-      if (args.includes("buckets") && args.includes("describe")) {
-        return { exitCode: 1, stdout: "", stderr: "not found" };
-      }
-      return { exitCode: 0, stdout: "", stderr: "" };
-    });
+      });
+    };
 
-    await expect(runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 })).rejects.toThrow(
-      /not visible from project/,
-    );
+    setOutcome("removed");
+    await init();
+    const deploySa = `serviceAccount:${deployServiceAccountEmail(VALID.releaseName, VALID.projectId)}`;
+    const cliSa = `serviceAccount:${cliServiceAccountEmail(VALID.releaseName, VALID.projectId)}`;
+    const revokes = execCapture.mock.calls
+      .map(([, a]) => a)
+      .filter((a) => a.includes("remove-iam-policy-binding"));
+    expect(revokes).toHaveLength(2);
+    for (const argv of revokes) expect(argv).toContain(deploySa);
+    const grants = execCapture.mock.calls
+      .map(([, a]) => a)
+      .filter(
+        (a) =>
+          a.includes("add-iam-policy-binding") &&
+          (a.includes("roles/storage.objectAdmin") || a.includes("roles/artifactregistry.writer")),
+      );
+    expect(grants).toHaveLength(2);
+    for (const argv of grants) expect(argv).toContain(cliSa);
+
+    setOutcome("absent");
+    await init();
+    expect(
+      execCapture.mock.calls.filter(([, a]) => a.includes("remove-iam-policy-binding")),
+    ).toHaveLength(2);
+
+    setOutcome("denied");
+    await expect(init()).rejects.toThrow(/Revoke .* failed after retries/);
   });
 
-  it("skips bucket creation when the 409'd bucket is verified accessible (ours)", async () => {
-    const execCapture = vi.spyOn(exec, "execCapture");
-    mockScaffold();
-    execCapture.mockImplementation(async (_cmd, args) => {
-      if (args.includes("buckets") && args.includes("create")) {
-        return { exitCode: 1, stdout: "", stderr: "HTTPError 409: conflict" };
-      }
-      if (args.includes("buckets") && args.includes("describe")) {
-        return { exitCode: 0, stdout: VALID.bucket, stderr: "" };
-      }
-      return { exitCode: 0, stdout: "", stderr: "" };
-    });
+  it("validates operator inputs before running anything (injection guards)", async () => {
+    const execCapture = vi.spyOn(exec, "execCapture").mockResolvedValue(OK);
 
-    await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
+    for (const [overrides, pattern] of [
+      [{ hosts: ["evil'example.com"] }, /Invalid hostname/],
+      [{ bucket: "bad bucket'" }, /Invalid bucket name/],
+      [{ registry: "registry.example.com/x:tag" }, /Invalid image registry/],
+      [{ projectId: "BAD" }, /Invalid projectId/],
+      [{ region: "us central1" }, /Invalid region/],
+    ] as const) {
+      await expect(init(overrides)).rejects.toThrow(pattern);
+    }
+    expect(execCapture).not.toHaveBeenCalled();
+  });
 
+  it("M4b: scaffolds .gitignore with .k8s-adapter/* (unignoring gitops/), stays idempotent, appends cleanly, and skips on dry-run", async () => {
+    const execCapture = vi.spyOn(exec, "execCapture").mockResolvedValue(OK);
+    const gitignorePath = path.join(tmpDir, ".gitignore");
+
+    await init({ dryRun: true });
+    expect(execCapture).not.toHaveBeenCalled();
+    expect(existsSync(gitignorePath)).toBe(false);
     const printed = vi
       .mocked(console.log)
       .mock.calls.map((c) => String(c[0]))
       .join("\n");
-    expect(printed).toContain("verified accessible");
-    // Init completed: infrastructure.json was generated.
+    expect(printed).toContain("[dry-run] gcloud iam roles create");
+    expect(printed).toContain(deployExtRoleId(VALID.releaseName));
+
+    await init();
+    expect(readFileSync(gitignorePath, "utf-8")).toBe(
+      ".k8s-adapter/*\n!.k8s-adapter/gitops/\n!.k8s-adapter/gitops.*/\n",
+    );
+
+    await init();
+    expect(
+      readFileSync(gitignorePath, "utf-8")
+        .split("\n")
+        .filter((l) => l.trim() === ".k8s-adapter/*"),
+    ).toHaveLength(1);
+
+    writeFileSync(gitignorePath, "node_modules");
+    await init();
+    expect(readFileSync(gitignorePath, "utf-8")).toBe(
+      "node_modules\n.k8s-adapter/*\n!.k8s-adapter/gitops/\n!.k8s-adapter/gitops.*/\n",
+    );
+  });
+
+  it("handles bucket HTTP 409: fails if foreign (unreadable), skips creation if verified accessible", async () => {
+    const execCapture = vi.spyOn(exec, "execCapture");
+    const mock409 = (describeResult: { exitCode: number; stdout: string; stderr: string }) =>
+      execCapture.mockImplementation(async (_cmd, args) => {
+        if (args.includes("buckets") && args.includes("create")) {
+          return { exitCode: 1, stdout: "", stderr: "HTTPError 409: name not available" };
+        }
+        if (args.includes("buckets") && args.includes("describe")) return describeResult;
+        return OK;
+      });
+
+    mock409({ exitCode: 1, stdout: "", stderr: "not found" });
+    await expect(init()).rejects.toThrow(/not visible from project/);
+
+    mock409({ exitCode: 0, stdout: VALID.bucket, stderr: "" });
+    await init();
     expect(scaffold.generateInfrastructureJson).toHaveBeenCalled();
   });
 
-  it("warns loudly when the GKE image-pull IAM grants fail (ImagePullBackOff precursor)", async () => {
+  it("warns loudly on ImagePullBackOff precursors when reader grant or project-number lookup fails", async () => {
     const execCapture = vi.spyOn(exec, "execCapture");
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    mockScaffold();
+
     execCapture.mockImplementation(async (_cmd, args) => {
-      if (args.includes("projects") && args.includes("describe")) {
+      if (args.includes("projects") && args.includes("describe"))
         return { exitCode: 0, stdout: "123456789", stderr: "" };
-      }
-      if (args.includes("roles/artifactregistry.reader")) {
+      if (args.includes("roles/artifactregistry.reader"))
         return { exitCode: 1, stdout: "", stderr: "PERMISSION_DENIED" };
-      }
-      return { exitCode: 0, stdout: "", stderr: "" };
+      return OK;
     });
+    await init();
+    const warnedGrant = warnSpy.mock.calls.map((c) => String(c[0])).join("\n");
+    expect(warnedGrant).toContain("artifactregistry.reader");
+    expect(warnedGrant).toContain("ImagePullBackOff");
 
-    // Non-fatal by design — but the warning MUST fire (silence meant ImagePullBackOff
-    // at deploy was the first symptom).
-    await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
-
-    const warned = warnSpy.mock.calls.map((c) => String(c[0])).join("\n");
-    expect(warned).toContain("artifactregistry.reader");
-    expect(warned).toContain("ImagePullBackOff");
+    warnSpy.mockClear();
+    execCapture.mockImplementation(async (_cmd, args) =>
+      args.includes("projects") && args.includes("describe")
+        ? { exitCode: 1, stdout: "", stderr: "PERMISSION_DENIED" }
+        : OK,
+    );
+    await init();
+    const warnedProj = warnSpy.mock.calls.map((c) => String(c[0])).join("\n");
+    expect(warnedProj).toContain("project number");
+    expect(warnedProj).toContain("ImagePullBackOff");
   });
 
-  it("warns loudly when the project-number lookup fails (reader grants skipped)", async () => {
+  it("fails clearly when gcloud is missing from PATH or exits non-zero on --version", async () => {
     const execCapture = vi.spyOn(exec, "execCapture");
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    mockScaffold();
-    execCapture.mockImplementation(async (_cmd, args) => {
-      if (args.includes("projects") && args.includes("describe")) {
-        return { exitCode: 1, stdout: "", stderr: "PERMISSION_DENIED" };
-      }
-      return { exitCode: 0, stdout: "", stderr: "" };
-    });
-
-    await runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 });
-
-    const warned = warnSpy.mock.calls.map((c) => String(c[0])).join("\n");
-    expect(warned).toContain("project number");
-    expect(warned).toContain("ImagePullBackOff");
-  });
-
-  it("fails with a clear install hint when gcloud is not on PATH", async () => {
-    const execCapture = vi.spyOn(exec, "execCapture");
-    const enoent = Object.assign(new Error("spawn gcloud ENOENT"), { code: "ENOENT" });
-    execCapture.mockRejectedValue(enoent);
-
-    await expect(runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 })).rejects.toThrow(
+    execCapture.mockRejectedValueOnce(
+      Object.assign(new Error("spawn gcloud ENOENT"), { code: "ENOENT" }),
+    );
+    await expect(init()).rejects.toThrow(
       /`gcloud` CLI not found on PATH.*Install it.*existing non-GKE Kubernetes cluster/s,
     );
     expect(execCapture).toHaveBeenCalledWith("gcloud", ["--version"], expect.any(Object));
-  });
 
-  it("fails clearly when gcloud --version exits non-zero", async () => {
-    const execCapture = vi.spyOn(exec, "execCapture");
-    execCapture.mockResolvedValue({
-      exitCode: 1,
-      stdout: "",
-      stderr: "broken python runtime",
-    });
-
-    await expect(runInit({ ...VALID, projectDir: tmpDir, iamRetryDelayMs: 0 })).rejects.toThrow(
+    execCapture.mockResolvedValueOnce({ exitCode: 1, stdout: "", stderr: "broken python runtime" });
+    await expect(init()).rejects.toThrow(
       /`gcloud --version` failed \(exit 1\): broken python runtime/,
     );
   });

@@ -57,6 +57,9 @@ const BUILD_B = "buildB";
 const BUILD_OLD = "buildOld";
 const POOL = "ssr";
 
+const ok = (stdout = ""): ExecCaptureResult => ({ exitCode: 0, stdout, stderr: "" });
+const fail = (stderr = ""): ExecCaptureResult => ({ exitCode: 1, stdout: "", stderr });
+
 interface RbacRule {
   apiGroups: string[];
   resources: string[];
@@ -584,7 +587,87 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(tmpDir, { recursive: true, force: true });
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
 });
+
+/**
+ * The emit-metadata.json the Job mounts. A "rollback" bundle rolls BUILD_B back to BUILD_A; a
+ * "forward" bundle deploys BUILD_B over BUILD_A. Each test overrides only the gate facts it is about.
+ */
+function emitMetadata(kind: "rollback" | "forward", overrides: Record<string, unknown> = {}) {
+  const [buildId, previousBuildId] = kind === "rollback" ? [BUILD_A, BUILD_B] : [BUILD_B, BUILD_A];
+  return {
+    emitVersion: 1,
+    buildId,
+    previousBuildId,
+    previousDefaultPool: POOL,
+    previousPoolTopology: [POOL],
+    releaseName: RELEASE,
+    namespace: NAMESPACE,
+    registry: "ghcr.io/org",
+    digests: {},
+    cdnTag: `build-${(kind === "rollback" ? "0" : "1").repeat(64)}`,
+    poolTopology: [POOL],
+    defaultPool: POOL,
+    targetPlatforms: { [buildId]: "linux/amd64" },
+    secretsMode: "sops",
+    cutover: "job",
+    cutoverContractVersion: 2,
+    ...(kind === "rollback"
+      ? {
+          cutoverCapabilities: ["rollback-v1"],
+          rollback: { fromBuildId: BUILD_B, toBuildId: BUILD_A, sequence: 1 },
+        }
+      : {}),
+    hasRouteExtJob: false,
+    hasEnvoyExtensionPolicy: true,
+    cdnEnabled: false,
+    hasPortableOrigin: true,
+    hasRoutingTier: true,
+    hasHealthCheckPolicy: false,
+    ...overrides,
+  };
+}
+/** Run the real Job entrypoint against the mounted metadata; resolves with its exit code. */
+function runJob(
+  kind: "rollback" | "forward",
+  overrides: Record<string, unknown> = {},
+): Promise<number> {
+  const metaPath = path.join(tmpDir, `${kind}-meta.json`);
+  writeFileSync(metaPath, JSON.stringify(emitMetadata(kind, overrides)));
+  return jobMain({ EMIT_METADATA_PATH: metaPath, RELEASE_NAME: RELEASE, NAMESPACE });
+}
+type RbacOptions = Parameters<typeof renderCutoverRbac>[0];
+/** The Role a rollback bundle (BUILD_B -> BUILD_A) renders for its Job. */
+const rollbackRole = (options: Partial<RbacOptions> = {}): string =>
+  renderCutoverRbac({
+    releaseName: RELEASE,
+    namespace: NAMESPACE,
+    buildId: BUILD_A,
+    rollback: { fromBuildId: BUILD_B },
+    pools: [POOL],
+    hasRoutingTier: true,
+    hasRetention: false,
+    ...options,
+  });
+/** The Role BUILD_B's FORWARD bundle renders — what a rollback Job must not be able to borrow. */
+const forwardRole = (options: Partial<RbacOptions> = {}): string =>
+  renderCutoverRbac({
+    releaseName: RELEASE,
+    namespace: NAMESPACE,
+    buildId: BUILD_B,
+    pools: [POOL],
+    hasPortableOrigin: true,
+    hasRetention: false,
+    hasEnvoyExtensionPolicy: true,
+    ...options,
+  });
+/** Whether a recorded kubectl call's leading argv matches `prefix`. */
+const ran = (calls: RecordedKubectlCall[], ...prefix: string[]): boolean =>
+  calls.some((call) => prefix.every((arg, index) => call.args[index] === arg));
+const ENVOY_POLICY = "envoyextensionpolicies.gateway.envoyproxy.io";
 
 function setupRollbackFakeCluster(opts: {
   targetHpaExists: boolean;
@@ -646,9 +729,8 @@ function setupRollbackFakeCluster(opts: {
     if (sub === "get" && args[1] === "--raw") {
       const rawPath = args[2] ?? "";
       if (rawPath.includes("/httproutes/")) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             metadata: { generation: 2 },
             status: {
               parents: [
@@ -659,58 +741,40 @@ function setupRollbackFakeCluster(opts: {
               ],
             },
           }),
-          stderr: "",
-        };
+        );
       }
       if (rawPath.includes("/endpointslices")) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             items: [{ endpoints: [{ addresses: ["10.0.0.1"], conditions: { ready: true } }] }],
           }),
-          stderr: "",
-        };
+        );
       }
-      return { exitCode: 1, stdout: "", stderr: `unhandled raw path ${rawPath}` };
+      return fail(`unhandled raw path ${rawPath}`);
     }
 
     if (sub === "get" && args[1] === "configmap") {
       const name = args[2];
       if (name === stateCmName) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             metadata: { name: stateCmName, resourceVersion: "42" },
             data: { "state.json": stateJson },
           }),
-          stderr: "",
-        };
+        );
       }
       if (name === compositionPlanConfigMapName(RELEASE, BUILD_A)) {
-        return {
-          exitCode: 0,
-          stdout: opts.includeCompositionPlan ? makePlanConfigMap(BUILD_A) : "",
-          stderr: "",
-        };
+        return ok(opts.includeCompositionPlan ? makePlanConfigMap(BUILD_A) : "");
       }
       if (name === retentionName(RELEASE, BUILD_A)) {
-        return {
-          exitCode: 0,
-          stdout: opts.enableRetention ? makeRetentionInventoryCm(BUILD_A, secretA) : "",
-          stderr: "",
-        };
+        return ok(opts.enableRetention ? makeRetentionInventoryCm(BUILD_A, secretA) : "");
       }
       if (name === retentionName(RELEASE, BUILD_B)) {
-        return {
-          exitCode: 0,
-          stdout: opts.enableRetention ? makeRetentionInventoryCm(BUILD_B, secretB) : "",
-          stderr: "",
-        };
+        return ok(opts.enableRetention ? makeRetentionInventoryCm(BUILD_B, secretB) : "");
       }
       if (name === retentionName(RELEASE)) {
-        return {
-          exitCode: 0,
-          stdout: retentionIndexJson
+        return ok(
+          retentionIndexJson
             ? JSON.stringify({
                 apiVersion: "v1",
                 kind: "ConfigMap",
@@ -723,36 +787,33 @@ function setupRollbackFakeCluster(opts: {
                 data: { "index.json": retentionIndexJson },
               })
             : "",
-          stderr: "",
-        };
+        );
       }
       if (name === targetSnap) {
-        return { exitCode: 0, stdout: `configmap/${targetSnap}\n`, stderr: "" };
+        return ok(`configmap/${targetSnap}\n`);
       }
       if (name === currentSnap) {
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return ok();
       }
       if (name === `${RELEASE}-routing-manifest`) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             metadata: { name: `${RELEASE}-routing-manifest` },
             data: { "routing-manifest.json": '{"version":1}' },
           }),
-          stderr: "",
-        };
+        );
       }
-      return { exitCode: 0, stdout: "", stderr: "" };
+      return ok();
     }
 
     if (sub === "get" && args[1] === "service") {
       const name = args[2];
       const isOrigin = name === sanitizeK8sName(`${RELEASE}-origin`);
       if (isOrigin && !opts.includeCompositionPlan) {
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return ok();
       }
       if (args.includes("name")) {
-        return { exitCode: 0, stdout: `service/${name}\n`, stderr: "" };
+        return ok(`service/${name}\n`);
       }
       const annotations: Record<string, string> =
         !isOrigin && opts.gkeNegName
@@ -762,9 +823,8 @@ function setupRollbackFakeCluster(opts: {
               }),
             }
           : {};
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({
+      return ok(
+        JSON.stringify({
           kind: "Service",
           metadata: { name, annotations },
           spec: {
@@ -775,16 +835,14 @@ function setupRollbackFakeCluster(opts: {
             },
           },
         }),
-        stderr: "",
-      };
+      );
     }
 
     if (sub === "get" && args[1] === "deployment") {
       const name = args[2];
       if (name === targetNames.deployment) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             metadata: { name },
             spec: {
               replicas: 0,
@@ -807,19 +865,17 @@ function setupRollbackFakeCluster(opts: {
               },
             },
           }),
-          stderr: "",
-        };
+        );
       }
       if (name === currentNames.deployment) {
-        return { exitCode: 0, stdout: `${name}|2|2`, stderr: "" };
+        return ok(`${name}|2|2`);
       }
       if (name === routingDeploy) {
         if (args.some((a) => a.startsWith("jsonpath="))) {
-          return { exitCode: 0, stdout: "2|10|30", stderr: "" };
+          return ok("2|10|30");
         }
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             metadata: { name: routingDeploy, uid: "routing-uid-1" },
             spec: {
               template: {
@@ -854,16 +910,14 @@ function setupRollbackFakeCluster(opts: {
               },
             },
           }),
-          stderr: "",
-        };
+        );
       }
-      return { exitCode: 0, stdout: "", stderr: "" };
+      return ok();
     }
 
     if (sub === "get" && args[1] === "replicasets") {
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({
+      return ok(
+        JSON.stringify({
           items: [
             {
               metadata: {
@@ -903,33 +957,29 @@ function setupRollbackFakeCluster(opts: {
             },
           ],
         }),
-        stderr: "",
-      };
+      );
     }
 
     if (sub === "get" && args[1] === "secret") {
       const name = args[2];
       if (args.includes("name")) {
-        return { exitCode: 0, stdout: `secret/${name}\n`, stderr: "" };
+        return ok(`secret/${name}\n`);
       }
       const val = name === targetSecret ? secretA : secretB;
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({
+      return ok(
+        JSON.stringify({
           metadata: { name },
           data: { [INTERNAL_SECRET_KEY]: Buffer.from(val).toString("base64") },
         }),
-        stderr: "",
-      };
+      );
     }
 
     if (sub === "get" && args[1] === "hpa") {
       const name = args[2];
       if (name === currentNames.hpa) {
         if (args.includes("json")) {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
+          return ok(
+            JSON.stringify({
               spec: {
                 minReplicas: 2,
                 maxReplicas: 6,
@@ -941,19 +991,14 @@ function setupRollbackFakeCluster(opts: {
                 ],
               },
             }),
-            stderr: "",
-          };
+          );
         }
-        return { exitCode: 0, stdout: `${name}|2|6`, stderr: "" };
+        return ok(`${name}|2|6`);
       }
       if (name === targetNames.hpa) {
-        return {
-          exitCode: 0,
-          stdout: opts.targetHpaExists ? `horizontalpodautoscaler.autoscaling/${name}\n` : "",
-          stderr: "",
-        };
+        return ok(opts.targetHpaExists ? `horizontalpodautoscaler.autoscaling/${name}\n` : "");
       }
-      return { exitCode: 0, stdout: "", stderr: "" };
+      return ok();
     }
 
     if (sub === "get" && args[1] === "pods") {
@@ -965,9 +1010,8 @@ function setupRollbackFakeCluster(opts: {
         const baseName = forCurrent ? currentNames.deployment : targetNames.deployment;
         const version = forCurrent ? sanitizeK8sName(BUILD_B) : sanitizeK8sName(BUILD_A);
         const ipPrefix = forCurrent ? "10.0.2" : "10.0.1";
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             items: [1, 2].map((idx) => ({
               metadata: {
                 name: `${baseName}-pod-${idx}`,
@@ -986,23 +1030,19 @@ function setupRollbackFakeCluster(opts: {
               spec: { containers: [{ name: "pool-server" }] },
             })),
           }),
-          stderr: "",
-        };
+        );
       }
       if (args.some((a) => a.includes("terminationGracePeriodSeconds"))) {
-        return { exitCode: 0, stdout: "30\n", stderr: "" };
+        return ok("30\n");
       }
-      return {
-        exitCode: 0,
-        stdout: `${targetNames.deployment}-pod-1|${POOL}\n${targetNames.deployment}-pod-2|${POOL}\n`,
-        stderr: "",
-      };
+      return ok(
+        `${targetNames.deployment}-pod-1|${POOL}\n${targetNames.deployment}-pod-2|${POOL}\n`,
+      );
     }
 
     if (sub === "get" && args[1] === "endpointslices") {
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({
+      return ok(
+        JSON.stringify({
           items: [
             {
               metadata: {
@@ -1022,14 +1062,12 @@ function setupRollbackFakeCluster(opts: {
             },
           ],
         }),
-        stderr: "",
-      };
+      );
     }
 
     if (sub === "get" && args[1] === "envoyextensionpolicies.gateway.envoyproxy.io") {
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({
+      return ok(
+        JSON.stringify({
           metadata: { name: `${RELEASE}-routing-extproc`, resourceVersion: "11" },
           spec: {
             extProc: [
@@ -1040,8 +1078,7 @@ function setupRollbackFakeCluster(opts: {
             ],
           },
         }),
-        stderr: "",
-      };
+      );
     }
 
     if (sub === "create" || sub === "replace" || sub === "apply") {
@@ -1054,7 +1091,7 @@ function setupRollbackFakeCluster(opts: {
           retentionIndexJson = obj.data["index.json"];
         }
       }
-      return { exitCode: 0, stdout: "ok\n", stderr: "" };
+      return ok("ok\n");
     }
 
     if (
@@ -1067,10 +1104,10 @@ function setupRollbackFakeCluster(opts: {
       sub === "rollout" ||
       sub === "exec"
     ) {
-      return { exitCode: 0, stdout: "ok\n", stderr: "" };
+      return ok("ok\n");
     }
 
-    return { exitCode: 1, stdout: "", stderr: `Unhandled fake kubectl call: ${args.join(" ")}` };
+    return fail(`Unhandled fake kubectl call: ${args.join(" ")}`);
   };
 
   vi.mocked(execCapture).mockImplementation((cmd, args) => handle("execCapture", cmd, args));
@@ -1123,9 +1160,8 @@ function setupForwardFakeCluster(opts: { enableRetention: boolean }): {
     if (sub === "get" && args[1] === "--raw") {
       const rawPath = args[2] ?? "";
       if (rawPath.includes("/httproutes/")) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             metadata: { generation: 3 },
             status: {
               parents: [
@@ -1136,54 +1172,40 @@ function setupForwardFakeCluster(opts: { enableRetention: boolean }): {
               ],
             },
           }),
-          stderr: "",
-        };
+        );
       }
       if (rawPath.includes("/endpointslices")) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             items: [{ endpoints: [{ addresses: ["10.0.0.2"], conditions: { ready: true } }] }],
           }),
-          stderr: "",
-        };
+        );
       }
-      return { exitCode: 1, stdout: "", stderr: `unhandled raw path ${rawPath}` };
+      return fail(`unhandled raw path ${rawPath}`);
     }
 
     if (sub === "get" && args[1] === "configmap") {
       const name = args[2];
       if (name === stateCmName) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             metadata: { name: stateCmName, resourceVersion: "15" },
             data: { "state.json": stateJson },
           }),
-          stderr: "",
-        };
+        );
       }
       if (name === compositionPlanConfigMapName(RELEASE, BUILD_B)) {
-        return { exitCode: 0, stdout: makePlanConfigMap(BUILD_B), stderr: "" };
+        return ok(makePlanConfigMap(BUILD_B));
       }
       if (name === retentionName(RELEASE, BUILD_B)) {
-        return {
-          exitCode: 0,
-          stdout: opts.enableRetention ? makeRetentionInventoryCm(BUILD_B, secretB) : "",
-          stderr: "",
-        };
+        return ok(opts.enableRetention ? makeRetentionInventoryCm(BUILD_B, secretB) : "");
       }
       if (name === retentionName(RELEASE, BUILD_A)) {
-        return {
-          exitCode: 0,
-          stdout: opts.enableRetention ? makeRetentionInventoryCm(BUILD_A, secretA) : "",
-          stderr: "",
-        };
+        return ok(opts.enableRetention ? makeRetentionInventoryCm(BUILD_A, secretA) : "");
       }
       if (name === retentionName(RELEASE)) {
-        return {
-          exitCode: 0,
-          stdout: retentionIndexJson
+        return ok(
+          retentionIndexJson
             ? JSON.stringify({
                 apiVersion: "v1",
                 kind: "ConfigMap",
@@ -1196,53 +1218,37 @@ function setupForwardFakeCluster(opts: { enableRetention: boolean }): {
                 data: { "index.json": retentionIndexJson },
               })
             : "",
-          stderr: "",
-        };
+        );
       }
-      return { exitCode: 0, stdout: "", stderr: "" };
+      return ok();
     }
 
     if (sub === "get" && args[1] === "configmaps") {
       const sel = args[args.indexOf("-l") + 1] ?? "";
       if (sel.includes("retained-build-inventory")) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             items: [JSON.parse(makeRetentionInventoryCm(BUILD_OLD, "old-secret"))],
           }),
-          stderr: "",
-        };
+        );
       }
       if (sel.includes("routing-manifest-snapshot")) {
-        return {
-          exitCode: 0,
-          stdout: `${routingManifestSnapshotName(RELEASE, BUILD_OLD)}\n`,
-          stderr: "",
-        };
+        return ok(`${routingManifestSnapshotName(RELEASE, BUILD_OLD)}\n`);
       }
       if (sel.includes("composition-plan")) {
-        return {
-          exitCode: 0,
-          stdout: `${compositionPlanConfigMapName(RELEASE, BUILD_OLD)}\n`,
-          stderr: "",
-        };
+        return ok(`${compositionPlanConfigMapName(RELEASE, BUILD_OLD)}\n`);
       }
       if (sel.includes("emit-metadata")) {
-        return {
-          exitCode: 0,
-          stdout: `${RELEASE}-emit-meta-old-deadbeef\n`,
-          stderr: "",
-        };
+        return ok(`${RELEASE}-emit-meta-old-deadbeef\n`);
       }
-      return { exitCode: 0, stdout: "", stderr: "" };
+      return ok();
     }
 
     if (sub === "get" && args[1] === "service") {
       const name = args[2];
       if (name === buildOldNames.deployment) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             metadata: {
               name,
               labels: {
@@ -1260,13 +1266,11 @@ function setupForwardFakeCluster(opts: { enableRetention: boolean }): {
               },
             },
           }),
-          stderr: "",
-        };
+        );
       }
       if (args.includes("-l")) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             items: [
               {
                 metadata: {
@@ -1293,12 +1297,10 @@ function setupForwardFakeCluster(opts: { enableRetention: boolean }): {
               },
             ],
           }),
-          stderr: "",
-        };
+        );
       }
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({
+      return ok(
+        JSON.stringify({
           kind: "Service",
           metadata: { name, annotations: {} },
           spec: {
@@ -1309,14 +1311,12 @@ function setupForwardFakeCluster(opts: { enableRetention: boolean }): {
             },
           },
         }),
-        stderr: "",
-      };
+      );
     }
 
     if (sub === "get" && args[1] === "networkpolicy") {
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({
+      return ok(
+        JSON.stringify({
           items: [
             {
               metadata: {
@@ -1341,14 +1341,12 @@ function setupForwardFakeCluster(opts: { enableRetention: boolean }): {
             },
           ],
         }),
-        stderr: "",
-      };
+      );
     }
 
     if (sub === "get" && args[1] === "poddisruptionbudget") {
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({
+      return ok(
+        JSON.stringify({
           items: [
             {
               metadata: {
@@ -1377,15 +1375,13 @@ function setupForwardFakeCluster(opts: { enableRetention: boolean }): {
             },
           ],
         }),
-        stderr: "",
-      };
+      );
     }
 
     if (sub === "get" && args[1] === "healthcheckpolicy") {
       if (args.includes("-l")) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             items: [
               {
                 metadata: {
@@ -1409,12 +1405,10 @@ function setupForwardFakeCluster(opts: { enableRetention: boolean }): {
               },
             ],
           }),
-          stderr: "",
-        };
+        );
       }
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({
+      return ok(
+        JSON.stringify({
           metadata: {
             name: buildOldNames.hcp,
             labels: {
@@ -1426,14 +1420,12 @@ function setupForwardFakeCluster(opts: { enableRetention: boolean }): {
           },
           spec: { targetRef: { group: "", kind: "Service", name: buildOldNames.deployment } },
         }),
-        stderr: "",
-      };
+      );
     }
 
     if (sub === "get" && args[1] === "gcpbackendpolicy") {
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({
+      return ok(
+        JSON.stringify({
           items: [
             {
               metadata: {
@@ -1457,29 +1449,27 @@ function setupForwardFakeCluster(opts: { enableRetention: boolean }): {
             },
           ],
         }),
-        stderr: "",
-      };
+      );
     }
 
     if (sub === "get" && args[1] === "deployment") {
       const name = args[2];
       if (name === buildANames.deployment) {
-        return { exitCode: 0, stdout: JSON.stringify({ spec: { replicas: 3 } }), stderr: "" };
+        return ok(JSON.stringify({ spec: { replicas: 3 } }));
       }
       if (name === buildBNames.deployment) {
-        return { exitCode: 0, stdout: `${name}|1`, stderr: "" };
+        return ok(`${name}|1`);
       }
       if (name === routingDeploy) {
-        return { exitCode: 0, stdout: `${routingDeploy}|2|10|30`, stderr: "" };
+        return ok(`${routingDeploy}|2|10|30`);
       }
-      return { exitCode: 0, stdout: "", stderr: "" };
+      return ok();
     }
 
     if (sub === "get" && args[1] === "deployments") {
       if (args.includes("json")) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             items: [
               {
                 metadata: {
@@ -1510,26 +1500,24 @@ function setupForwardFakeCluster(opts: { enableRetention: boolean }): {
               },
             ],
           }),
-          stderr: "",
-        };
+        );
       }
-      return { exitCode: 0, stdout: `${buildBNames.deployment}\n`, stderr: "" };
+      return ok(`${buildBNames.deployment}\n`);
     }
 
     if (sub === "get" && args[1] === "hpa") {
       const name = args[2];
       if (name === buildBNames.hpa) {
         // min=1 < outgoing=3 so warmUpHpas patches HPA up to 3 and restores it back to 1!
-        return { exitCode: 0, stdout: `${name}|1|5`, stderr: "" };
+        return ok(`${name}|1|5`);
       }
-      return { exitCode: 0, stdout: "", stderr: "" };
+      return ok();
     }
 
     if (sub === "get" && args[1] === "pods") {
       if (args.includes("json")) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             items: [
               {
                 metadata: {
@@ -1541,33 +1529,29 @@ function setupForwardFakeCluster(opts: { enableRetention: boolean }): {
               },
             ],
           }),
-          stderr: "",
-        };
+        );
       }
       if (args.some((a) => a.includes("terminationGracePeriodSeconds"))) {
-        return { exitCode: 0, stdout: "30\n", stderr: "" };
+        return ok("30\n");
       }
       // Return 3 ready pods for buildB so D7 capacity gate passes immediately!
-      return {
-        exitCode: 0,
-        stdout: [
+      return ok(
+        [
           `${buildBNames.deployment}-p1|True|${POOL}`,
           `${buildBNames.deployment}-p2|True|${POOL}`,
           `${buildBNames.deployment}-p3|True|${POOL}`,
         ].join("\n"),
-        stderr: "",
-      };
+      );
     }
 
     if (sub === "get" && args[1] === "jobs") {
-      return { exitCode: 0, stdout: `${routeExtJobName(RELEASE, BUILD_OLD)}\n`, stderr: "" };
+      return ok(`${routeExtJobName(RELEASE, BUILD_OLD)}\n`);
     }
 
     if (sub === "get" && args[1] === "externalsecrets.external-secrets.io") {
       const oldSecret = internalSecretName(RELEASE, BUILD_OLD);
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({
+      return ok(
+        JSON.stringify({
           items: [
             {
               metadata: { name: oldSecret },
@@ -1575,25 +1559,22 @@ function setupForwardFakeCluster(opts: { enableRetention: boolean }): {
             },
           ],
         }),
-        stderr: "",
-      };
+      );
     }
 
     if (sub === "get" && args[1] === "secrets") {
-      return { exitCode: 0, stdout: `${internalSecretName(RELEASE, BUILD_OLD)}\n`, stderr: "" };
+      return ok(`${internalSecretName(RELEASE, BUILD_OLD)}\n`);
     }
 
     if (sub === "get" && args[1] === "secret") {
       const name = args[2];
       const val = name === internalSecretName(RELEASE, BUILD_A) ? secretA : secretB;
-      return {
-        exitCode: 0,
-        stdout: JSON.stringify({
+      return ok(
+        JSON.stringify({
           metadata: { name },
           data: { [INTERNAL_SECRET_KEY]: Buffer.from(val).toString("base64") },
         }),
-        stderr: "",
-      };
+      );
     }
 
     if (sub === "create" || sub === "replace") {
@@ -1606,7 +1587,7 @@ function setupForwardFakeCluster(opts: { enableRetention: boolean }): {
           retentionIndexJson = obj.data["index.json"];
         }
       }
-      return { exitCode: 0, stdout: "ok\n", stderr: "" };
+      return ok("ok\n");
     }
 
     if (
@@ -1618,10 +1599,10 @@ function setupForwardFakeCluster(opts: { enableRetention: boolean }): {
       sub === "wait" ||
       sub === "exec"
     ) {
-      return { exitCode: 0, stdout: "ok\n", stderr: "" };
+      return ok("ok\n");
     }
 
-    return { exitCode: 1, stdout: "", stderr: `Unhandled fake kubectl call: ${args.join(" ")}` };
+    return fail(`Unhandled fake kubectl call: ${args.join(" ")}`);
   };
 
   vi.mocked(execCapture).mockImplementation((cmd, args) => handle("execCapture", cmd, args));
@@ -1644,116 +1625,52 @@ describe("cutover Job RBAC vs recorded kubectl calls (unmocked runRevert and run
       enableRetention: false,
       includeCompositionPlan: true,
     });
-    const plan = makeCompositionPlan(BUILD_A);
-    const metaPath = path.join(tmpDir, "rollback-meta.json");
-    writeFileSync(
-      metaPath,
-      JSON.stringify({
-        emitVersion: 1,
-        buildId: BUILD_A,
-        previousBuildId: BUILD_B,
-        previousDefaultPool: POOL,
-        previousPoolTopology: [POOL],
-        releaseName: RELEASE,
-        namespace: NAMESPACE,
-        registry: "ghcr.io/org",
-        digests: {},
-        cdnTag: `build-${"0".repeat(64)}`,
-        poolTopology: [POOL],
-        defaultPool: POOL,
-        targetPlatforms: { [BUILD_A]: "linux/amd64" },
-        secretsMode: "sops",
-        cutover: "job",
-        cutoverContractVersion: 2,
-        cutoverCapabilities: ["rollback-v1"],
-        rollback: { fromBuildId: BUILD_B, toBuildId: BUILD_A, sequence: 1 },
-        hasRouteExtJob: false,
-        hasEnvoyExtensionPolicy: true,
-        cdnEnabled: false,
-        hasPortableOrigin: true,
-        hasRoutingTier: true,
-        hasHealthCheckPolicy: false,
-      }),
-    );
+    const readiness = makeCompositionPlan(BUILD_A).operations.resources.readiness;
 
-    const code = await jobMain({
-      EMIT_METADATA_PATH: metaPath,
-      RELEASE_NAME: RELEASE,
-      NAMESPACE,
-    });
-    expect(code).toBe(0);
+    expect(await runJob("rollback")).toBe(0);
 
     // Sanity: ensure the critical rollback kubectl verbs actually executed — and WITHOUT pods/exec!
-    expect(calls.some((c) => c.args[0] === "autoscale")).toBe(true);
-    expect(calls.some((c) => c.args[0] === "get" && c.args[1] === "endpointslices")).toBe(true);
-    expect(calls.some((c) => c.args[0] === "exec")).toBe(false);
-    expect(calls.some((c) => c.args[0] === "annotate" && c.args[1] === "configmap")).toBe(true);
-    expect(calls.some((c) => c.args[0] === "label" && c.args[1] === "configmap")).toBe(true);
-    expect(
-      calls.some(
-        (c) =>
-          c.args[0] === "patch" && c.args[1] === "envoyextensionpolicies.gateway.envoyproxy.io",
-      ),
-    ).toBe(true);
-    expect(calls.some((c) => c.args[0] === "delete" && c.args[1] === "hpa")).toBe(true);
+    for (const verb of [
+      ["autoscale"],
+      ["get", "endpointslices"],
+      ["annotate", "configmap"],
+      ["label", "configmap"],
+      ["patch", ENVOY_POLICY],
+      ["delete", "hpa"],
+    ]) {
+      expect(ran(calls, ...verb), verb.join(" ")).toBe(true);
+    }
+    expect(ran(calls, "exec")).toBe(false);
 
-    const rollbackRbac = renderCutoverRbac({
-      releaseName: RELEASE,
-      namespace: NAMESPACE,
-      readiness: plan.operations.resources.readiness,
-      buildId: BUILD_A,
-      rollback: { fromBuildId: BUILD_B },
-      pools: [POOL],
+    const rollbackRbac = rollbackRole({
+      readiness,
       hasPortableOrigin: true,
-      hasRoutingTier: true,
-      hasRetention: false,
       hasEnvoyExtensionPolicy: true,
     });
     expect(rollbackRbac).not.toContain('resources: ["pods/exec"]');
     expect(findUnauthorizedCalls(rollbackRbac, calls)).toEqual([]);
     // P3-C: deterministic rollback Role refuses reading any Secret other than the two builds' dispatch Secrets.
-    const unrelatedSecretRead: RecordedKubectlCall = {
+    const secretRead = (name: string): RecordedKubectlCall => ({
       fn: "execCapture",
-      args: ["get", "secret", `${RELEASE}-valkey-credentials`, "-n", NAMESPACE, "-o", "name"],
-    };
-    expect(findUnauthorizedCalls(rollbackRbac, [unrelatedSecretRead])).toHaveLength(1);
+      args: ["get", "secret", name, "-n", NAMESPACE, "-o", "name"],
+    });
+    expect(
+      findUnauthorizedCalls(rollbackRbac, [secretRead(`${RELEASE}-valkey-credentials`)]),
+    ).toHaveLength(1);
     // External-secrets rollback Role stays unscoped for renamed external dispatch Secrets.
-    const externalRollbackRbac = renderCutoverRbac({
-      releaseName: RELEASE,
-      namespace: NAMESPACE,
-      readiness: plan.operations.resources.readiness,
-      buildId: BUILD_A,
-      rollback: { fromBuildId: BUILD_B },
-      pools: [POOL],
+    const externalRollbackRbac = rollbackRole({
+      readiness,
       hasPortableOrigin: true,
-      hasRoutingTier: true,
-      hasRetention: false,
       hasExternalSecrets: true,
       hasEnvoyExtensionPolicy: true,
     });
     expect(
-      findUnauthorizedCalls(externalRollbackRbac, [
-        {
-          fn: "execCapture",
-          args: ["get", "secret", "custom-external-dispatch-a", "-n", NAMESPACE, "-o", "name"],
-        },
-      ]),
+      findUnauthorizedCalls(externalRollbackRbac, [secretRead("custom-external-dispatch-a")]),
     ).toEqual([]);
 
     // Prove the old bug: build B's forward Role rejects autoscale (HPA create) and routing
     // snapshot annotate/label (and without plan-derived readiness it also lacks endpointslices).
-    const forwardRbacForBuildB = renderCutoverRbac({
-      releaseName: RELEASE,
-      namespace: NAMESPACE,
-      readiness: plan.operations.resources.readiness,
-      buildId: BUILD_B,
-      pools: [POOL],
-      hasPortableOrigin: true,
-      hasRetention: false,
-      hasEnvoyExtensionPolicy: true,
-    });
-    const deniedUnderForwardRole = findUnauthorizedCalls(forwardRbacForBuildB, calls);
-    const deniedTriples = deniedUnderForwardRole.map(
+    const deniedTriples = findUnauthorizedCalls(forwardRole({ readiness }), calls).map(
       (d) => `${d.request.apiGroup}/${d.request.resource}:${d.request.verb}`,
     );
     expect(deniedTriples).toContain("autoscaling/horizontalpodautoscalers:create");
@@ -1767,77 +1684,24 @@ describe("cutover Job RBAC vs recorded kubectl calls (unmocked runRevert and run
       enableRetention: true,
       includeCompositionPlan: true,
     });
-    const plan = makeCompositionPlan(BUILD_A);
-    const metaPath = path.join(tmpDir, "rollback-retention-meta.json");
-    writeFileSync(
-      metaPath,
-      JSON.stringify({
-        emitVersion: 1,
-        buildId: BUILD_A,
-        previousBuildId: BUILD_B,
-        previousDefaultPool: POOL,
-        previousPoolTopology: [POOL],
-        releaseName: RELEASE,
-        namespace: NAMESPACE,
-        registry: "ghcr.io/org",
-        digests: {},
-        cdnTag: `build-${"0".repeat(64)}`,
-        poolTopology: [POOL],
-        defaultPool: POOL,
-        targetPlatforms: { [BUILD_A]: "linux/amd64" },
-        secretsMode: "sops",
-        cutover: "job",
-        cutoverContractVersion: 2,
-        cutoverCapabilities: ["rollback-v1"],
-        rollback: { fromBuildId: BUILD_B, toBuildId: BUILD_A, sequence: 1 },
-        hasRouteExtJob: false,
-        hasEnvoyExtensionPolicy: true,
-        cdnEnabled: false,
-        hasPortableOrigin: true,
-        hasRoutingTier: true,
-        hasHealthCheckPolicy: false,
-      }),
-    );
+    const readiness = makeCompositionPlan(BUILD_A).operations.resources.readiness;
 
-    const code = await jobMain({
-      EMIT_METADATA_PATH: metaPath,
-      RELEASE_NAME: RELEASE,
-      NAMESPACE,
-    });
-    expect(code).toBe(0);
+    expect(await runJob("rollback")).toBe(0);
 
     const targetHpa = poolResourceNames(RELEASE, POOL, BUILD_A).hpa;
-    expect(
-      calls.some((c) => c.args[0] === "patch" && c.args[1] === "hpa" && c.args[2] === targetHpa),
-    ).toBe(true);
-    expect(calls.some((c) => c.args[0] === "apply")).toBe(true);
+    expect(ran(calls, "patch", "hpa", targetHpa)).toBe(true);
+    expect(ran(calls, "apply")).toBe(true);
 
-    const rollbackRbac = renderCutoverRbac({
-      releaseName: RELEASE,
-      namespace: NAMESPACE,
-      readiness: plan.operations.resources.readiness,
-      buildId: BUILD_A,
-      rollback: { fromBuildId: BUILD_B },
-      pools: [POOL],
+    const rollbackRbac = rollbackRole({
+      readiness,
       hasPortableOrigin: true,
-      hasRoutingTier: true,
       hasRetention: true,
       hasEnvoyExtensionPolicy: true,
     });
     expect(findUnauthorizedCalls(rollbackRbac, calls)).toEqual([]);
 
     // Forward Role for build B names build B's HPA, NOT target build A's HPA!
-    const forwardRbacForBuildB = renderCutoverRbac({
-      releaseName: RELEASE,
-      namespace: NAMESPACE,
-      readiness: plan.operations.resources.readiness,
-      buildId: BUILD_B,
-      pools: [POOL],
-      hasPortableOrigin: true,
-      hasRetention: true,
-      hasEnvoyExtensionPolicy: true,
-    });
-    const denied = findUnauthorizedCalls(forwardRbacForBuildB, calls);
+    const denied = findUnauthorizedCalls(forwardRole({ readiness, hasRetention: true }), calls);
     expect(
       denied.some(
         (d) =>
@@ -1850,69 +1714,33 @@ describe("cutover Job RBAC vs recorded kubectl calls (unmocked runRevert and run
 
   it("authorizes EVERY kubectl call the forward Job (runCutover + GC) makes against the forward Role", async () => {
     const { calls } = setupForwardFakeCluster({ enableRetention: false });
-    const plan = makeCompositionPlan(BUILD_B);
-    const metaPath = path.join(tmpDir, "forward-meta.json");
-    writeFileSync(
-      metaPath,
-      JSON.stringify({
-        emitVersion: 1,
-        buildId: BUILD_B,
-        previousBuildId: BUILD_A,
-        previousDefaultPool: POOL,
-        previousPoolTopology: [POOL],
-        releaseName: RELEASE,
-        namespace: NAMESPACE,
-        registry: "ghcr.io/org",
-        digests: {},
-        cdnTag: `build-${"1".repeat(64)}`,
-        poolTopology: [POOL],
-        defaultPool: POOL,
-        targetPlatforms: { [BUILD_B]: "linux/amd64" },
+    const readiness = makeCompositionPlan(BUILD_B).operations.resources.readiness;
+
+    expect(
+      await runJob("forward", {
         secretsMode: "external",
-        cutover: "job",
-        cutoverContractVersion: 2,
         hasRouteExtJob: true,
-        hasEnvoyExtensionPolicy: true,
-        cdnEnabled: false,
-        hasPortableOrigin: true,
-        hasRoutingTier: true,
         hasHealthCheckPolicy: true,
       }),
-    );
-
-    const code = await jobMain({
-      EMIT_METADATA_PATH: metaPath,
-      RELEASE_NAME: RELEASE,
-      NAMESPACE,
-    });
-    expect(code).toBe(0);
+    ).toBe(0);
 
     // Sanity: ensure warmUpHpas, route-ext wait, GC deletes, and pending-annotation clear ran.
-    expect(calls.some((c) => c.args[0] === "patch" && c.args[1] === "hpa")).toBe(true);
-    expect(calls.some((c) => c.args[0] === "wait")).toBe(true);
-    expect(calls.some((c) => c.args[0] === "delete" && c.args[1] === "deployment")).toBe(true);
-    expect(calls.some((c) => c.args[0] === "delete" && c.args[1] === "poddisruptionbudget")).toBe(
-      true,
-    );
-    expect(calls.some((c) => c.args[0] === "delete" && c.args[1] === "networkpolicy")).toBe(true);
-    expect(
-      calls.some(
-        (c) => c.args[0] === "delete" && c.args[1] === "externalsecrets.external-secrets.io",
-      ),
-    ).toBe(true);
-    expect(calls.some((c) => c.args[0] === "delete" && c.args[1] === "secret")).toBe(true);
+    for (const verb of [
+      ["patch", "hpa"],
+      ["wait"],
+      ["delete", "deployment"],
+      ["delete", "poddisruptionbudget"],
+      ["delete", "networkpolicy"],
+      ["delete", "externalsecrets.external-secrets.io"],
+      ["delete", "secret"],
+    ]) {
+      expect(ran(calls, ...verb), verb.join(" ")).toBe(true);
+    }
     // Forward Job without retention must NEVER call pods/exec.
-    expect(calls.some((c) => c.args[0] === "exec")).toBe(false);
+    expect(ran(calls, "exec")).toBe(false);
 
-    const forwardRbac = renderCutoverRbac({
-      releaseName: RELEASE,
-      namespace: NAMESPACE,
-      readiness: plan.operations.resources.readiness,
-      buildId: BUILD_B,
-      pools: [POOL],
-      hasPortableOrigin: true,
-      hasRetention: false,
-      hasEnvoyExtensionPolicy: true,
+    const forwardRbac = forwardRole({
+      readiness,
       hasHealthCheckPolicy: true,
       hasExternalSecrets: true,
     });
@@ -1921,55 +1749,14 @@ describe("cutover Job RBAC vs recorded kubectl calls (unmocked runRevert and run
 
   it("authorizes EVERY kubectl call the forward Job makes with build retention enabled", async () => {
     const { calls } = setupForwardFakeCluster({ enableRetention: true });
-    const plan = makeCompositionPlan(BUILD_B);
-    const metaPath = path.join(tmpDir, "forward-retention-meta.json");
-    writeFileSync(
-      metaPath,
-      JSON.stringify({
-        emitVersion: 1,
-        buildId: BUILD_B,
-        previousBuildId: BUILD_A,
-        previousDefaultPool: POOL,
-        previousPoolTopology: [POOL],
-        releaseName: RELEASE,
-        namespace: NAMESPACE,
-        registry: "ghcr.io/org",
-        digests: {},
-        cdnTag: `build-${"1".repeat(64)}`,
-        poolTopology: [POOL],
-        defaultPool: POOL,
-        targetPlatforms: { [BUILD_B]: "linux/amd64" },
-        secretsMode: "sops",
-        cutover: "job",
-        cutoverContractVersion: 2,
-        hasRouteExtJob: false,
-        hasEnvoyExtensionPolicy: true,
-        cdnEnabled: false,
-        hasPortableOrigin: true,
-        hasRoutingTier: true,
-        hasHealthCheckPolicy: false,
-      }),
+    const readiness = makeCompositionPlan(BUILD_B).operations.resources.readiness;
+
+    expect(await runJob("forward")).toBe(0);
+    expect(ran(calls, "exec")).toBe(true);
+
+    expect(findUnauthorizedCalls(forwardRole({ readiness, hasRetention: true }), calls)).toEqual(
+      [],
     );
-
-    const code = await jobMain({
-      EMIT_METADATA_PATH: metaPath,
-      RELEASE_NAME: RELEASE,
-      NAMESPACE,
-    });
-    expect(code).toBe(0);
-    expect(calls.some((c) => c.args[0] === "exec")).toBe(true);
-
-    const forwardRbac = renderCutoverRbac({
-      releaseName: RELEASE,
-      namespace: NAMESPACE,
-      readiness: plan.operations.resources.readiness,
-      buildId: BUILD_B,
-      pools: [POOL],
-      hasPortableOrigin: true,
-      hasRetention: true,
-      hasEnvoyExtensionPolicy: true,
-    });
-    expect(findUnauthorizedCalls(forwardRbac, calls)).toEqual([]);
   });
 
   it("M2 + RBAC: restores EnvoyExtensionPolicy fail-closed without a composition plan and stays within rollback RBAC", async () => {
@@ -1979,63 +1766,16 @@ describe("cutover Job RBAC vs recorded kubectl calls (unmocked runRevert and run
       enableRetention: false,
       includeCompositionPlan: false,
     });
-    const metaPath = path.join(tmpDir, "rollback-no-plan-envoy-meta.json");
-    writeFileSync(
-      metaPath,
-      JSON.stringify({
-        emitVersion: 1,
-        buildId: BUILD_A,
-        previousBuildId: BUILD_B,
-        previousDefaultPool: POOL,
-        previousPoolTopology: [POOL],
-        releaseName: RELEASE,
-        namespace: NAMESPACE,
-        registry: "ghcr.io/org",
-        digests: {},
-        cdnTag: `build-${"0".repeat(64)}`,
-        poolTopology: [POOL],
-        defaultPool: POOL,
-        targetPlatforms: { [BUILD_A]: "linux/amd64" },
-        secretsMode: "sops",
-        cutover: "job",
-        cutoverContractVersion: 2,
-        cutoverCapabilities: ["rollback-v1"],
-        rollback: { fromBuildId: BUILD_B, toBuildId: BUILD_A, sequence: 1 },
-        hasRouteExtJob: false,
-        hasEnvoyExtensionPolicy: true,
-        cdnEnabled: false,
-        hasPortableOrigin: false,
-        hasRoutingTier: true,
-        hasHealthCheckPolicy: false,
-      }),
-    );
 
-    const code = await jobMain({
-      EMIT_METADATA_PATH: metaPath,
-      RELEASE_NAME: RELEASE,
-      NAMESPACE,
-    });
-    expect(code).toBe(0);
+    expect(await runJob("rollback", { hasPortableOrigin: false })).toBe(0);
 
     // Without M2 (forwarding `hasEnvoyExtensionPolicy` into `runRevert`), no composition plan
     // meant `edgeFailurePolicy(...)` returned `undefined` and skipped restoring `failOpen: false`.
-    const envoyPatch = calls.find(
-      (c) => c.args[0] === "patch" && c.args[1] === "envoyextensionpolicies.gateway.envoyproxy.io",
-    );
+    const envoyPatch = calls.find((c) => c.args[0] === "patch" && c.args[1] === ENVOY_POLICY);
     expect(envoyPatch).toBeDefined();
     expect(envoyPatch!.args.join(" ")).toContain('"value":false');
 
-    const rollbackRbac = renderCutoverRbac({
-      releaseName: RELEASE,
-      namespace: NAMESPACE,
-      buildId: BUILD_A,
-      rollback: { fromBuildId: BUILD_B },
-      pools: [POOL],
-      hasPortableOrigin: false,
-      hasRoutingTier: true,
-      hasRetention: false,
-      hasEnvoyExtensionPolicy: true,
-    });
+    const rollbackRbac = rollbackRole({ hasPortableOrigin: false, hasEnvoyExtensionPolicy: true });
     expect(findUnauthorizedCalls(rollbackRbac, calls)).toEqual([]);
   });
 
@@ -2043,8 +1783,13 @@ describe("cutover Job RBAC vs recorded kubectl calls (unmocked runRevert and run
     const GKE_PROJECT = "my-gcp-project";
     const NEG_NAME = "k8s1-abc-apps-my-app-ssr-3000-1234";
     const BACKEND_NAME = `${RELEASE}-ssr-backend`;
-    const NEG_GROUP = `https://www.googleapis.com/compute/v1/projects/${GKE_PROJECT}/zones/us-central1-a/networkEndpointGroups/${NEG_NAME}`;
     const OUTGOING_CDN_TAG = `build-${"b".repeat(64)}`;
+    const compute = `https://compute.googleapis.com/compute/v1/projects/${GKE_PROJECT}`;
+    const computeRef = `https://www.googleapis.com/compute/v1/projects/${GKE_PROJECT}`;
+    const NEG_GROUP = `${computeRef}/zones/us-central1-a/networkEndpointGroups/${NEG_NAME}`;
+    const trafficExtension = `https://networkservices.googleapis.com/v1/projects/${GKE_PROJECT}/locations/global/lbTrafficExtensions/${RELEASE}-traffic-ext`;
+    const TOKEN_URL =
+      "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
 
     const { calls } = setupRollbackFakeCluster({
       targetHpaExists: false,
@@ -2055,243 +1800,133 @@ describe("cutover Job RBAC vs recorded kubectl calls (unmocked runRevert and run
       cdnTags: { [BUILD_B]: OUTGOING_CDN_TAG, [BUILD_A]: `build-${"a".repeat(64)}` },
     });
 
+    // The GCP REST surface the in-cluster Job talks to, keyed by "<METHOD> <url>".
+    const forwardingRules = {
+      items: [
+        {
+          name: `${RELEASE}-https-rule`,
+          IPAddress: "34.120.1.2",
+          target: `${computeRef}/global/targetHttpsProxies/${RELEASE}-https-proxy`,
+        },
+      ],
+    };
+    const gcp: Record<string, unknown> = {
+      [`GET ${trafficExtension}`]: {
+        extensionChains: [
+          {
+            extensions: [
+              {
+                service: `projects/${GKE_PROJECT}/global/backendServices/${RELEASE}-routing-service`,
+                failOpen: true,
+              },
+            ],
+          },
+        ],
+      },
+      [`PATCH ${trafficExtension}?updateMask=extensionChains`]: {
+        name: `projects/${GKE_PROJECT}/locations/global/operations/op-te-1`,
+        done: true,
+      },
+      [`GET ${compute}/aggregated/backendServices`]: {
+        items: {
+          global: { backendServices: [{ name: BACKEND_NAME, backends: [{ group: NEG_GROUP }] }] },
+        },
+      },
+      [`GET ${compute}/global/backendServices/${BACKEND_NAME}`]: {
+        connectionDraining: { drainingTimeoutSec: 60 },
+        backends: [{ group: NEG_GROUP }],
+      },
+      [`POST ${compute}/global/backendServices/${BACKEND_NAME}/getHealth`]: {
+        healthStatus: ["10.0.1.1", "10.0.1.2", "10.0.2.1", "10.0.2.2"].map((ipAddress) => ({
+          ipAddress,
+          port: 3000,
+          healthState: "HEALTHY",
+        })),
+      },
+      [`GET ${compute}/global/addresses/${RELEASE}-ip`]: { address: "34.120.1.2" },
+      [`GET ${compute}/global/targetHttpsProxies/${RELEASE}-https-proxy`]: {
+        urlMap: `${computeRef}/global/urlMaps/${RELEASE}-url-map`,
+      },
+      [`POST ${compute}/global/urlMaps/${RELEASE}-url-map/invalidateCache`]: {
+        name: "op-cdn-1",
+        status: "DONE",
+      },
+    };
     const recordedRestCalls: Array<{ method: string; url: string; body?: string }> = [];
-    const fetchSpy = vi
-      .spyOn(globalThis, "fetch")
-      .mockImplementation(async (input: string | URL | Request, init?: RequestInit) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      async (input: string | URL | Request, init?: RequestInit) => {
         const url =
           typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
         const method = (init?.method ?? "GET").toUpperCase();
         const body = typeof init?.body === "string" ? init.body : undefined;
         recordedRestCalls.push({ method, url, ...(body !== undefined ? { body } : {}) });
-        const jsonResponse = (payload: unknown) =>
-          new Response(JSON.stringify(payload), {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          });
+        const payload =
+          url === TOKEN_URL
+            ? { access_token: "fake-gke-wi-token", expires_in: 3600 }
+            : method === "GET" && url.startsWith(`${compute}/global/forwardingRules?`)
+              ? forwardingRules
+              : gcp[`${method} ${url}`];
+        if (payload === undefined) {
+          throw new Error(`Unexpected GKE REST fetch in RBAC enforcement test: ${method} ${url}`);
+        }
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    );
 
-        if (
-          url ===
-          "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
-        ) {
-          return jsonResponse({ access_token: "fake-gke-wi-token", expires_in: 3600 });
-        }
-        if (
-          method === "GET" &&
-          url ===
-            `https://networkservices.googleapis.com/v1/projects/${GKE_PROJECT}/locations/global/lbTrafficExtensions/${RELEASE}-traffic-ext`
-        ) {
-          return jsonResponse({
-            extensionChains: [
-              {
-                extensions: [
-                  {
-                    service: `projects/${GKE_PROJECT}/global/backendServices/${RELEASE}-routing-service`,
-                    failOpen: true,
-                  },
-                ],
-              },
-            ],
-          });
-        }
-        if (
-          method === "PATCH" &&
-          url ===
-            `https://networkservices.googleapis.com/v1/projects/${GKE_PROJECT}/locations/global/lbTrafficExtensions/${RELEASE}-traffic-ext?updateMask=extensionChains`
-        ) {
-          return jsonResponse({
-            name: `projects/${GKE_PROJECT}/locations/global/operations/op-te-1`,
-            done: true,
-          });
-        }
-        if (
-          method === "GET" &&
-          url ===
-            `https://compute.googleapis.com/compute/v1/projects/${GKE_PROJECT}/aggregated/backendServices`
-        ) {
-          return jsonResponse({
-            items: {
-              global: {
-                backendServices: [{ name: BACKEND_NAME, backends: [{ group: NEG_GROUP }] }],
-              },
-            },
-          });
-        }
-        if (
-          method === "GET" &&
-          url ===
-            `https://compute.googleapis.com/compute/v1/projects/${GKE_PROJECT}/global/backendServices/${BACKEND_NAME}`
-        ) {
-          return jsonResponse({
-            connectionDraining: { drainingTimeoutSec: 60 },
-            backends: [{ group: NEG_GROUP }],
-          });
-        }
-        if (
-          method === "POST" &&
-          url ===
-            `https://compute.googleapis.com/compute/v1/projects/${GKE_PROJECT}/global/backendServices/${BACKEND_NAME}/getHealth`
-        ) {
-          return jsonResponse({
-            healthStatus: [
-              { ipAddress: "10.0.1.1", port: 3000, healthState: "HEALTHY" },
-              { ipAddress: "10.0.1.2", port: 3000, healthState: "HEALTHY" },
-              { ipAddress: "10.0.2.1", port: 3000, healthState: "HEALTHY" },
-              { ipAddress: "10.0.2.2", port: 3000, healthState: "HEALTHY" },
-            ],
-          });
-        }
-        if (
-          method === "GET" &&
-          url ===
-            `https://compute.googleapis.com/compute/v1/projects/${GKE_PROJECT}/global/addresses/${RELEASE}-ip`
-        ) {
-          return jsonResponse({ address: "34.120.1.2" });
-        }
-        if (
-          method === "GET" &&
-          url.startsWith(
-            `https://compute.googleapis.com/compute/v1/projects/${GKE_PROJECT}/global/forwardingRules?`,
-          )
-        ) {
-          return jsonResponse({
-            items: [
-              {
-                name: `${RELEASE}-https-rule`,
-                IPAddress: "34.120.1.2",
-                target: `https://www.googleapis.com/compute/v1/projects/${GKE_PROJECT}/global/targetHttpsProxies/${RELEASE}-https-proxy`,
-              },
-            ],
-          });
-        }
-        if (
-          method === "GET" &&
-          url ===
-            `https://compute.googleapis.com/compute/v1/projects/${GKE_PROJECT}/global/targetHttpsProxies/${RELEASE}-https-proxy`
-        ) {
-          return jsonResponse({
-            urlMap: `https://www.googleapis.com/compute/v1/projects/${GKE_PROJECT}/global/urlMaps/${RELEASE}-url-map`,
-          });
-        }
-        if (
-          method === "POST" &&
-          url ===
-            `https://compute.googleapis.com/compute/v1/projects/${GKE_PROJECT}/global/urlMaps/${RELEASE}-url-map/invalidateCache`
-        ) {
-          return jsonResponse({ name: "op-cdn-1", status: "DONE" });
-        }
-        throw new Error(`Unexpected GKE REST fetch in RBAC enforcement test: ${method} ${url}`);
-      });
-
-    const prevKubeHost = process.env.KUBERNETES_SERVICE_HOST;
-    process.env.KUBERNETES_SERVICE_HOST = "10.96.0.1";
+    vi.stubEnv("KUBERNETES_SERVICE_HOST", "10.96.0.1");
     vi.useFakeTimers();
-    try {
-      const metaPath = path.join(tmpDir, "rollback-gke-meta.json");
-      writeFileSync(
-        metaPath,
-        JSON.stringify({
-          emitVersion: 1,
-          buildId: BUILD_A,
-          previousBuildId: BUILD_B,
-          previousDefaultPool: POOL,
-          previousPoolTopology: [POOL],
-          releaseName: RELEASE,
-          namespace: NAMESPACE,
-          registry: "us-central1-docker.pkg.dev/my-gcp-project/nextjs",
-          projectId: GKE_PROJECT,
-          digests: {},
-          cdnTag: `build-${"a".repeat(64)}`,
-          poolTopology: [POOL],
-          defaultPool: POOL,
-          targetPlatforms: { [BUILD_A]: "linux/amd64" },
-          secretsMode: "sops",
-          cutover: "job",
-          cutoverContractVersion: 2,
-          cutoverCapabilities: ["rollback-v1"],
-          rollback: { fromBuildId: BUILD_B, toBuildId: BUILD_A, sequence: 1 },
-          hasRouteExtJob: true,
-          hasEnvoyExtensionPolicy: false,
-          cdnEnabled: true,
-          hasPortableOrigin: false,
-          hasRoutingTier: true,
-          hasHealthCheckPolicy: true,
-        }),
-      );
+    const jobPromise = runJob("rollback", {
+      registry: "us-central1-docker.pkg.dev/my-gcp-project/nextjs",
+      projectId: GKE_PROJECT,
+      cdnTag: `build-${"a".repeat(64)}`,
+      hasRouteExtJob: true,
+      hasEnvoyExtensionPolicy: false,
+      cdnEnabled: true,
+      hasPortableOrigin: false,
+      hasHealthCheckPolicy: true,
+    });
+    // Advance past replaceServiceSelector's 30s consecutive-healthy GKE NEG stability window.
+    for (let i = 0; i < 10; i++) await vi.advanceTimersByTimeAsync(5000);
+    expect(await jobPromise).toBe(0);
 
-      const jobPromise = jobMain({
-        EMIT_METADATA_PATH: metaPath,
-        RELEASE_NAME: RELEASE,
-        NAMESPACE,
-      });
-      // Advance past replaceServiceSelector's 30s consecutive-healthy GKE NEG stability window.
-      for (let i = 0; i < 10; i++) await vi.advanceTimersByTimeAsync(5000);
-      const code = await jobPromise;
-      expect(code).toBe(0);
+    // 1. NEG warm-up pod label patches (add + remove across incoming + outgoing pods) ran.
+    const podPatches = calls.filter((c) => c.args[0] === "patch" && c.args[1] === "pod");
+    expect(podPatches.length).toBeGreaterThanOrEqual(8);
+    // Overlap stage + final selector flip both patched the stable pool Service.
+    const svcPatches = calls.filter(
+      (c) => c.args[0] === "patch" && c.args[1] === "service" && c.args[2] === `${RELEASE}-${POOL}`,
+    );
+    expect(svcPatches).toHaveLength(2);
+    // Zero pods/exec calls (EndpointSlices proved serving without exec).
+    expect(ran(calls, "exec")).toBe(false);
 
-      // 1. NEG warm-up pod label patches (add + remove across incoming + outgoing pods) ran.
-      const podPatches = calls.filter((c) => c.args[0] === "patch" && c.args[1] === "pod");
-      expect(podPatches.length).toBeGreaterThanOrEqual(8);
-      // Overlap stage + final selector flip both patched the stable pool Service.
-      const svcPatches = calls.filter(
-        (c) =>
-          c.args[0] === "patch" && c.args[1] === "service" && c.args[2] === `${RELEASE}-${POOL}`,
-      );
-      expect(svcPatches).toHaveLength(2);
-      // Zero pods/exec calls (EndpointSlices proved serving without exec).
-      expect(calls.some((c) => c.args[0] === "exec")).toBe(false);
+    // 2. hasRouteExtJob + projectId restored the GKE Traffic Extension failOpen=false over REST.
+    const tePatch = recordedRestCalls.find(
+      (r) => r.method === "PATCH" && r.url.includes(`/lbTrafficExtensions/${RELEASE}-traffic-ext`),
+    );
+    expect(tePatch).toBeDefined();
+    expect(tePatch!.body).toContain('"failOpen":false');
 
-      // 2. hasRouteExtJob + projectId restored the GKE Traffic Extension failOpen=false over REST.
-      const tePatch = recordedRestCalls.find(
-        (r) =>
-          r.method === "PATCH" && r.url.includes(`/lbTrafficExtensions/${RELEASE}-traffic-ext`),
-      );
-      expect(tePatch).toBeDefined();
-      expect(tePatch!.body).toContain('"failOpen":false');
+    // 3. cdnEnabled purged the outgoing build's recorded CDN tag over REST (in-cluster, no gcloud).
+    const cdnPurge = recordedRestCalls.find(
+      (r) => r.method === "POST" && r.url.includes(`/urlMaps/${RELEASE}-url-map/invalidateCache`),
+    );
+    expect(cdnPurge).toBeDefined();
+    expect(cdnPurge!.body).toContain(OUTGOING_CDN_TAG);
 
-      // 3. cdnEnabled purged the outgoing build's recorded CDN tag over REST (in-cluster, no gcloud).
-      const cdnPurge = recordedRestCalls.find(
-        (r) => r.method === "POST" && r.url.includes(`/urlMaps/${RELEASE}-url-map/invalidateCache`),
-      );
-      expect(cdnPurge).toBeDefined();
-      expect(cdnPurge!.body).toContain(OUTGOING_CDN_TAG);
+    // 4. Full GKE rollback Role authorizes every recorded kubectl call.
+    const gkeRole = { hasPortableOrigin: false, hasEnvoyExtensionPolicy: false };
+    expect(
+      findUnauthorizedCalls(rollbackRole({ ...gkeRole, gkeProjectId: GKE_PROJECT }), calls),
+    ).toEqual([]);
 
-      // 4. Full GKE rollback Role authorizes every recorded kubectl call.
-      const gkeRollbackRbac = renderCutoverRbac({
-        releaseName: RELEASE,
-        namespace: NAMESPACE,
-        buildId: BUILD_A,
-        rollback: { fromBuildId: BUILD_B },
-        pools: [POOL],
-        hasPortableOrigin: false,
-        hasRoutingTier: true,
-        hasRetention: false,
-        hasEnvoyExtensionPolicy: false,
-        gkeProjectId: GKE_PROJECT,
-      });
-      expect(findUnauthorizedCalls(gkeRollbackRbac, calls)).toEqual([]);
-
-      // 5. Mutation proof: omitting gkeProjectId drops `pods` `patch` and MUST break the GKE NEG warmup.
-      const nonGkeRollbackRbac = renderCutoverRbac({
-        releaseName: RELEASE,
-        namespace: NAMESPACE,
-        buildId: BUILD_A,
-        rollback: { fromBuildId: BUILD_B },
-        pools: [POOL],
-        hasPortableOrigin: false,
-        hasRoutingTier: true,
-        hasRetention: false,
-        hasEnvoyExtensionPolicy: false,
-      });
-      const deniedWithoutGke = findUnauthorizedCalls(nonGkeRollbackRbac, calls);
-      expect(
-        deniedWithoutGke.some((d) => d.request.resource === "pods" && d.request.verb === "patch"),
-      ).toBe(true);
-    } finally {
-      vi.useRealTimers();
-      fetchSpy.mockRestore();
-      if (prevKubeHost === undefined) delete process.env.KUBERNETES_SERVICE_HOST;
-      else process.env.KUBERNETES_SERVICE_HOST = prevKubeHost;
-    }
+    // 5. Mutation proof: omitting gkeProjectId drops `pods` `patch` and MUST break the GKE NEG warmup.
+    const deniedWithoutGke = findUnauthorizedCalls(rollbackRole(gkeRole), calls);
+    expect(
+      deniedWithoutGke.some((d) => d.request.resource === "pods" && d.request.verb === "patch"),
+    ).toBe(true);
   });
 });

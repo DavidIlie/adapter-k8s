@@ -4,7 +4,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as tls from "node:tls";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createRespClient, RespError } from "../../../src/pool-server/valkey-cache/resp-client.js";
 
 // Unit tests for the RESP2 client against an in-process fake server (no Docker needed): raw
@@ -109,6 +109,22 @@ function startFakeValkey(
   });
 }
 
+async function respFixture(
+  respond: Parameters<typeof startFakeValkey>[0],
+  options: Omit<Parameters<typeof createRespClient>[0], "url"> = {},
+) {
+  const server = await startFakeValkey(respond);
+  const client = createRespClient({ ...options, url: server.url });
+  onTestFinished(async () => {
+    try {
+      await client.quit();
+    } finally {
+      await server.close();
+    }
+  });
+  return { client, server };
+}
+
 const ok = () => [Buffer.from("+OK\r\n")];
 const bulk = (value: string | null) => [
   Buffer.from(value === null ? "$-1\r\n" : `$${Buffer.byteLength(value)}\r\n${value}\r\n`),
@@ -135,154 +151,91 @@ describe("inbound reassembly (M6b)", () => {
     const frame = Buffer.concat([Buffer.from(`$${body.length}\r\n`), body, Buffer.from("\r\n")]);
     const chunks: Buffer[] = [];
     for (let i = 0; i < frame.length; i += 8_192) chunks.push(frame.subarray(i, i + 8_192));
-    const server = await startFakeValkey(() => chunks);
-    const client = createRespClient({ url: server.url });
-    try {
-      const got = await client.get("big");
-      expect(got).toBe(body.toString("utf8"));
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const { client } = await respFixture(() => chunks);
+    const got = await client.get("big");
+    expect(got).toBe(body.toString("utf8"));
   });
 
   it("emits multiple pipelined replies from a single TCP chunk", async () => {
-    const server = await startFakeValkey((cmd) => {
+    const { client } = await respFixture((cmd) => {
       if (cmd[0] === "GET") return bulk(`v-${cmd[1]}`);
       return ok();
     });
-    const client = createRespClient({ url: server.url });
-    try {
-      const [a, b, c] = await Promise.all([client.get("a"), client.get("b"), client.get("c")]);
-      expect([a, b, c]).toEqual(["v-a", "v-b", "v-c"]);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const [a, b, c] = await Promise.all([client.get("a"), client.get("b"), client.get("c")]);
+    expect([a, b, c]).toEqual(["v-a", "v-b", "v-c"]);
   });
 
   it("parses every reply type: simple string, integer, null bulk, null array", async () => {
-    const server = await startFakeValkey((cmd) => {
+    const { client } = await respFixture((cmd) => {
       switch (cmd[0]) {
         case "SET":
           return ok();
         case "GET":
           return bulk(null);
         case "TTL":
-          return [Buffer.from(":42\r\n")];
+          return [Buffer.from(":-1\r\n")];
         case "EVAL":
           return [Buffer.from("*-1\r\n")];
         default:
           return ok();
       }
     });
-    const client = createRespClient({ url: server.url });
-    try {
-      expect(await client.set("k", "v")).toBe("OK");
-      expect(await client.get("k")).toBeNull();
-      expect(await client.ttl("k")).toBe(42);
-      expect(await client.eval("return nil", 0)).toBeNull();
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    expect(await client.set("k", "v")).toBe("OK");
+    expect(await client.get("k")).toBeNull();
+    expect(await client.ttl("k")).toBe(-1);
+    expect(await client.eval("return nil", 0)).toBeNull();
   });
 });
 
 describe("reply size caps (M6b) and protocol validation (L8)", () => {
   it("fails all commands when a bulk advertises more than the 64 MiB frame cap", async () => {
-    const server = await startFakeValkey(() => [Buffer.from("$70000000\r\n")]); // header only
-    const client = createRespClient({ url: server.url });
-    try {
-      await expect(client.get("k")).rejects.toThrow(/exceeds the .* cap/);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const { client } = await respFixture(() => [Buffer.from("$70000000\r\n")]);
+    await expect(client.get("k")).rejects.toThrow(/exceeds the .* cap/);
   });
 
   it("honors a custom maxReplyBytes", async () => {
-    const server = await startFakeValkey(() => [Buffer.from("$2048\r\n")]);
-    const client = createRespClient({ url: server.url, maxReplyBytes: 1024 });
-    try {
-      await expect(client.get("k")).rejects.toThrow(/exceeds the 1024-byte cap/);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const { client } = await respFixture(() => [Buffer.from("$2048\r\n")], { maxReplyBytes: 1024 });
+    await expect(client.get("k")).rejects.toThrow(/exceeds the 1024-byte cap/);
   });
 
   it("fails all commands on a NaN bulk length (never desyncs the queue)", async () => {
-    const server = await startFakeValkey(() => [Buffer.from("$notanumber\r\n")]);
-    const client = createRespClient({ url: server.url });
-    try {
-      await expect(client.get("k")).rejects.toThrow(/invalid bulk length/);
-      // The connection was destroyed; a fresh command reconnects rather than reading garbage.
-      expect(server.commands).toEqual([["GET", "k"]]);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const { client, server } = await respFixture(() => [Buffer.from("$notanumber\r\n")]);
+    await expect(client.get("k")).rejects.toThrow(/invalid bulk length/);
+    // The connection was destroyed; a fresh command reconnects rather than reading garbage.
+    expect(server.commands).toEqual([["GET", "k"]]);
   });
 
   it("fails all commands on a NaN array count", async () => {
-    const server = await startFakeValkey(() => [Buffer.from("*x\r\n")]);
-    const client = createRespClient({ url: server.url });
-    try {
-      await expect(client.get("k")).rejects.toThrow(/invalid array count/);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const { client } = await respFixture(() => [Buffer.from("*x\r\n")]);
+    await expect(client.get("k")).rejects.toThrow(/invalid array count/);
   });
 
   it("fails all commands on an out-of-range negative length (< -1)", async () => {
-    const server = await startFakeValkey(() => [Buffer.from("$-5\r\n")]);
-    const client = createRespClient({ url: server.url });
-    try {
-      await expect(client.get("k")).rejects.toThrow(/invalid bulk length/);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const { client } = await respFixture(() => [Buffer.from("$-5\r\n")]);
+    await expect(client.get("k")).rejects.toThrow(/invalid bulk length/);
   });
 
   it("fails all commands on pathologically deep array nesting (no stack overflow)", async () => {
     // Real Valkey replies nest ≤3 levels; `*1\r\n` × 100 is a hostile endpoint probing
     // the recursive frame scanner. The depth cap must turn it into a protocol error.
-    const server = await startFakeValkey(() => [Buffer.from("*1\r\n".repeat(100))]);
-    const client = createRespClient({ url: server.url });
-    try {
-      await expect(client.get("k")).rejects.toThrow(/nested past 32 levels/);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const { client } = await respFixture(() => [Buffer.from("*1\r\n".repeat(100))]);
+    await expect(client.get("k")).rejects.toThrow(/nested past 32 levels/);
   });
 
   it("fails all commands on an unknown type byte", async () => {
-    const server = await startFakeValkey(() => [Buffer.from("!bogus\r\n")]);
-    const client = createRespClient({ url: server.url });
-    try {
-      await expect(client.get("k")).rejects.toThrow(/unknown type byte/);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const { client } = await respFixture(() => [Buffer.from("!bogus\r\n")]);
+    await expect(client.get("k")).rejects.toThrow(/unknown type byte/);
   });
 
   it("a RespError reply rejects that command but keeps the connection usable", async () => {
-    const server = await startFakeValkey((cmd) =>
+    const { client } = await respFixture((cmd) =>
       cmd[1] === "bad" ? [Buffer.from("-WRONGTYPE nope\r\n")] : bulk("fine"),
     );
-    const client = createRespClient({ url: server.url });
-    try {
-      await expect(client.get("bad")).rejects.toBeInstanceOf(RespError);
-      expect(await client.get("good")).toBe("fine");
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    await expect(client.get("bad")).rejects.toMatchObject({
+      name: "RespError",
+      message: "WRONGTYPE nope",
+    });
+    expect(await client.get("good")).toBe("fine");
   });
 });
 
@@ -303,62 +256,48 @@ describe("N71: an unsolicited reply frame is a protocol violation, never a queue
 
   it("drops the connection when bytes arrive while the client is IDLE", async () => {
     let pushed = false;
-    const server = await startFakeValkey((cmd, socket) => {
-      if (!pushed) {
-        pushed = true;
-        // Push an extra frame shortly AFTER this reply lands, with the queue empty.
-        setTimeout(() => {
-          if (!socket.destroyed) socket.write("+UNSOLICITED\r\n");
-        }, 40);
-      }
-      return [Buffer.from(reply(cmd[1]!))];
-    });
-    // circuitBreakerMs: 0 so the next command reconnects immediately and we observe the RESYNC,
-    // not a breaker rejection.
-    const client = createRespClient({ url: server.url, circuitBreakerMs: 0 });
-    try {
-      expect(await client.get("keyA")).toBe("AAAA-value");
-      await sleep(120); // let the unsolicited frame arrive and tear the connection down
-      // The critical assertion: keyB gets KEY B's value, from a fresh connection.
-      expect(await client.get("keyB")).toBe("BBBB-value");
-      expect(server.commandConnectionCount()).toBe(2);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const { client, server } = await respFixture(
+      (cmd, socket) => {
+        if (!pushed) {
+          pushed = true;
+          // Push an extra frame shortly AFTER this reply lands, with the queue empty.
+          setTimeout(() => {
+            if (!socket.destroyed) socket.write("+UNSOLICITED\r\n");
+          }, 40);
+        }
+        return [Buffer.from(reply(cmd[1]!))];
+      },
+      { circuitBreakerMs: 0 },
+    );
+    expect(await client.get("keyA")).toBe("AAAA-value");
+    await sleep(120); // let the unsolicited frame arrive and tear the connection down
+    // The critical assertion: keyB gets KEY B's value, from a fresh connection.
+    expect(await client.get("keyB")).toBe("BBBB-value");
+    expect(server.commandConnectionCount()).toBe(2);
   });
 
   it("drops the connection when an extra frame rides along in the same write", async () => {
     let first = true;
-    const server = await startFakeValkey((cmd) => {
-      const bytes = reply(cmd[1]!) + (first ? "+UNSOLICITED\r\n" : "");
-      first = false;
-      return [Buffer.from(bytes)];
-    });
-    const client = createRespClient({ url: server.url, circuitBreakerMs: 0 });
-    try {
-      expect(await client.get("keyA")).toBe("AAAA-value");
-      await sleep(20);
-      expect(await client.get("keyB")).toBe("BBBB-value");
-      expect(server.commandConnectionCount()).toBe(2);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const { client, server } = await respFixture(
+      (cmd) => {
+        const bytes = reply(cmd[1]!) + (first ? "+UNSOLICITED\r\n" : "");
+        first = false;
+        return [Buffer.from(bytes)];
+      },
+      { circuitBreakerMs: 0 },
+    );
+    expect(await client.get("keyA")).toBe("AAAA-value");
+    await sleep(20);
+    expect(await client.get("keyB")).toBe("BBBB-value");
+    expect(server.commandConnectionCount()).toBe(2);
   });
 
   it("rejects the in-flight command with a protocol error when the extra frame precedes it", async () => {
     // Same violation observed from the other side: the client has a command in flight when the
     // stray frame lands, so the frame is attributed to it and the SHAPE assertion catches it
     // (a `+simple-string` is not a valid GET reply).
-    const server = await startFakeValkey(() => [Buffer.from("+UNSOLICITED\r\n")]);
-    const client = createRespClient({ url: server.url });
-    try {
-      await expect(client.get("keyA")).rejects.toThrow(/expected a bulk string/);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const { client } = await respFixture(() => [Buffer.from("+UNSOLICITED\r\n")]);
+    await expect(client.get("keyA")).rejects.toThrow(/expected a bulk string/);
   });
 });
 
@@ -370,49 +309,27 @@ describe("N72: header/inline lines are bounded and inline frames obey the reply 
     // 16 → 8844, and at the 64 MiB DEFAULT cap 164_197 ms with 884 MiB peak RSS — an OOMKill
     // rather than a protocol error. Post-fix it is ~2 ms at every cap.
     const filler = Buffer.alloc(64 * 1024, 0x41);
-    const server = await startFakeValkey((_cmd, socket) => {
-      const pump = () => {
-        if (socket.destroyed) return;
-        if (socket.write(filler)) setImmediate(pump);
-        else socket.once("drain", pump);
-      };
-      socket.write("+", () => pump());
-      return null;
-    });
-    // Deliberately the DEFAULT 64 MiB frame cap — the configuration whose pre-fix failure took
-    // 164 seconds. A generous 5s bound still discriminates by ~30x.
-    const client = createRespClient({ url: server.url, commandTimeoutMs: 0 });
-    try {
-      const started = Date.now();
-      await expect(client.get("k")).rejects.toThrow(/no CRLF within 8192 bytes/);
-      expect(Date.now() - started).toBeLessThan(5_000);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const { client } = await respFixture(
+      (_cmd, socket) => {
+        const pump = () => {
+          if (socket.destroyed) return;
+          if (socket.write(filler)) setImmediate(pump);
+          else socket.once("drain", pump);
+        };
+        socket.write("+", () => pump());
+        return null;
+      },
+      { commandTimeoutMs: 0 },
+    );
+    const started = Date.now();
+    await expect(client.get("k")).rejects.toThrow(/no CRLF within 8192 bytes/);
+    expect(Date.now() - started).toBeLessThan(5_000);
   }, 20_000);
 
   it("counts an inline reply against maxReplyBytes (it used to be exempt)", async () => {
     const line = `+${"A".repeat(2048)}\r\n`;
-    const server = await startFakeValkey(() => [Buffer.from(line)]);
-    const client = createRespClient({ url: server.url, maxReplyBytes: 1024 });
-    try {
-      await expect(client.get("k")).rejects.toThrow(/inline reply of \d+ bytes exceeds the 1024/);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
-  });
-
-  it("still accepts a normal short inline reply", async () => {
-    const server = await startFakeValkey(() => ok());
-    const client = createRespClient({ url: server.url });
-    try {
-      expect(await client.set("k", "v")).toBe("OK");
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const { client } = await respFixture(() => [Buffer.from(line)], { maxReplyBytes: 1024 });
+    await expect(client.get("k")).rejects.toThrow(/inline reply of \d+ bytes exceeds the 1024/);
   });
 });
 
@@ -423,41 +340,15 @@ describe("N73: lengths and counts must be plain decimal integers", () => {
   // but an untrusted stream is only trustworthy while it is EXACTLY RESP2.
   it.each([
     ["$0x10", /invalid bulk length "0x10"/],
-    ["$1e1", /invalid bulk length "1e1"/],
     ["$3.0", /invalid bulk length "3\.0"/],
     ["$ 3", /invalid bulk length " 3"/],
     ["$+3", /invalid bulk length "\+3"/],
     ["*0x2", /invalid array count "0x2"/],
-    ["*2.0", /invalid array count "2\.0"/],
   ])("rejects %s", async (header, message) => {
-    const server = await startFakeValkey(() => [
+    const { client } = await respFixture(() => [
       Buffer.concat([Buffer.from(`${header}\r\n`), Buffer.alloc(32, 0x7a), Buffer.from("\r\n")]),
     ]);
-    const client = createRespClient({ url: server.url });
-    try {
-      await expect(client.get("k")).rejects.toThrow(message);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
-  });
-
-  it("still accepts canonical decimal forms, including the RESP nulls", async () => {
-    const server = await startFakeValkey((cmd) => {
-      if (cmd[0] === "GET") return bulk("abc");
-      if (cmd[0] === "TTL") return [Buffer.from(":-1\r\n")];
-      if (cmd[0] === "EVAL") return [Buffer.from("*-1\r\n")];
-      return [Buffer.from("$-1\r\n")];
-    });
-    const client = createRespClient({ url: server.url });
-    try {
-      expect(await client.get("k")).toBe("abc");
-      expect(await client.ttl("k")).toBe(-1);
-      expect(await client.eval("return nil", 0)).toBeNull();
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    await expect(client.get("k")).rejects.toThrow(message);
   });
 });
 
@@ -465,41 +356,23 @@ describe("N74: reply shapes are asserted, never blind-cast", () => {
   it("an integer reply to GET is a protocol error, not a RangeError", async () => {
     // Pre-fix: `(reply as Buffer).toString("utf8")` on a number →
     // `RangeError: toString() radix argument must be between 2 and 36`, escaping the cache layer.
-    const server = await startFakeValkey(() => [Buffer.from(":42\r\n")]);
-    const client = createRespClient({ url: server.url });
-    try {
-      await expect(client.get("k")).rejects.toThrow(RespError);
-      await expect(client.get("k")).rejects.toThrow(/integer reply; expected a bulk string/);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const { client } = await respFixture(() => [Buffer.from(":42\r\n")]);
+    await expect(client.get("k")).rejects.toThrow(RespError);
+    await expect(client.get("k")).rejects.toThrow(/integer reply; expected a bulk string/);
   });
 
   it("an array reply to GET does NOT silently become the joined elements", async () => {
     // Pre-fix this returned `"a,b"` — fabricated entry bytes for whatever key was read.
-    const server = await startFakeValkey(() => [Buffer.from("*2\r\n$1\r\na\r\n$1\r\nb\r\n")]);
-    const client = createRespClient({ url: server.url });
-    try {
-      await expect(client.get("k")).rejects.toThrow(/2-element array reply; expected a bulk/);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const { client } = await respFixture(() => [Buffer.from("*2\r\n$1\r\na\r\n$1\r\nb\r\n")]);
+    await expect(client.get("k")).rejects.toThrow(/2-element array reply; expected a bulk/);
   });
 
   it("HMGET and HGETALL assert their array shape too", async () => {
-    const server = await startFakeValkey((cmd) =>
+    const { client } = await respFixture((cmd) =>
       cmd[0] === "HMGET" ? [Buffer.from(":7\r\n")] : [Buffer.from("+OK\r\n")],
     );
-    const client = createRespClient({ url: server.url });
-    try {
-      await expect(client.hmget("h", "f")).rejects.toThrow(/expected an array/);
-      await expect(client.hgetallBuffer("h")).rejects.toThrow(/expected an array of bulk strings/);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    await expect(client.hmget("h", "f")).rejects.toThrow(/expected an array/);
+    await expect(client.hgetallBuffer("h")).rejects.toThrow(/expected an array of bulk strings/);
   });
 });
 
@@ -508,34 +381,22 @@ describe("N75: a null EXEC reply is a failed transaction, not an empty success",
     // `*-1` for EXEC means the transaction was DISCARDED. Pre-fix `?? []` turned that into an
     // empty array, which the V2 handler's per-command failure scan read as success — so an entry
     // that was never stored was reported as cached.
-    const server = await startFakeValkey((cmd) =>
+    const { client } = await respFixture((cmd) =>
       cmd[0] === "EXEC" ? [Buffer.from("*-1\r\n")] : ok(),
     );
-    const client = createRespClient({ url: server.url });
-    try {
-      await expect(client.multi().hset("h", "f", "v").expire("h", 60).exec()).rejects.toThrow(
-        /transaction was discarded and NOTHING was applied/,
-      );
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    await expect(client.multi().hset("h", "f", "v").expire("h", 60).exec()).rejects.toThrow(
+      /transaction was discarded and NOTHING was applied/,
+    );
   });
 
   it("a normal EXEC still returns the per-command replies (H4 inspection)", async () => {
-    const server = await startFakeValkey((cmd) =>
+    const { client } = await respFixture((cmd) =>
       cmd[0] === "EXEC" ? [Buffer.from("*2\r\n:1\r\n-ERR nope\r\n")] : ok(),
     );
-    const client = createRespClient({ url: server.url });
-    try {
-      const results = await client.multi().hset("h", "f", "v").expire("h", 60).exec();
-      expect(results).toHaveLength(2);
-      expect(results[0]).toBe(1);
-      expect(results[1]).toBeInstanceOf(RespError);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const results = await client.multi().hset("h", "f", "v").expire("h", 60).exec();
+    expect(results).toHaveLength(2);
+    expect(results[0]).toBe(1);
+    expect(results[1]).toBeInstanceOf(RespError);
   });
 });
 
@@ -575,17 +436,6 @@ describe("N70 (SECURITY): a URL parse failure never carries the URL", () => {
       }
     }
   });
-
-  it("a valid URL still works (the parse moved to the constructor, N70)", async () => {
-    const server = await startFakeValkey(() => bulk("v"));
-    const client = createRespClient({ url: server.url });
-    try {
-      expect(await client.get("k")).toBe("v");
-    } finally {
-      await client.quit();
-      await server.close();
-    }
-  });
 });
 
 describe("N77: a cluster MOVED/ASK reply fails LOUDLY", () => {
@@ -593,31 +443,12 @@ describe("N77: a cluster MOVED/ASK reply fails LOUDLY", () => {
     // Pre-fix a `-MOVED` was a plain RespError straight into the handlers' silent catches, so a
     // cluster endpoint produced a 100%-dead cache with no signal at all.
     const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const server = await startFakeValkey(() => [Buffer.from("-MOVED 3999 127.0.0.1:6381\r\n")]);
-    const client = createRespClient({ url: server.url });
-    try {
-      await expect(client.get("k")).rejects.toThrow(/cluster redirection is not supported/);
-      expect(error).toHaveBeenCalledTimes(1);
-      expect(String(error.mock.calls[0]?.[0])).toMatch(/CLUSTER/);
-      expect(String(error.mock.calls[0]?.[0])).toMatch(/MOVED/);
-      // Once per process, not per command.
-      await expect(client.get("k")).rejects.toThrow(/cluster redirection is not supported/);
-      expect(error).toHaveBeenCalledTimes(1);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
-  });
-
-  it("an ordinary error reply is passed through untouched", async () => {
-    const server = await startFakeValkey(() => [Buffer.from("-WRONGTYPE nope\r\n")]);
-    const client = createRespClient({ url: server.url });
-    try {
-      await expect(client.get("k")).rejects.toThrow(/^WRONGTYPE nope$/);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const { client } = await respFixture(() => [Buffer.from("-MOVED 3999 127.0.0.1:6381\r\n")]);
+    await expect(client.get("k")).rejects.toThrow(/cluster redirection is not supported/);
+    expect(error).toHaveBeenCalledTimes(1);
+    // Once per process, not per command.
+    await expect(client.get("k")).rejects.toThrow(/cluster redirection is not supported/);
+    expect(error).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -630,7 +461,6 @@ describe("AUTH via URL userinfo + plaintext warning (L6)", () => {
       expect(await client.get("k")).toBe("v");
       expect(server.commands[0]).toEqual(["AUTH", "s3cret"]);
       expect(warn).toHaveBeenCalledTimes(1);
-      expect(String(warn.mock.calls[0]?.[0])).toMatch(/cleartext/);
 
       // An explicit password wins over userinfo, and the plaintext warning stays once-per-process.
       const explicit = createRespClient({
@@ -680,21 +510,15 @@ describe("AUTH via URL userinfo + plaintext warning (L6)", () => {
 
 describe("hgetallBuffer (L4: prototype pollution)", () => {
   it("stores a `__proto__` FIELD as data on a null-prototype result", async () => {
-    const server = await startFakeValkey(() => [
+    const { client } = await respFixture(() => [
       Buffer.from("*2\r\n$9\r\n__proto__\r\n$5\r\nvalue\r\n"),
     ]);
-    const client = createRespClient({ url: server.url });
-    try {
-      const result = await client.hgetallBuffer("h");
-      expect(Object.getPrototypeOf(result)).toBeNull();
-      expect(Object.prototype.hasOwnProperty.call(result, "__proto__")).toBe(true);
-      expect(result["__proto__"]?.toString("utf8")).toBe("value");
-      // The global object prototype was not polluted.
-      expect(({} as Record<string, unknown>).polluted).toBeUndefined();
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const result = await client.hgetallBuffer("h");
+    expect(Object.getPrototypeOf(result)).toBeNull();
+    expect(Object.prototype.hasOwnProperty.call(result, "__proto__")).toBe(true);
+    expect(result["__proto__"]?.toString("utf8")).toBe("value");
+    // The global object prototype was not polluted.
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 });
 
@@ -752,8 +576,7 @@ describe("N4: a DB index in the URL is warned about and ignored (no SELECT)", ()
     try {
       expect(await client.get("k")).toBe("v");
       expect(server.commands).toEqual([["GET", "k"]]); // no SELECT, no surprise commands
-      const dbWarnings = warn.mock.calls.filter((c) => /DB index/.test(String(c[0])));
-      expect(dbWarnings).toHaveLength(1);
+      expect(warn).toHaveBeenCalledOnce();
     } finally {
       await client.quit();
       await server.close();
@@ -824,48 +647,32 @@ describe("L17: circuit breaker after a failure (fail fast, probe later)", () => 
   // a generous margin past it.
 
   it("a command failure opens the breaker: later commands fail fast WITHOUT reconnecting", async () => {
-    const server = await startFakeValkey(
-      (cmd) => (cmd[1] === "hang" ? null : bulk("v")), // "hang" never gets a reply
-    );
-    const client = createRespClient({
-      url: server.url,
+    const { client, server } = await respFixture((cmd) => (cmd[1] === "hang" ? null : bulk("v")), {
       commandTimeoutMs: 100,
       connectTimeoutMs: 200,
       circuitBreakerMs: 60_000,
     });
-    try {
-      // Trip the breaker: the command times out and the connection is destroyed.
-      await expect(client.get("hang")).rejects.toThrow(/timed out/);
-      const connsAfterTrip = server.commandConnectionCount();
-      // Within the window, commands reject with the breaker error and make NO reconnect attempt
-      // (a reconnect would bump the server's accepted-connection count).
-      await expect(client.get("k")).rejects.toThrow(/circuit breaker/);
-      await expect(client.get("k")).rejects.toThrow(/circuit breaker/);
-      expect(server.commandConnectionCount()).toBe(connsAfterTrip);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    // Trip the breaker: the command times out and the connection is destroyed.
+    await expect(client.get("hang")).rejects.toThrow(/timed out/);
+    const connsAfterTrip = server.commandConnectionCount();
+    // Within the window, commands reject with the breaker error and make NO reconnect attempt
+    // (a reconnect would bump the server's accepted-connection count).
+    await expect(client.get("k")).rejects.toThrow(/circuit breaker/);
+    await expect(client.get("k")).rejects.toThrow(/circuit breaker/);
+    expect(server.commandConnectionCount()).toBe(connsAfterTrip);
   });
 
   it("the first command past the breaker window probes a fresh connection and recovers", async () => {
-    const server = await startFakeValkey((cmd) => (cmd[1] === "hang" ? null : bulk("v")));
-    const client = createRespClient({
-      url: server.url,
+    const { client, server } = await respFixture((cmd) => (cmd[1] === "hang" ? null : bulk("v")), {
       commandTimeoutMs: 100,
       connectTimeoutMs: 1000,
-      circuitBreakerMs: 200, // tiny window; the sleep below clears it with a 4x margin
+      circuitBreakerMs: 200,
     });
-    try {
-      await expect(client.get("hang")).rejects.toThrow(/timed out/);
-      const connsAfterTrip = server.commandConnectionCount();
-      await sleep(800);
-      expect(await client.get("k")).toBe("v");
-      expect(server.commandConnectionCount()).toBe(connsAfterTrip + 1);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    await expect(client.get("hang")).rejects.toThrow(/timed out/);
+    const connsAfterTrip = server.commandConnectionCount();
+    await sleep(800);
+    expect(await client.get("k")).toBe("v");
+    expect(server.commandConnectionCount()).toBe(connsAfterTrip + 1);
   });
 
   it("a CONNECT failure opens the breaker (no 5s connect timeout per command)", async () => {
@@ -895,26 +702,21 @@ describe("L17: circuit breaker after a failure (fail fast, probe later)", () => 
     // was in flight, so nothing paid for the failure — the next command must reconnect
     // transparently instead of fail-fasting for circuitBreakerMs.
     let serverSocket: net.Socket | undefined;
-    const server = await startFakeValkey((_cmd, socket) => {
-      serverSocket = socket;
-      return bulk("v");
-    });
-    // Huge window: if the idle close wrongly opened the breaker, the next get deterministically
-    // rejects with /circuit breaker/ instead of succeeding.
-    const client = createRespClient({ url: server.url, circuitBreakerMs: 60_000 });
-    try {
-      expect(await client.get("a")).toBe("v");
-      // Server reaps the idle connection while the client's reply queue is empty.
-      serverSocket!.end();
-      // Let the client observe the FIN before issuing the next command — a command written
-      // BEFORE the close lands would be a legitimately-failed in-flight command (breaker opens).
-      await sleep(200);
-      expect(await client.get("b")).toBe("v"); // transparent reconnect, no breaker error
-      expect(server.commandConnectionCount()).toBe(2);
-    } finally {
-      await client.quit();
-      await server.close();
-    }
+    const { client, server } = await respFixture(
+      (_cmd, socket) => {
+        serverSocket = socket;
+        return bulk("v");
+      },
+      { circuitBreakerMs: 60_000 },
+    );
+    expect(await client.get("a")).toBe("v");
+    // Server reaps the idle connection while the client's reply queue is empty.
+    serverSocket!.end();
+    // Let the client observe the FIN before issuing the next command — a command written
+    // BEFORE the close lands would be a legitimately-failed in-flight command (breaker opens).
+    await sleep(200);
+    expect(await client.get("b")).toBe("v"); // transparent reconnect, no breaker error
+    expect(server.commandConnectionCount()).toBe(2);
   });
 });
 

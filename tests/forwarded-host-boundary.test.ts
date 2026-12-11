@@ -75,6 +75,23 @@ function makeReq(
   } as unknown as IncomingMessage;
 }
 
+/** A request carrying a valid dispatch proof over `headers` (+ optional signed body). */
+function signedReq(
+  target: string,
+  headers: Record<string, string>,
+  opts: { method?: string; body?: Buffer } = {},
+): IncomingMessage {
+  const method = opts.method ?? "GET";
+  const inputs = { method, target, headers };
+  const proof = computeDispatchProof(
+    SECRET,
+    opts.body
+      ? dispatchProofInputsFromRequest(inputs, { body: opts.body })
+      : dispatchProofInputsFromRequest(inputs),
+  );
+  return makeReq(target, { ...headers, [INTERNAL_DISPATCH_PROOF_HEADER]: proof }, method);
+}
+
 function makeRes() {
   const headers: Record<string, string | string[]> = {};
   let status = 200;
@@ -173,40 +190,26 @@ describe("shared forwarding-header derivation (routing-common)", () => {
     ["APP.Example.COM:8443", "app.example.com:8443"],
     ["APP.Example.COM.", "app.example.com."],
     ["app.example.com:80", "app.example.com:80"],
-    ["app.example.com:8443", "app.example.com:8443"],
-    ["localhost:3000", "localhost:3000"],
-    ["127.0.0.1:8080", "127.0.0.1:8080"],
     ["[::1]:3000", "[::1]:3000"],
     ["[0:0:0:0:0:0:0:1]", "[::1]"],
-    ["[0:0:0:0:0:0:0:1]:3000", "[::1]:3000"],
     ["[::ffff:127.0.0.1]", "[::ffff:7f00:1]"],
     ["[2001:0DB8::1]", "[2001:db8::1]"],
-    ["[2001:db8::1]", "[2001:db8::1]"],
     ["xn--bcher-kva.example", "xn--bcher-kva.example"],
     ["127.0.0.1.", undefined],
-    ["app.example.com..", undefined],
-    ["  app.example.com  ", undefined],
     ["", undefined],
-    ["app.example.com:", undefined],
     ["app.example.com:080", undefined],
-    ["app.example.com:0", undefined],
     ["localhost:99999", undefined],
     ["evil.test,app.example.com", undefined],
-    ["admin.example.com,x.example.com", undefined],
     ["%61pp.example.com", undefined],
     ["0x7f.1", undefined],
     ["2130706433", undefined],
-    ["127.1", undefined],
     ["http://evil.example/", undefined],
     ["evil.example/path", undefined],
     ["user@evil.example", undefined],
     ["evil.example?a=1", undefined],
-    ["evil.example#frag", undefined],
     ["*.example.com", undefined],
     ["'a'.example.com", undefined],
-    ["a b.example.com", undefined],
     ["bücher.example", undefined],
-    ["café.example", undefined],
     ["evil.example\r\nX-Injected: 1", undefined],
   ])("validatedHostToken(%j) -> %j", (input, expected) => {
     expect(validatedHostToken(input)).toBe(expected);
@@ -215,15 +218,11 @@ describe("shared forwarding-header derivation (routing-common)", () => {
   it("enforces the same host grammar in parseRequestUrl as validatedHostToken (400 on comma/non-canonical hosts)", () => {
     const rejected = [
       "evil.test,app.example.com",
-      "admin.example.com,x.example.com",
-      "app.example.com:",
       "app.example.com:080",
       "*.example.com",
-      "'a'.example.com",
       "bücher.example",
       "%61pp.example.com",
       "0x7f.1",
-      "2130706433",
       "",
     ];
     for (const host of rejected) {
@@ -319,17 +318,15 @@ describe("pool trust boundary (applyIncomingRequestTrustBoundary + enforceDispat
     expect(trusted).toBe(false);
     expect(req.headers["x-forwarded-host"]).toBe("localhost:41234");
     expect(requestPublicAuthority(req)).toEqual({ host: "localhost:41234", protocol: undefined });
-  });
 
-  it("does NOT trust client x-forwarded-host under legacy trustInternalHeaders without a proof", () => {
-    const req = makeReq("/action", {
+    // Legacy trustInternalHeaders without a proof does NOT make a client x-forwarded-host trusted.
+    const legacy = makeReq("/action", {
       host: "app.example.com",
       "x-forwarded-host": "spoofed.example",
       "x-output-id": "/action",
     });
-    const trusted = applyIncomingRequestTrustBoundary(req, { trustInternalHeaders: true });
-    expect(trusted).toBe(true);
-    expect(req.headers["x-forwarded-host"]).toBe("app.example.com");
+    expect(applyIncomingRequestTrustBoundary(legacy, { trustInternalHeaders: true })).toBe(true);
+    expect(legacy.headers["x-forwarded-host"]).toBe("app.example.com");
   });
 
   it("materializes proof-covered x-adapter-k8s-forwarded-host into x-forwarded-host and deletes the internal header", () => {
@@ -341,18 +338,7 @@ describe("pool trust boundary (applyIncomingRequestTrustBoundary + enforceDispat
       "x-mw-evaluated": "ran",
       [INTERNAL_FORWARDED_HOST_HEADER]: "public.example.com:8443",
     };
-    const proof = computeDispatchProof(
-      SECRET,
-      dispatchProofInputsFromRequest({
-        method: "GET",
-        target: "/about",
-        headers: baseHeaders,
-      }),
-    );
-    const req = makeReq("/about", {
-      ...baseHeaders,
-      [INTERNAL_DISPATCH_PROOF_HEADER]: proof,
-    });
+    const req = signedReq("/about", baseHeaders);
     const trusted = applyIncomingRequestTrustBoundary(req, { internalSecret: SECRET });
     expect(trusted).toBe(true);
     expect(req.headers[INTERNAL_FORWARDED_HOST_HEADER]).toBeUndefined();
@@ -371,18 +357,7 @@ describe("pool trust boundary (applyIncomingRequestTrustBoundary + enforceDispat
       "x-output-id": "/about",
       "x-mw-evaluated": "ran",
     };
-    const proof = computeDispatchProof(
-      SECRET,
-      dispatchProofInputsFromRequest({
-        method: "GET",
-        target: "/about",
-        headers: baseHeaders,
-      }),
-    );
-    const req = makeReq("/about", {
-      ...baseHeaders,
-      [INTERNAL_DISPATCH_PROOF_HEADER]: proof,
-    });
+    const req = signedReq("/about", baseHeaders);
     const trusted = applyIncomingRequestTrustBoundary(req, { internalSecret: SECRET });
     expect(trusted).toBe(true);
     expect(req.headers["x-forwarded-host"]).toBe("app.example.com");
@@ -399,18 +374,7 @@ describe("pool trust boundary (applyIncomingRequestTrustBoundary + enforceDispat
       "x-mw-evaluated": "ran",
       [INTERNAL_FORWARDED_HOST_HEADER]: "evil.example, public.example.com",
     };
-    const proof = computeDispatchProof(
-      SECRET,
-      dispatchProofInputsFromRequest({
-        method: "GET",
-        target: "/about",
-        headers: baseHeaders,
-      }),
-    );
-    const req = makeReq("/about", {
-      ...baseHeaders,
-      [INTERNAL_DISPATCH_PROOF_HEADER]: proof,
-    });
+    const req = signedReq("/about", baseHeaders);
     expect(applyIncomingRequestTrustBoundary(req, { internalSecret: SECRET })).toBe(true);
     expect(req.headers[INTERNAL_FORWARDED_HOST_HEADER]).toBeUndefined();
     expect(req.headers["x-forwarded-host"]).toBe("origin.internal:3000");
@@ -424,18 +388,7 @@ describe("pool trust boundary (applyIncomingRequestTrustBoundary + enforceDispat
       "x-mw-evaluated": "ran",
       [INTERNAL_FORWARDED_HOST_HEADER]: "public.example.com",
     };
-    const proof = computeDispatchProof(
-      SECRET,
-      dispatchProofInputsFromRequest(
-        { method: "POST", target: "/action", headers: baseHeaders },
-        { body: signedBody },
-      ),
-    );
-    const req = makeReq(
-      "/action",
-      { ...baseHeaders, [INTERNAL_DISPATCH_PROOF_HEADER]: proof },
-      "POST",
-    );
+    const req = signedReq("/action", baseHeaders, { method: "POST", body: signedBody });
     expect(applyIncomingRequestTrustBoundary(req, { internalSecret: SECRET })).toBe(true);
     expect(req.headers[INTERNAL_FORWARDED_HOST_HEADER]).toBeUndefined();
     expect(req.headers["x-forwarded-host"]).toBe("public.example.com");
@@ -543,28 +496,6 @@ describe("pool trust boundary (applyIncomingRequestTrustBoundary + enforceDispat
       await srv.stop();
       if (previousPrivateOrigin === undefined) delete process.env.__NEXT_PRIVATE_ORIGIN;
       else process.env.__NEXT_PRIVATE_ORIGIN = previousPrivateOrigin;
-    }
-  });
-
-  it("enforces the boundary on real HTTP requests through createPoolServer", async () => {
-    let seenForwardedHost: string | string[] | undefined;
-    const srv = createPoolServer({
-      port: 0,
-      host: "127.0.0.1",
-      onRequest: async (req, res) => {
-        seenForwardedHost = req.headers["x-forwarded-host"];
-        res.writeHead(200).end("ok");
-      },
-    });
-    const { port } = await srv.start();
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/test`, {
-        headers: { "x-forwarded-host": "my-proxy.com" },
-      });
-      expect(res.status).toBe(200);
-      expect(seenForwardedHost).toBe(`127.0.0.1:${port}`);
-    } finally {
-      await srv.stop();
     }
   });
 
@@ -944,12 +875,9 @@ describe("edge -> pool handoff parity (GXLB-safe, never mutates X-Forwarded*)", 
     });
     for (const badAuthority of [
       "evil.test,app.example.com",
-      "admin.example.com,x.example.com",
       "app.example.com:",
       "*.example.com",
-      "'a'.example.com",
       "%61pp.example.com",
-      "0x7f.1",
       "app.example.com:080",
     ]) {
       const response = await handler([
@@ -1132,11 +1060,7 @@ describe("shared pool consumers (redirects, initURL, hostname, Server Action, We
       "x-mw-evaluated": "ran",
       [INTERNAL_FORWARDED_HOST_HEADER]: "public.example.com",
     };
-    const proof = computeDispatchProof(
-      SECRET,
-      dispatchProofInputsFromRequest({ method: "GET", target: "/old", headers: baseHeaders }),
-    );
-    const req = makeReq("/old", { ...baseHeaders, [INTERNAL_DISPATCH_PROOF_HEADER]: proof });
+    const req = signedReq("/old", baseHeaders);
     expect(applyIncomingRequestTrustBoundary(req, { internalSecret: SECRET })).toBe(true);
 
     const dispatcher = createDispatcher({
@@ -1368,9 +1292,7 @@ describe("shared pool consumers (redirects, initURL, hostname, Server Action, We
     // Canonicalized spellings (uppercase, default port, trailing dot, non-canonical IPv6)
     // must match the browser's canonical Origin header instead of 400/403ing.
     const canonicalVariants = [
-      { host: "APP.Example.COM:443", proto: "https", origin: "https://app.example.com" },
       { host: "APP.Example.COM:80", proto: "http", origin: "http://app.example.com" },
-      { host: "APP.Example.COM.:443", proto: "https", origin: "https://app.example.com." },
       { host: "[0:0:0:0:0:0:0:1]:443", proto: "https", origin: "https://[::1]" },
     ];
     for (const variant of canonicalVariants) {

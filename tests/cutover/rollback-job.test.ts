@@ -85,6 +85,32 @@ afterEach(() => {
   rmSync(tmpDir, { recursive: true, force: true });
 });
 
+const ok = (stdout = "") => ({ exitCode: 0, stdout, stderr: "" });
+const fail = (stderr = "") => ({ exitCode: 1, stdout: "", stderr });
+const runJob = (metaPath: string) =>
+  jobMain({ EMIT_METADATA_PATH: metaPath, RELEASE_NAME: RELEASE, NAMESPACE });
+/** A retained pool Deployment whose pool-server reads its dispatch secret from `secretName`. */
+const poolDeploymentJson = (secretName: string): string =>
+  JSON.stringify({
+    spec: {
+      template: {
+        spec: {
+          containers: [
+            {
+              name: "pool-server",
+              env: [
+                {
+                  name: "INTERNAL_HEADER_SECRET",
+                  valueFrom: { secretKeyRef: { name: secretName, key: "secret" } },
+                },
+              ],
+            },
+          ],
+        },
+      },
+    },
+  });
+
 describe("readJobEmitMetadata rollback validation", () => {
   it("parses a valid rollback block and rejects tampered rollback metadata", () => {
     const valid = readJobEmitMetadata(writeRollbackMetadata());
@@ -141,20 +167,21 @@ describe("readJobEmitMetadata rollback validation", () => {
   });
 });
 
-const svcSelector = (opts: { name?: string; component?: string; version?: string }) => ({
-  exitCode: 0,
-  stdout: JSON.stringify({
-    kind: "Service",
-    spec: {
-      selector: {
-        ...(opts.name !== undefined ? { "app.kubernetes.io/name": opts.name } : {}),
-        ...(opts.component !== undefined ? { "app.kubernetes.io/component": opts.component } : {}),
-        ...(opts.version !== undefined ? { "app.kubernetes.io/version": opts.version } : {}),
+const svcSelector = (opts: { name?: string; component?: string; version?: string }) =>
+  ok(
+    JSON.stringify({
+      kind: "Service",
+      spec: {
+        selector: {
+          ...(opts.name !== undefined ? { "app.kubernetes.io/name": opts.name } : {}),
+          ...(opts.component !== undefined
+            ? { "app.kubernetes.io/component": opts.component }
+            : {}),
+          ...(opts.version !== undefined ? { "app.kubernetes.io/version": opts.version } : {}),
+        },
       },
-    },
-  }),
-  stderr: "",
-});
+    }),
+  );
 
 describe("jobMain forward rollback execution", () => {
   it("verifies retained Deployment + dispatch Secret, runs runRevert in cluster-only mode, and clears cutover pending", async () => {
@@ -169,49 +196,23 @@ describe("jobMain forward rollback execution", () => {
         return svcSelector({ name: RELEASE, component: "ssr", version: CURRENT.toLowerCase() });
       }
       if (args[0] === "get" && args[1] === "deployment" && args[2] === targetDepName) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            spec: {
-              template: {
-                spec: {
-                  containers: [
-                    {
-                      name: "pool-server",
-                      env: [
-                        {
-                          name: "INTERNAL_HEADER_SECRET",
-                          valueFrom: { secretKeyRef: { name: targetSecretName, key: "secret" } },
-                        },
-                      ],
-                    },
-                  ],
-                },
-              },
-            },
-          }),
-          stderr: "",
-        };
+        return ok(poolDeploymentJson(targetSecretName));
       }
       if (args[0] === "get" && args[1] === "secret" && args[2] === targetSecretName) {
-        return { exitCode: 0, stdout: `secret/${targetSecretName}\n`, stderr: "" };
+        return ok(`secret/${targetSecretName}\n`);
       }
       if (args[0] === "get" && args[1] === "hpa") {
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return ok();
       }
       if (args[0] === "annotate" && args[1] === "service") {
-        return { exitCode: 0, stdout: "service/my-app-ssr annotated\n", stderr: "" };
+        return ok("service/my-app-ssr annotated\n");
       }
-      return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      return fail("unexpected");
     });
 
-    const code = await jobMain({
-      EMIT_METADATA_PATH: metaPath,
-      RELEASE_NAME: RELEASE,
-      NAMESPACE,
-    });
+    const code = await runJob(metaPath);
     expect(code).toBe(0);
-    expect(vi.mocked(runRevert)).toHaveBeenCalledWith(
+    expect(runRevert).toHaveBeenCalledWith(
       expect.objectContaining({
         stateStore: "cluster-only",
         releaseName: RELEASE,
@@ -222,7 +223,7 @@ describe("jobMain forward rollback execution", () => {
         currentPoolNames: ["ssr"],
       }),
     );
-    expect(vi.mocked(execCapture)).toHaveBeenCalledWith(
+    expect(execCapture).toHaveBeenCalledWith(
       "kubectl",
       ["annotate", "service", `${RELEASE}-ssr`, "-n", NAMESPACE, "adapter-k8s.io/cutover-"],
       expect.any(Object),
@@ -236,13 +237,11 @@ describe("jobMain forward rollback execution", () => {
       if (args[0] === "get" && args[1] === "service" && args[2] === `${RELEASE}-ssr`) {
         return svcSelector({ name: RELEASE, component: "ssr", version: CURRENT.toLowerCase() });
       }
-      return { exitCode: 0, stdout: "", stderr: "" };
+      return ok();
     });
 
-    await expect(
-      jobMain({ EMIT_METADATA_PATH: metaPath, RELEASE_NAME: RELEASE, NAMESPACE }),
-    ).rejects.toThrow(/retained Deployment .* no longer exists/);
-    expect(vi.mocked(runRevert)).not.toHaveBeenCalled();
+    await expect(runJob(metaPath)).rejects.toThrow(/retained Deployment .* no longer exists/);
+    expect(runRevert).not.toHaveBeenCalled();
   });
 
   it("refuses BEFORE calling runRevert when the target build's dispatch Secret is missing", async () => {
@@ -256,40 +255,16 @@ describe("jobMain forward rollback execution", () => {
         return svcSelector({ name: RELEASE, component: "ssr", version: CURRENT.toLowerCase() });
       }
       if (args[0] === "get" && args[1] === "deployment" && args[2] === targetDepName) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            spec: {
-              template: {
-                spec: {
-                  containers: [
-                    {
-                      name: "pool-server",
-                      env: [
-                        {
-                          name: "INTERNAL_HEADER_SECRET",
-                          valueFrom: { secretKeyRef: { name: targetSecretName, key: "secret" } },
-                        },
-                      ],
-                    },
-                  ],
-                },
-              },
-            },
-          }),
-          stderr: "",
-        };
+        return ok(poolDeploymentJson(targetSecretName));
       }
       if (args[0] === "get" && args[1] === "secret") {
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return ok();
       }
-      return { exitCode: 1, stdout: "", stderr: "" };
+      return fail();
     });
 
-    await expect(
-      jobMain({ EMIT_METADATA_PATH: metaPath, RELEASE_NAME: RELEASE, NAMESPACE }),
-    ).rejects.toThrow(/retained dispatch Secret .* is missing/);
-    expect(vi.mocked(runRevert)).not.toHaveBeenCalled();
+    await expect(runJob(metaPath)).rejects.toThrow(/retained dispatch Secret .* is missing/);
+    expect(runRevert).not.toHaveBeenCalled();
   });
 
   it("refuses BEFORE calling runRevert when cluster state no longer retains the target build", async () => {
@@ -298,10 +273,8 @@ describe("jobMain forward rollback execution", () => {
       baseState({ buildId: CURRENT, previousBuildId: "buildOther" }),
     );
 
-    await expect(
-      jobMain({ EMIT_METADATA_PATH: metaPath, RELEASE_NAME: RELEASE, NAMESPACE }),
-    ).rejects.toThrow(/is not the retained rollback target/);
-    expect(vi.mocked(runRevert)).not.toHaveBeenCalled();
+    await expect(runJob(metaPath)).rejects.toThrow(/is not the retained rollback target/);
+    expect(runRevert).not.toHaveBeenCalled();
   });
 
   it("refuses stale B->A rollback Job after a later forward deploy A->C (cluster serving C, previous A)", async () => {
@@ -310,10 +283,8 @@ describe("jobMain forward rollback execution", () => {
       baseState({ buildId: "buildC", previousBuildId: TARGET }),
     );
 
-    await expect(
-      jobMain({ EMIT_METADATA_PATH: metaPath, RELEASE_NAME: RELEASE, NAMESPACE }),
-    ).rejects.toThrow(/not expected source build "buildB"/);
-    expect(vi.mocked(runRevert)).not.toHaveBeenCalled();
+    await expect(runJob(metaPath)).rejects.toThrow(/not expected source build "buildB"/);
+    expect(runRevert).not.toHaveBeenCalled();
   });
 
   it("refuses BEFORE runRevert when a stable Service (including portable origin) is missing or disagrees on version, component, or release name", async () => {
@@ -326,14 +297,14 @@ describe("jobMain forward rollback execution", () => {
         return svcSelector({ name: RELEASE, component: "ssr", version: CURRENT.toLowerCase() });
       }
       if (args[0] === "get" && args[1] === "service" && args[2] === `${RELEASE}-origin`) {
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return ok();
       }
-      return { exitCode: 1, stdout: "", stderr: "" };
+      return fail();
     });
-    await expect(
-      jobMain({ EMIT_METADATA_PATH: metaPath, RELEASE_NAME: RELEASE, NAMESPACE }),
-    ).rejects.toThrow(/required stable Service "my-app-origin" is missing/);
-    expect(vi.mocked(runRevert)).not.toHaveBeenCalled();
+    await expect(runJob(metaPath)).rejects.toThrow(
+      /required stable Service "my-app-origin" is missing/,
+    );
+    expect(runRevert).not.toHaveBeenCalled();
 
     // 2. Portable origin Service selects a different build -> refused!
     vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
@@ -343,12 +314,10 @@ describe("jobMain forward rollback execution", () => {
       if (args[0] === "get" && args[1] === "service" && args[2] === `${RELEASE}-origin`) {
         return svcSelector({ name: RELEASE, component: "ssr", version: "buildc" });
       }
-      return { exitCode: 1, stdout: "", stderr: "" };
+      return fail();
     });
-    await expect(
-      jobMain({ EMIT_METADATA_PATH: metaPath, RELEASE_NAME: RELEASE, NAMESPACE }),
-    ).rejects.toThrow(/my-app-origin.*version="buildc"/);
-    expect(vi.mocked(runRevert)).not.toHaveBeenCalled();
+    await expect(runJob(metaPath)).rejects.toThrow(/my-app-origin.*version="buildc"/);
+    expect(runRevert).not.toHaveBeenCalled();
 
     // 3. Portable origin Service has matching version but WRONG or MISSING component -> refused!
     vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
@@ -362,11 +331,9 @@ describe("jobMain forward rollback execution", () => {
           version: CURRENT.toLowerCase(),
         });
       }
-      return { exitCode: 1, stdout: "", stderr: "" };
+      return fail();
     });
-    await expect(
-      jobMain({ EMIT_METADATA_PATH: metaPath, RELEASE_NAME: RELEASE, NAMESPACE }),
-    ).rejects.toThrow(/my-app-origin.*component="wrong-pool"/);
+    await expect(runJob(metaPath)).rejects.toThrow(/my-app-origin.*component="wrong-pool"/);
 
     vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
       if (args[0] === "get" && args[1] === "service" && args[2] === `${RELEASE}-ssr`) {
@@ -375,23 +342,19 @@ describe("jobMain forward rollback execution", () => {
       if (args[0] === "get" && args[1] === "service" && args[2] === `${RELEASE}-origin`) {
         return svcSelector({ name: RELEASE, version: CURRENT.toLowerCase() });
       }
-      return { exitCode: 1, stdout: "", stderr: "" };
+      return fail();
     });
-    await expect(
-      jobMain({ EMIT_METADATA_PATH: metaPath, RELEASE_NAME: RELEASE, NAMESPACE }),
-    ).rejects.toThrow(/my-app-origin.*component=""/);
+    await expect(runJob(metaPath)).rejects.toThrow(/my-app-origin.*component=""/);
 
     // 4. Pool Service has wrong app.kubernetes.io/name -> refused!
     vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
       if (args[0] === "get" && args[1] === "service" && args[2] === `${RELEASE}-ssr`) {
         return svcSelector({ name: "other-app", component: "ssr", version: CURRENT.toLowerCase() });
       }
-      return { exitCode: 1, stdout: "", stderr: "" };
+      return fail();
     });
-    await expect(
-      jobMain({ EMIT_METADATA_PATH: metaPath, RELEASE_NAME: RELEASE, NAMESPACE }),
-    ).rejects.toThrow(/my-app-ssr.*name="other-app"/);
-    expect(vi.mocked(runRevert)).not.toHaveBeenCalled();
+    await expect(runJob(metaPath)).rejects.toThrow(/my-app-ssr.*name="other-app"/);
+    expect(runRevert).not.toHaveBeenCalled();
 
     // 5. Live pool topology changed between serving and target builds -> refused!
     vi.mocked(readState).mockResolvedValue(
@@ -399,10 +362,8 @@ describe("jobMain forward rollback execution", () => {
         poolTopologies: { [CURRENT]: ["ssr"], [TARGET]: ["ssr", "worker"] },
       }),
     );
-    await expect(
-      jobMain({ EMIT_METADATA_PATH: metaPath, RELEASE_NAME: RELEASE, NAMESPACE }),
-    ).rejects.toThrow(/pool topology changed/);
-    expect(vi.mocked(runRevert)).not.toHaveBeenCalled();
+    await expect(runJob(metaPath)).rejects.toThrow(/pool topology changed/);
+    expect(runRevert).not.toHaveBeenCalled();
   });
 
   it("isAlreadyPromoted checks portable origin Service name, non-empty component, and version", async () => {
@@ -414,7 +375,7 @@ describe("jobMain forward rollback execution", () => {
       if (args[0] === "get" && args[1] === "service" && args[2] === `${RELEASE}-origin`) {
         return svcSelector({ name: RELEASE, component: "ssr", version: CURRENT.toLowerCase() });
       }
-      return { exitCode: 1, stdout: "", stderr: "" };
+      return fail();
     });
     expect(
       await isAlreadyPromoted({
@@ -435,7 +396,7 @@ describe("jobMain forward rollback execution", () => {
       if (args[0] === "get" && args[1] === "service" && args[2] === `${RELEASE}-origin`) {
         return svcSelector({ name: RELEASE, version: TARGET.toLowerCase() });
       }
-      return { exitCode: 1, stdout: "", stderr: "" };
+      return fail();
     });
     expect(
       await isAlreadyPromoted({
@@ -456,7 +417,7 @@ describe("jobMain forward rollback execution", () => {
       if (args[0] === "get" && args[1] === "service" && args[2] === `${RELEASE}-origin`) {
         return svcSelector({ name: RELEASE, component: "ssr", version: TARGET.toLowerCase() });
       }
-      return { exitCode: 1, stdout: "", stderr: "" };
+      return fail();
     });
     expect(
       await isAlreadyPromoted({
@@ -484,19 +445,15 @@ describe("jobMain forward rollback execution", () => {
         return svcSelector({ name: RELEASE, component: "ssr", version: CURRENT.toLowerCase() });
       }
       if (args[0] === "get" && args[1] === "deployment" && args[2] === targetDepName) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({ spec: { template: { spec: { containers: [] } } } }),
-          stderr: "",
-        };
+        return ok(JSON.stringify({ spec: { template: { spec: { containers: [] } } } }));
       }
-      return { exitCode: 0, stdout: "", stderr: "" };
+      return ok();
     });
 
-    await expect(
-      jobMain({ EMIT_METADATA_PATH: metaPath, RELEASE_NAME: RELEASE, NAMESPACE }),
-    ).rejects.toThrow(/retained composition-plan ConfigMap is missing/);
-    expect(vi.mocked(runRevert)).not.toHaveBeenCalled();
+    await expect(runJob(metaPath)).rejects.toThrow(
+      /retained composition-plan ConfigMap is missing/,
+    );
+    expect(runRevert).not.toHaveBeenCalled();
   });
 
   it("short-circuits idempotently (exit 0) when state and live selectors already serve the rollback target", async () => {
@@ -508,13 +465,9 @@ describe("jobMain forward rollback execution", () => {
       svcSelector({ name: RELEASE, component: "ssr", version: TARGET.toLowerCase() }),
     );
 
-    const code = await jobMain({
-      EMIT_METADATA_PATH: metaPath,
-      RELEASE_NAME: RELEASE,
-      NAMESPACE,
-    });
+    const code = await runJob(metaPath);
     expect(code).toBe(0);
-    expect(vi.mocked(runRevert)).not.toHaveBeenCalled();
+    expect(runRevert).not.toHaveBeenCalled();
   });
 
   it("M2: passes hasRouteExtJob and hasEnvoyExtensionPolicy to runRevert so bundles without a composition plan restore edge failure policy", async () => {
@@ -534,49 +487,23 @@ describe("jobMain forward rollback execution", () => {
         return svcSelector({ name: RELEASE, component: "ssr", version: CURRENT.toLowerCase() });
       }
       if (args[0] === "get" && args[1] === "deployment" && args[2] === targetDepName) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            spec: {
-              template: {
-                spec: {
-                  containers: [
-                    {
-                      name: "pool-server",
-                      env: [
-                        {
-                          name: "INTERNAL_HEADER_SECRET",
-                          valueFrom: { secretKeyRef: { name: targetSecretName, key: "secret" } },
-                        },
-                      ],
-                    },
-                  ],
-                },
-              },
-            },
-          }),
-          stderr: "",
-        };
+        return ok(poolDeploymentJson(targetSecretName));
       }
       if (args[0] === "get" && args[1] === "secret" && args[2] === targetSecretName) {
-        return { exitCode: 0, stdout: `secret/${targetSecretName}\n`, stderr: "" };
+        return ok(`secret/${targetSecretName}\n`);
       }
       if (args[0] === "get" && args[1] === "hpa") {
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return ok();
       }
       if (args[0] === "annotate" && args[1] === "service") {
-        return { exitCode: 0, stdout: "service/my-app-ssr annotated\n", stderr: "" };
+        return ok("service/my-app-ssr annotated\n");
       }
-      return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      return fail("unexpected");
     });
 
-    const code = await jobMain({
-      EMIT_METADATA_PATH: metaPath,
-      RELEASE_NAME: RELEASE,
-      NAMESPACE,
-    });
+    const code = await runJob(metaPath);
     expect(code).toBe(0);
-    expect(vi.mocked(runRevert)).toHaveBeenCalledWith(
+    expect(runRevert).toHaveBeenCalledWith(
       expect.objectContaining({
         targetComposition: null,
         projectId: "my-gcp-project",

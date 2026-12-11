@@ -201,13 +201,14 @@ describe("stageFile", () => {
 });
 
 describe("prerenderSiblingFiles", () => {
-  // The fs-mirror seed (build-seed-index.ts) reads `<key>.meta` next to a prerendered
-  // document — postponed state and segmentPaths live there. The staging loop copies
-  // exactly the static-assets manifest's filePaths, and `.meta` is never a manifest
-  // asset, so pool images shipped `.html` + `.segments` with ZERO `.meta` files and
-  // every PPR fs-mirror seed silently missed in containers (measured: resume-data-cache
-  // pods, `ls /app/.next/server/app/*.meta` → none) while local runs worked.
-  it("returns the .meta sibling for an app-dir html prerender", () => {
+  it("prerenderSiblingFiles returns the .meta/.html siblings a prerender needs and nothing for non-prerenders", () => {
+    // returns the .meta sibling for an app-dir html prerender
+    // The fs-mirror seed (build-seed-index.ts) reads `<key>.meta` next to a prerendered
+    // document — postponed state and segmentPaths live there. The staging loop copies
+    // exactly the static-assets manifest's filePaths, and `.meta` is never a manifest
+    // asset, so pool images shipped `.html` + `.segments` with ZERO `.meta` files and
+    // every PPR fs-mirror seed silently missed in containers (measured: resume-data-cache
+    // pods, `ls /app/.next/server/app/*.meta` → none) while local runs worked.
     expect(
       prerenderSiblingFiles({ filePath: ".next/server/app/index.html", prerender: true }),
     ).toEqual([".next/server/app/index.meta"]);
@@ -217,9 +218,7 @@ describe("prerenderSiblingFiles", () => {
         prerender: true,
       }),
     ).toEqual([".next/server/pages/blog/post.meta"]);
-  });
-
-  it("returns the .meta sibling for Next 16.5 route-cache prerenders", () => {
+    // returns the .meta sibling for Next 16.5 route-cache prerenders
     // 16.5 writes prerenders under server/route-cache/<kind>/<sha256>/$<path> (G2).
     const key = ".next/server/route-cache/APP_PAGE/0f3c/$/blog/post";
     expect(prerenderSiblingFiles({ filePath: `${key}.html`, prerender: true })).toEqual([
@@ -231,41 +230,39 @@ describe("prerenderSiblingFiles", () => {
       `${routeKey}.meta`,
     ]);
     expect(prerenderSiblingFiles({ filePath: `${key}.rsc`, prerender: true })).toEqual([]);
-  });
-
-  it("returns .html and .meta siblings for segment-prefetch prerenders of blocking templates", () => {
-    // Blocking (`fallback: null`, `response: "empty"`) PPR templates omit `fallback.filePath` on
-    // the primary HTML PRERENDER output, so static-assets.json only carries their segment files.
-    // Next's `app-page-runtime` reads `<route>.html` + `<route>.meta` under `isFallback: true`
-    // whenever a concrete entry misses or expires under `partialPrefetching`; missing them makes
-    // runtime prerendering throw `NEXT_STATIC_GEN_BAILOUT` (500).
-    const key = ".next/server/route-cache/APP_PAGE/17749b9b/$/[locale]/lab/load";
-    expect(
-      prerenderSiblingFiles({
-        filePath: `${key}.segments/_tree.segment.rsc`,
-        prerender: true,
-      }),
-    ).toEqual([`${key}.html`, `${key}.meta`]);
-    expect(
-      prerenderSiblingFiles({
-        filePath:
-          ".next/server/app/[locale]/lab/load.segments/$d$locale/lab/load/__PAGE__.segment.rsc",
-        prerender: true,
-      }),
-    ).toEqual([
-      ".next/server/app/[locale]/lab/load.html",
-      ".next/server/app/[locale]/lab/load.meta",
-    ]);
-    // Non-prerender segment files or public files are ignored.
-    expect(
-      prerenderSiblingFiles({
-        filePath: `${key}.segments/_tree.segment.rsc`,
-        prerender: false,
-      }),
-    ).toEqual([]);
-  });
-
-  it("returns nothing for non-prerenders, non-html assets, and public files", () => {
+    {
+      // returns .html and .meta siblings for segment-prefetch prerenders of blocking templates
+      // Blocking (`fallback: null`, `response: "empty"`) PPR templates omit `fallback.filePath` on
+      // the primary HTML PRERENDER output, so static-assets.json only carries their segment files.
+      // Next's `app-page-runtime` reads `<route>.html` + `<route>.meta` under `isFallback: true`
+      // whenever a concrete entry misses or expires under `partialPrefetching`; missing them makes
+      // runtime prerendering throw `NEXT_STATIC_GEN_BAILOUT` (500).
+      const key = ".next/server/route-cache/APP_PAGE/17749b9b/$/[locale]/lab/load";
+      expect(
+        prerenderSiblingFiles({
+          filePath: `${key}.segments/_tree.segment.rsc`,
+          prerender: true,
+        }),
+      ).toEqual([`${key}.html`, `${key}.meta`]);
+      expect(
+        prerenderSiblingFiles({
+          filePath:
+            ".next/server/app/[locale]/lab/load.segments/$d$locale/lab/load/__PAGE__.segment.rsc",
+          prerender: true,
+        }),
+      ).toEqual([
+        ".next/server/app/[locale]/lab/load.html",
+        ".next/server/app/[locale]/lab/load.meta",
+      ]);
+      // Non-prerender segment files or public files are ignored.
+      expect(
+        prerenderSiblingFiles({
+          filePath: `${key}.segments/_tree.segment.rsc`,
+          prerender: false,
+        }),
+      ).toEqual([]);
+    }
+    // returns nothing for non-prerenders, non-html assets, and public files
     expect(
       prerenderSiblingFiles({ filePath: ".next/server/app/index.html", prerender: false }),
     ).toEqual([]);
@@ -317,7 +314,8 @@ describe("blockingFallbackShellFiles", () => {
     ] as any,
   };
 
-  it("emits only the route-cache .html/.meta pair when routeCacheKey resolves (Next 16.3.8+ / 16.5)", () => {
+  it("blockingFallbackShellFiles uses the route-cache pair when routeCacheKey resolves, legacy paths otherwise", () => {
+    // emits only the route-cache .html/.meta pair when routeCacheKey resolves (Next 16.3.8+ / 16.5)
     const routeCacheKey = (pathname: string, owner: { kind: string; sourceRoute: string }) =>
       `/route-cache/${owner.kind}/HASH/$${pathname}`;
     expect(
@@ -326,9 +324,7 @@ describe("blockingFallbackShellFiles", () => {
       ".next/server/route-cache/APP_PAGE/HASH/$/[locale]/lab/load.html",
       ".next/server/route-cache/APP_PAGE/HASH/$/[locale]/lab/load.meta",
     ]);
-  });
-
-  it("falls back to legacy server/app/.html/.meta when routeCacheKey is absent", () => {
+    // falls back to legacy server/app/.html/.meta when routeCacheKey is absent
     expect(blockingFallbackShellFiles(sampleOutputs, ".next", { basePath: "/docs" })).toEqual([
       ".next/server/app/[locale]/lab/load.html",
       ".next/server/app/[locale]/lab/load.meta",
@@ -337,9 +333,10 @@ describe("blockingFallbackShellFiles", () => {
 });
 
 describe("appOutputCacheOwner", () => {
-  // Next's getResponseCacheOwner: App modules own their cache under the full module name, which
-  // the build output carries as sourcePage. The pool keys route-cache reads with it (review M3).
-  it("derives the owner of Node App Router outputs from sourcePage", () => {
+  it("appOutputCacheOwner derives the owner for Node App Router outputs and leaves the rest to the runtime lookup", () => {
+    // derives the owner of Node App Router outputs from sourcePage
+    // Next's getResponseCacheOwner: App modules own their cache under the full module name, which
+    // the build output carries as sourcePage. The pool keys route-cache reads with it (review M3).
     expect(
       appOutputCacheOwner({
         type: "APP_PAGE",
@@ -350,9 +347,7 @@ describe("appOutputCacheOwner", () => {
     expect(
       appOutputCacheOwner({ type: "APP_ROUTE", runtime: "nodejs", sourcePage: "/feed/route" }),
     ).toEqual({ kind: "APP_ROUTE", sourceRoute: "/feed/route" });
-  });
-
-  it("leaves Pages, edge and sourcePage-less outputs to the runtime lookup", () => {
+    // leaves Pages, edge and sourcePage-less outputs to the runtime lookup
     // Pages own their cache under the route pathname, not sourcePage (`blog/[slug]`).
     expect(
       appOutputCacheOwner({ type: "PAGES", runtime: "nodejs", sourcePage: "blog/[slug]" }),
@@ -425,7 +420,8 @@ describe("resolveAndCopyExternals", () => {
 });
 
 describe("assetDestPath (monorepo rebasing)", () => {
-  it("re-bases an asset under projectDir to a projectDir-relative path", () => {
+  it("assetDestPath re-bases in-project assets, keeps hoisted keys repo-relative and is a no-op at repoRoot === projectDir", () => {
+    // re-bases an asset under projectDir to a projectDir-relative path
     // Traced-asset keys are repoRoot-relative; an asset that lives under
     // projectDir must be staged relative to projectDir so Node's upward
     // node_modules walk from the entrypoint can reach it.
@@ -443,25 +439,30 @@ describe("assetDestPath (monorepo rebasing)", () => {
         "/repo/app/.next/server/page.js",
       ),
     ).toBe(".next/server/page.js");
-  });
-
-  it("keeps the repoRoot-relative key for assets hoisted above projectDir", () => {
+    // keeps the repoRoot-relative key for assets hoisted above projectDir
     // Hoisted deps land at repoRoot/node_modules — already where the upward walk expects.
     expect(
       assetDestPath("/repo/app", "node_modules/dep/index.js", "/repo/node_modules/dep/index.js"),
     ).toBe("node_modules/dep/index.js");
-  });
-
-  it("resolves relative absAsset paths against projectDir", () => {
+    // resolves relative absAsset paths against projectDir
     expect(assetDestPath("/repo/app", "key", ".next/server/chunks/x.js")).toBe(
       ".next/server/chunks/x.js",
     );
+    // is a no-op when repoRoot === projectDir
+    expect(
+      assetDestPath(
+        "/repo/app",
+        "node_modules/dep/index.js",
+        "/repo/app/node_modules/dep/index.js",
+      ),
+    ).toBe("node_modules/dep/index.js");
   });
 
   // N50 (review #9): an asset ABOVE the tracing root used to be returned verbatim, i.e. a
   // `../`-prefixed destination. It is now rebased so it always stays inside the context.
   describe("outside-root assets are rebased into the context (N50)", () => {
-    it("re-roots anything under a node_modules segment so Node can still resolve it", () => {
+    it("assetDestPath rebases outside-root assets into the context and never escapes it (N50)", () => {
+      // re-roots anything under a node_modules segment so Node can still resolve it
       expect(
         assetDestPath(
           "/repo/app",
@@ -477,31 +478,17 @@ describe("assetDestPath (monorepo rebasing)", () => {
           "/repo/node_modules/a/node_modules/b/index.js",
         ),
       ).toBe("node_modules/b/index.js");
-    });
-
-    it("flattens a non-node_modules outside-root asset under .adapter-k8s-external/", () => {
+      // flattens a non-node_modules outside-root asset under .adapter-k8s-external/
       const dest = assetDestPath("/repo/app", "../shared/data.json", "/repo/shared/data.json");
       expect(dest).toBe(path.join(".adapter-k8s-external", "shared", "data.json"));
       expect(dest.startsWith("..")).toBe(false);
-    });
-
-    it("never returns a path that escapes the context", () => {
+      // never returns a path that escapes the context
       for (const key of ["../x.js", "../../../../x.js", "..", "../node_modules/p/x.js"]) {
         const dest = assetDestPath("/repo/app", key, path.resolve("/repo/app", key));
         expect(path.normalize(dest).startsWith("..")).toBe(false);
         expect(path.isAbsolute(dest)).toBe(false);
       }
     });
-  });
-
-  it("is a no-op when repoRoot === projectDir", () => {
-    expect(
-      assetDestPath(
-        "/repo/app",
-        "node_modules/dep/index.js",
-        "/repo/app/node_modules/dep/index.js",
-      ),
-    ).toBe("node_modules/dep/index.js");
   });
 });
 

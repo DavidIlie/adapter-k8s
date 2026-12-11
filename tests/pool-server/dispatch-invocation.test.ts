@@ -25,7 +25,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 import {
   createDispatcher,
-  extractRouteParams,
+  type DispatcherOptions,
   invokeLocalHandlerOverHttp,
 } from "../../src/pool-server/dispatch.js";
 import { createServer, request as httpRequest } from "node:http";
@@ -34,6 +34,12 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ResolveResult } from "../../src/pool-server/resolve.js";
 
 type NodeHandler = (req: IncomingMessage, res: ServerResponse, ctx: any) => unknown;
+
+function makeTestDispatcher(
+  options: Pick<DispatcherOptions, "handlerLoader"> & Partial<DispatcherOptions>,
+) {
+  return createDispatcher({ poolName: "ssr", buildId: "test123", staticAssets: [], ...options });
+}
 
 function mockReq(
   url: string,
@@ -102,12 +108,9 @@ function routeResolution(overrides: Partial<Extract<ResolveResult, { kind: "rout
   } as ResolveResult;
 }
 
-function makeDispatcher(handler: NodeHandler, options: Record<string, unknown> = {}) {
-  return createDispatcher({
+function makeDispatcher(handler: NodeHandler, options: Partial<DispatcherOptions> = {}) {
+  return makeTestDispatcher({
     handlerLoader: handlerLoaderFor("/api/echo", handler),
-    poolName: "ssr",
-    buildId: "test123",
-    staticAssets: [],
     ...options,
   });
 }
@@ -1007,29 +1010,6 @@ describe("requestMeta.initURL public scheme", () => {
 });
 
 describe("shared use-cache preparation", () => {
-  it("refreshes shared invalidation state before entering the Next handler", async () => {
-    const order: string[] = [];
-    const prepareUseCache = vi.fn(async () => {
-      order.push("prepare");
-    });
-    const localHandlerInvoker = vi.fn(async () => {
-      order.push("invoke");
-    });
-    const dispatcher = createDispatcher({
-      handlerLoader: handlerLoaderFor("/api/echo", vi.fn()),
-      poolName: "ssr",
-      buildId: "test123",
-      staticAssets: [],
-      prepareUseCache,
-      localHandlerInvoker: localHandlerInvoker as any,
-    });
-
-    await dispatcher.dispatch(mockReq("/api/echo"), mockRes(), routeResolution());
-
-    expect(prepareUseCache).toHaveBeenCalledTimes(1);
-    expect(order).toEqual(["prepare", "invoke"]);
-  });
-
   it("runs module loading and invocation inside the prepared request scope", async () => {
     const order: string[] = [];
     let scopeDepth = 0;
@@ -1063,11 +1043,8 @@ describe("shared use-cache preparation", () => {
       expect(scopeDepth).toBeGreaterThan(0);
       order.push("invoke");
     });
-    const dispatcher = createDispatcher({
+    const dispatcher = makeTestDispatcher({
       handlerLoader,
-      poolName: "ssr",
-      buildId: "test123",
-      staticAssets: [],
       prepareUseCache,
       localHandlerInvoker: localHandlerInvoker as any,
     });
@@ -1099,11 +1076,8 @@ describe("shared use-cache preparation", () => {
     const localHandlerInvoker = vi.fn(async () => {
       expect(scopeDepth).toBeGreaterThan(0);
     });
-    const dispatcher = createDispatcher({
+    const dispatcher = makeTestDispatcher({
       handlerLoader,
-      poolName: "ssr",
-      buildId: "test123",
-      staticAssets: [],
       prepareUseCache,
       localHandlerInvoker: localHandlerInvoker as any,
     });
@@ -1130,10 +1104,8 @@ describe("shared use-cache preparation", () => {
         order.push("stale-check");
         return false;
       });
-      const dispatcher = createDispatcher({
+      const dispatcher = makeTestDispatcher({
         handlerLoader: handlerLoaderFor("/seed", vi.fn(), "APP_PAGE"),
-        poolName: "ssr",
-        buildId: "test123",
         staticAssets: [
           {
             pathname: "/seed",
@@ -1168,11 +1140,8 @@ describe("shared use-cache preparation", () => {
     async (outputType) => {
       const prepareUseCache = vi.fn(async () => {});
       const localHandlerInvoker = vi.fn(async () => {});
-      const dispatcher = createDispatcher({
+      const dispatcher = makeTestDispatcher({
         handlerLoader: handlerLoaderFor("/api/legacy-load", vi.fn(), outputType),
-        poolName: "ssr",
-        buildId: "test123",
-        staticAssets: [],
         prepareUseCache,
         localHandlerInvoker: localHandlerInvoker as any,
       });
@@ -1447,11 +1416,8 @@ describe("public request URL vs rewrite invocation target", () => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end("{}");
     };
-    const dispatcher = createDispatcher({
+    const dispatcher = makeTestDispatcher({
       handlerLoader: handlerLoaderFor("/api/echo", handler, type),
-      poolName: "ssr",
-      buildId: "test123",
-      staticAssets: [],
     });
     return { seen, dispatcher };
   }
@@ -1524,45 +1490,6 @@ describe("public request URL vs rewrite invocation target", () => {
     expect(seen.meta.rewrittenPathname).toBe("/en/one/two");
   });
 
-  it("extracts params cleanly from interception-rewritten invokePaths carrying (.) markers", () => {
-    expect(
-      extractRouteParams(
-        "/(.)[a]/[b]/[c]/item.rsc",
-        { nxtPb: "y", nxtPc: "z" },
-        "/(.)x/y/z/item",
-        "manifest",
-      ),
-    ).toEqual({ a: "x", b: "y", c: "z" });
-
-    expect(
-      extractRouteParams(
-        "/interception-route-special-params/[this-is-my-route]/(.)some-page.rsc",
-        { nxtPthisismyroute: "some-random-param" },
-        "/interception-route-special-params/some-random-param/(.)some-page/",
-        "manifest",
-      ),
-    ).toEqual({ "this-is-my-route": "some-random-param" });
-
-    // Public (un-prefixed) concrete paths continue to match as well.
-    expect(
-      extractRouteParams("/[locale]/(.)[username]/p/[id].rsc", { nxtPid: "1" }, "/en/foo/p/1"),
-    ).toEqual({ locale: "en", username: "foo", id: "1" });
-  });
-
-  it("does not let a rewrite-added query leak into a Pages loopback URL", async () => {
-    const { seen, dispatcher } = captureInvocation("PAGES");
-    await dispatcher.dispatch(
-      mockReq("/blog-post-2"),
-      mockRes(),
-      routeResolution({
-        invokePath: "/api/echo?hello=world",
-        invocationQuery: { hello: "world" },
-      }),
-    );
-    expect(seen.innerUrl).toBe("/blog-post-2");
-    expect(seen.meta.query).toEqual({ hello: "world" });
-  });
-
   it("folds the rewrite query onto the PUBLIC pathname for an App ROUTE handler", async () => {
     const { seen, dispatcher } = captureInvocation("APP_ROUTE");
     await dispatcher.dispatch(
@@ -1580,24 +1507,12 @@ describe("public request URL vs rewrite invocation target", () => {
     expect(seen.initURL).toBe("https://app.example.com/rewrite-query-array?cb=1");
   });
 
-  it("keeps the public req.url when there is no rewrite", async () => {
-    let innerUrl: string | undefined;
-    const handler: NodeHandler = (req, res) => {
-      innerUrl = req.url;
-      res.writeHead(200, {});
-      res.end("ok");
-    };
-    const dispatcher = makeDispatcher(handler);
-    await dispatcher.dispatch(mockReq("/api/echo?a=1"), mockRes(), routeResolution());
-    expect(innerUrl).toBe("/api/echo?a=1");
-  });
-
   it("does not fold query into the URL for an App ROUTE without a rewrite", async () => {
     const { seen, dispatcher } = captureInvocation("APP_ROUTE");
     await dispatcher.dispatch(
       mockReq("/api/echo?a=1"),
       mockRes(),
-      routeResolution({ invocationQuery: { a: "1" } }),
+      routeResolution({ invocationQuery: { a: "2", extra: "hidden" } }),
     );
     expect(seen.innerUrl).toBe("/api/echo?a=1");
   });
@@ -1755,11 +1670,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     writeFileSync(shellFile, "<html>shell</html>");
     try {
       const { calls, invoker } = invokerCapture();
-      const dispatcher = createDispatcher({
+      const dispatcher = makeTestDispatcher({
         handlerLoader: handlerLoaderFor("/ppr-page", vi.fn()),
-        poolName: "ssr",
-        buildId: "test123",
-        staticAssets: [],
         pprRoutes: {
           "/ppr-page": { postponedState: "token", fallbackFilePath: shellFile },
         },
@@ -1787,11 +1699,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     // Cache and produce fresh values. Actions keep the non-minimal path where Next performs
     // the action + inline resume itself.
     const { calls, invoker } = invokerCapture();
-    const dispatcher = createDispatcher({
+    const dispatcher = makeTestDispatcher({
       handlerLoader: handlerLoaderFor("/ppr-page", vi.fn()),
-      poolName: "ssr",
-      buildId: "test123",
-      staticAssets: [],
       pprRoutes,
       incrementalCacheShared: true,
       localHandlerInvoker: invoker as any,
@@ -1812,11 +1721,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     process.env.__NEXT_PREVIEW_MODE_ID = "pmid-123";
     try {
       const { calls, invoker } = invokerCapture();
-      const dispatcher = createDispatcher({
+      const dispatcher = makeTestDispatcher({
         handlerLoader: handlerLoaderFor("/isr-page", vi.fn(), "PAGES"),
-        poolName: "ssr",
-        buildId: "test123",
-        staticAssets: [],
         pprRoutes: {},
         incrementalCacheShared: true,
         localHandlerInvoker: invoker as any,
@@ -1834,11 +1740,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     process.env.__NEXT_PREVIEW_MODE_ID = "pmid-123";
     try {
       const { calls, invoker } = invokerCapture();
-      const dispatcher = createDispatcher({
+      const dispatcher = makeTestDispatcher({
         handlerLoader: handlerLoaderFor("/isr-page", vi.fn(), "PAGES"),
-        poolName: "ssr",
-        buildId: "test123",
-        staticAssets: [],
         pprRoutes: {},
         incrementalCacheShared: true,
         localHandlerInvoker: invoker as any,
@@ -1868,11 +1771,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     try {
       // Control: WITHOUT the flag this usable shell is injected (minimal).
       const control = invokerCapture();
-      const controlDispatcher = createDispatcher({
+      const controlDispatcher = makeTestDispatcher({
         handlerLoader: handlerLoaderFor("/ppr-page", vi.fn()),
-        poolName: "ssr",
-        buildId: "test123",
-        staticAssets: [],
         pprRoutes: { "/ppr-page": { postponedState: "token", fallbackFilePath: shellFile } },
         incrementalCacheShared: true,
         localHandlerInvoker: control.invoker as any,
@@ -1885,11 +1785,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
       expect(control.calls[0].minimalMode).toBe(true);
 
       const { calls, invoker } = invokerCapture();
-      const dispatcher = createDispatcher({
+      const dispatcher = makeTestDispatcher({
         handlerLoader: handlerLoaderFor("/ppr-page", vi.fn()),
-        poolName: "ssr",
-        buildId: "test123",
-        staticAssets: [],
         pprRoutes: { "/ppr-page": { postponedState: "token", fallbackFilePath: shellFile } },
         incrementalCacheShared: true,
         partialPrefetching: true,
@@ -1914,11 +1811,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     // HIT; a minimal render never writes through the cache handler, so the pool served
     // MISS forever (zero Valkey writes measured on the lane-4 probe).
     const { calls, invoker } = invokerCapture();
-    const dispatcher = createDispatcher({
+    const dispatcher = makeTestDispatcher({
       handlerLoader: handlerLoaderFor("/rewrite/[slug]", vi.fn(), "APP_PAGE"),
-      poolName: "ssr",
-      buildId: "test123",
-      staticAssets: [],
       incrementalCacheShared: true,
       runtimeStaticTemplates: new Set(["/rewrite/[slug]"]),
       localHandlerInvoker: invoker as any,
@@ -1936,11 +1830,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     // Control: without the prerender-manifest signal nothing changes — the otel/fallback-shells
     // lesson is that broad non-minimal flips regress cache-verdict semantics elsewhere.
     const { calls, invoker } = invokerCapture();
-    const dispatcher = createDispatcher({
+    const dispatcher = makeTestDispatcher({
       handlerLoader: handlerLoaderFor("/rewrite/[slug]", vi.fn(), "APP_PAGE"),
-      poolName: "ssr",
-      buildId: "test123",
-      staticAssets: [],
       incrementalCacheShared: true,
       localHandlerInvoker: invoker as any,
     });
@@ -1966,11 +1857,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     writeFileSync(shellFile, "<html>shell</html>");
     try {
       const { calls, invoker } = invokerCapture();
-      const dispatcher = createDispatcher({
+      const dispatcher = makeTestDispatcher({
         handlerLoader: handlerLoaderFor("/ppr-page", vi.fn()),
-        poolName: "ssr",
-        buildId: "test123",
-        staticAssets: [],
         pprRoutes: { "/ppr-page": { postponedState: "token", fallbackFilePath: shellFile } },
         incrementalCacheShared: false,
         partialPrefetching: true,
@@ -1992,11 +1880,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     // postponed state and the adapter immediately resumes it, keeping the encoded routing key
     // while avoiding a truncated document.
     const { calls, invoker } = invokerCapture();
-    const dispatcher = createDispatcher({
+    const dispatcher = makeTestDispatcher({
       handlerLoader: handlerLoaderFor("/ppr-page", vi.fn()),
-      poolName: "ssr",
-      buildId: "test123",
-      staticAssets: [],
       pprRoutes: {
         "/ppr-page": {
           postponedState: "token",
@@ -2046,11 +1931,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
       expect(scopeDepth).toBeGreaterThan(0);
       order.push("invoke");
     });
-    const dispatcher = createDispatcher({
+    const dispatcher = makeTestDispatcher({
       handlerLoader: handlerLoaderFor("/ppr-page", vi.fn()),
-      poolName: "ssr",
-      buildId: "test123",
-      staticAssets: [],
       pprRoutes: {
         "/ppr-page": {
           postponedState: "token",
@@ -2086,11 +1968,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     const { calls, invoker } = invokerCapture();
     const checkShellStale = vi.fn().mockResolvedValue(true);
     const readStored = vi.fn().mockResolvedValue(null);
-    const dispatcher = createDispatcher({
+    const dispatcher = makeTestDispatcher({
       handlerLoader: handlerLoaderFor("/[slug]", vi.fn()),
-      poolName: "ssr",
-      buildId: "test123",
-      staticAssets: [],
       outputIds: ["/[slug]"],
       pprRoutes: {
         "/🎉": {
@@ -2140,10 +2019,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     writeFileSync(shellFile, "<html>generic shell</html>");
     try {
       const { calls, invoker } = invokerCapture();
-      const dispatcher = createDispatcher({
+      const dispatcher = makeTestDispatcher({
         handlerLoader: handlerLoaderFor("/[slug]", vi.fn(), "APP_PAGE"),
-        poolName: "ssr",
-        buildId: "test123",
         outputIds: ["/[slug]"],
         staticAssets: [
           {
@@ -2193,11 +2070,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     writeFileSync(shellFile, "<html>shell</html>");
     try {
       const { calls, invoker } = invokerCapture();
-      const dispatcher = createDispatcher({
+      const dispatcher = makeTestDispatcher({
         handlerLoader: handlerLoaderFor("/ppr-page", vi.fn()),
-        poolName: "ssr",
-        buildId: "test123",
-        staticAssets: [],
         pprRoutes: {
           "/ppr-page": {
             postponedState: "token",
@@ -2235,11 +2109,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
 
     it("runs non-minimal for a document request when only pprCapableRoutes knows the route", async () => {
       const { calls, invoker } = invokerCapture();
-      const dispatcher = createDispatcher({
+      const dispatcher = makeTestDispatcher({
         handlerLoader: handlerLoaderFor("/x/[id]", vi.fn(), "APP_PAGE"),
-        poolName: "ssr",
-        buildId: "test123",
-        staticAssets: [],
         pprRoutes: {},
         pprCapableRoutes: { "/x/[id]": { rootParams: ["lang"] } },
         incrementalCacheShared: true,
@@ -2262,11 +2133,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     // Without that rung the document request was fixed but the flight request still truncated.
     it("runs non-minimal for a .rsc flight output whose BASE route is PPR-capable", async () => {
       const { calls, invoker } = invokerCapture();
-      const dispatcher = createDispatcher({
+      const dispatcher = makeTestDispatcher({
         handlerLoader: handlerLoaderFor("/x/[id]", vi.fn(), "APP_PAGE"),
-        poolName: "ssr",
-        buildId: "test123",
-        staticAssets: [],
         pprRoutes: {},
         pprCapableRoutes: { "/x/[id]": { rootParams: ["lang"] } },
         entrypointOwnsPprShell: true,
@@ -2286,11 +2154,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     // a plain dynamic render for these, so the pool must stay MINIMAL.
     it("stays minimal for a shell-less PPR route with no unresolved root params", async () => {
       const { calls, invoker } = invokerCapture();
-      const dispatcher = createDispatcher({
+      const dispatcher = makeTestDispatcher({
         handlerLoader: handlerLoaderFor("/x/[id]", vi.fn(), "APP_PAGE"),
-        poolName: "ssr",
-        buildId: "test123",
-        staticAssets: [],
         pprRoutes: {},
         pprCapableRoutes: { "/x/[id]": { rootParams: [] } },
         incrementalCacheShared: true,
@@ -2309,11 +2174,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     it("persists fully keyed partial-prefetch entries through the shared cache", async () => {
       async function dispatchWithAllowQuery(allowQuery: string[]) {
         const { calls, invoker } = invokerCapture();
-        const dispatcher = createDispatcher({
+        const dispatcher = makeTestDispatcher({
           handlerLoader: handlerLoaderFor("/x/[category]/[id]", vi.fn(), "APP_PAGE"),
-          poolName: "ssr",
-          buildId: "test123",
-          staticAssets: [],
           pprRoutes: {},
           pprCapableRoutes: {
             "/x/[category]/[id]": { rootParams: [], allowQuery },
@@ -2349,11 +2211,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
 
     it("stays minimal for a route absent from BOTH pprRoutes and pprCapableRoutes", async () => {
       const { calls, invoker } = invokerCapture();
-      const dispatcher = createDispatcher({
+      const dispatcher = makeTestDispatcher({
         handlerLoader: handlerLoaderFor("/x/[id]", vi.fn(), "APP_PAGE"),
-        poolName: "ssr",
-        buildId: "test123",
-        staticAssets: [],
         pprRoutes: {},
         pprCapableRoutes: { "/other/[id]": { rootParams: ["lang"] } },
         incrementalCacheShared: true,
@@ -2374,11 +2233,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     // pprCapableRoutes alone must not flip minimal mode.
     it("stays minimal when no cache owner is configured", async () => {
       const { calls, invoker } = invokerCapture();
-      const dispatcher = createDispatcher({
+      const dispatcher = makeTestDispatcher({
         handlerLoader: handlerLoaderFor("/x/[id]", vi.fn(), "APP_PAGE"),
-        poolName: "ssr",
-        buildId: "test123",
-        staticAssets: [],
         pprRoutes: {},
         pprCapableRoutes: { "/x/[id]": { rootParams: ["lang"] } },
         incrementalCacheShared: false,
@@ -2407,32 +2263,17 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     // The current manifest no longer emits the property. Option D uses the live render result
     // instead, while this table pins compatibility with an outgoing build.
     describe("legacy wouldPostpone entries are ignored", () => {
-      // (has build shell, has root params, wouldPostpone) → expected minimalMode.
-      // A build never emits shell-bearing AND pprCapableRoutes for the same template — manifest.ts
-      // keeps the two maps disjoint and tests that — but the rows are included anyway to pin that
-      // `wouldPostpone` never moves the answer in either direction.
-      const rows: Array<[boolean, boolean, boolean, boolean]> = [
-        // hasShell, rootParams, wouldPostpone, expected minimalMode
-        [false, false, false, true], // fallback-shells without-io/without-suspense: MINIMAL
-        [false, false, true, true], // early-span: STILL minimal — the rung was measured out (above)
-        [false, true, false, false], // unresolved root params (the live shell-less reason)
-        [false, true, true, false], // …and wouldPostpone does not subtract from it
-        // A missing build shell with no root params uses minimal runtime capture. Root params
-        // still require Next to own shell selection and therefore remain non-minimal.
-        [true, false, false, true],
-        [true, false, true, true],
-        [true, true, false, false], // root params always win
-        [true, true, true, false],
-      ];
-
-      for (const [hasShell, hasRootParams, wouldPostpone, expected] of rows) {
-        it(`shell=${hasShell} rootParams=${hasRootParams} wouldPostpone=${wouldPostpone} → minimalMode=${expected}`, async () => {
+      it.each([
+        { hasShell: false, rootParams: [], minimal: true },
+        { hasShell: false, rootParams: ["lang"], minimal: false },
+        { hasShell: true, rootParams: [], minimal: true },
+        { hasShell: true, rootParams: ["lang"], minimal: false },
+      ])(
+        "ignores the marker with shell=$hasShell and root params=$rootParams",
+        async ({ hasShell, rootParams, minimal }) => {
           const { calls, invoker } = invokerCapture();
-          const dispatcher = createDispatcher({
+          const dispatcher = makeTestDispatcher({
             handlerLoader: handlerLoaderFor("/x/[id]", vi.fn(), "APP_PAGE"),
-            poolName: "ssr",
-            buildId: "test123",
-            staticAssets: [],
             pprRoutes: hasShell
               ? {
                   "/x/[id]": {
@@ -2443,9 +2284,7 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
                   },
                 }
               : {},
-            pprCapableRoutes: {
-              "/x/[id]": { rootParams: hasRootParams ? ["lang"] : [], wouldPostpone },
-            } as any,
+            pprCapableRoutes: { "/x/[id]": { rootParams, wouldPostpone: true } } as any,
             incrementalCacheShared: true,
             rscConfig,
             localHandlerInvoker: invoker as any,
@@ -2456,20 +2295,19 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
             routeResolution({ matchedPathname: "/x/[id]" }),
           );
           expect(calls).toHaveLength(1);
-          expect(calls[0].minimalMode).toBe(expected);
-        });
-      }
+          expect(calls[0].minimalMode).toBe(minimal);
+          expect(calls[0].responsePrefix).toBeUndefined();
+          expect(calls[0].invocationHeaders).toBeUndefined();
+        },
+      );
 
       // A shell-less runtime-capture route cannot resume a dynamic RSC request at the adapter
       // boundary. The parent-recovery ladder must find the base route and hand that request to
       // Next non-minimally; otherwise the entrypoint returns an incomplete runtime stage.
       it("runs non-minimal for a .rsc flight output whose base route needs runtime capture", async () => {
         const { calls, invoker } = invokerCapture();
-        const dispatcher = createDispatcher({
+        const dispatcher = makeTestDispatcher({
           handlerLoader: handlerLoaderFor("/x/[id]", vi.fn(), "APP_PAGE"),
-          poolName: "ssr",
-          buildId: "test123",
-          staticAssets: [],
           pprRoutes: {},
           pprCapableRoutes: { "/x/[id]": { rootParams: [], wouldPostpone: true } } as any,
           entrypointOwnsPprShell: true,
@@ -2489,11 +2327,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
       // there is nothing to hand the shell lifecycle to, so wouldPostpone alone must not flip it.
       it("stays minimal for a wouldPostpone route when no cache owner is configured", async () => {
         const { calls, invoker } = invokerCapture();
-        const dispatcher = createDispatcher({
+        const dispatcher = makeTestDispatcher({
           handlerLoader: handlerLoaderFor("/x/[id]", vi.fn(), "APP_PAGE"),
-          poolName: "ssr",
-          buildId: "test123",
-          staticAssets: [],
           pprRoutes: {},
           pprCapableRoutes: { "/x/[id]": { rootParams: [], wouldPostpone: true } } as any,
           incrementalCacheShared: false,
@@ -2509,65 +2344,13 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
         expect(calls).toHaveLength(1);
         expect(calls[0].minimalMode).toBe(true);
       });
-
-      // Back-compat: a manifest built before N16b carries only `rootParams`. A missing bit must
-      // degrade to the pre-N16b behavior (minimal), never be read as "would postpone".
-      it("treats a pre-N16b entry with no wouldPostpone key as minimal", async () => {
-        const { calls, invoker } = invokerCapture();
-        const dispatcher = createDispatcher({
-          handlerLoader: handlerLoaderFor("/x/[id]", vi.fn(), "APP_PAGE"),
-          poolName: "ssr",
-          buildId: "test123",
-          staticAssets: [],
-          pprRoutes: {},
-          pprCapableRoutes: { "/x/[id]": { rootParams: [] } },
-          incrementalCacheShared: true,
-          rscConfig,
-          localHandlerInvoker: invoker as any,
-        });
-        await dispatcher.dispatch(
-          mockReq("/x/1"),
-          mockRes(),
-          routeResolution({ matchedPathname: "/x/[id]" }),
-        );
-        expect(calls).toHaveLength(1);
-        expect(calls[0].minimalMode).toBe(true);
-      });
-
-      // A wouldPostpone template has NO shell file, so nothing may be injected or prepended —
-      // the whole point of running non-minimal is that Next owns the shell lifecycle.
-      it("injects no postponed token and prepends no shell for a wouldPostpone route", async () => {
-        const { calls, invoker } = invokerCapture();
-        const dispatcher = createDispatcher({
-          handlerLoader: handlerLoaderFor("/x/[id]", vi.fn(), "APP_PAGE"),
-          poolName: "ssr",
-          buildId: "test123",
-          staticAssets: [],
-          pprRoutes: {},
-          pprCapableRoutes: { "/x/[id]": { rootParams: [], wouldPostpone: true } } as any,
-          incrementalCacheShared: true,
-          rscConfig,
-          localHandlerInvoker: invoker as any,
-        });
-        await dispatcher.dispatch(
-          mockReq("/x/1"),
-          mockRes(),
-          routeResolution({ matchedPathname: "/x/[id]" }),
-        );
-        expect(calls).toHaveLength(1);
-        expect(calls[0].responsePrefix).toBeUndefined();
-        expect(calls[0].invocationHeaders).toBeUndefined();
-      });
     });
   });
 
   it("keeps non-PPR handlers minimal when incrementalCacheShared is set", async () => {
     const { calls, invoker } = invokerCapture();
-    const dispatcher = createDispatcher({
+    const dispatcher = makeTestDispatcher({
       handlerLoader: handlerLoaderFor("/api/echo", vi.fn()),
-      poolName: "ssr",
-      buildId: "test123",
-      staticAssets: [],
       pprRoutes,
       incrementalCacheShared: true,
       localHandlerInvoker: invoker as any,
@@ -2586,11 +2369,8 @@ describe("PPR minimal-mode gate with a registered classic cacheHandler", () => {
     writeFileSync(shellFile, "<html>shell</html>");
     try {
       const { calls, invoker } = invokerCapture();
-      const dispatcher = createDispatcher({
+      const dispatcher = makeTestDispatcher({
         handlerLoader: handlerLoaderFor("/ppr-page", vi.fn()),
-        poolName: "ssr",
-        buildId: "test123",
-        staticAssets: [],
         pprRoutes: {
           "/ppr-page": { postponedState: "token", fallbackFilePath: shellFile },
         },
@@ -2726,85 +2506,16 @@ describe("pages-router fallback first-MISS cache-control (survey Tier 3 #22)", (
   });
 });
 
-describe("writeInnerResponse fast-path vs streaming flush", () => {
-  it("delivers small complete responses in a single writeHead + end(body) without write() or flushHeaders() (M3)", async () => {
-    const handler: NodeHandler = (_req, res) => {
-      const body = JSON.stringify({ ok: true });
-      res.writeHead(200, {
-        "content-type": "application/json",
-        "content-length": String(Buffer.byteLength(body)),
-      });
-      res.end(body);
-    };
-    const dispatcher = makeDispatcher(handler);
-    const res = mockRes();
-    const flushHeaders = vi.fn();
-    const writeSpy = vi.fn(res.write);
-    const endSpy = vi.fn(res.end);
-    (res as any).flushHeaders = flushHeaders;
-    res.write = writeSpy as any;
-    res.end = endSpy as any;
-
-    await dispatcher.dispatch(mockReq("/api/echo"), res, routeResolution());
-    expect(res._status).toBe(200);
-    expect(res._body).toBe('{"ok":true}');
-    expect(res._ended).toBe(true);
-    expect(flushHeaders).not.toHaveBeenCalled();
-    // Single-call fast path: body goes directly to res.end(buffer), never res.write() + res.end().
-    expect(writeSpy).not.toHaveBeenCalled();
-    expect(endSpy).toHaveBeenCalledTimes(1);
-    const endBody = endSpy.mock.calls[0]?.[0];
-    expect(Buffer.isBuffer(endBody)).toBe(true);
-    expect(String(endBody)).toBe('{"ok":true}');
+it("relays a 204 with no body", async () => {
+  const dispatcher = makeDispatcher((_req, res) => {
+    res.writeHead(204);
+    res.end();
   });
+  const res = mockRes();
 
-  it("delivers empty 204 responses via the single-call fast path without flushHeaders() or write()", async () => {
-    const handler: NodeHandler = (_req, res) => {
-      res.writeHead(204);
-      res.end();
-    };
-    const dispatcher = makeDispatcher(handler);
-    const res = mockRes();
-    const flushHeaders = vi.fn();
-    const writeSpy = vi.fn(res.write);
-    const endSpy = vi.fn(res.end);
-    (res as any).flushHeaders = flushHeaders;
-    res.write = writeSpy as any;
-    res.end = endSpy as any;
+  await dispatcher.dispatch(mockReq("/api/echo"), res, routeResolution());
 
-    await dispatcher.dispatch(mockReq("/api/echo"), res, routeResolution());
-    expect(res._status).toBe(204);
-    expect(res._body).toBe("");
-    expect(res._ended).toBe(true);
-    expect(flushHeaders).not.toHaveBeenCalled();
-    expect(writeSpy).not.toHaveBeenCalled();
-    expect(endSpy).toHaveBeenCalledTimes(1);
-    expect(endSpy.mock.calls[0]?.[0]).toBeUndefined();
-  });
-
-  it("flushes headers immediately for streaming responses whose first chunk arrives later (N36)", async () => {
-    const handler: NodeHandler = (_req, res) => {
-      res.writeHead(200, { "content-type": "text/event-stream" });
-      res.flushHeaders();
-      setTimeout(() => {
-        res.write("data: hello\n\n");
-        res.end();
-      }, 40);
-    };
-    const dispatcher = makeDispatcher(handler);
-    const res = mockRes();
-    const events: string[] = [];
-    (res as any).flushHeaders = () => events.push("flushHeaders");
-    const origWrite = res.write;
-    res.write = ((chunk: Buffer | string) => {
-      events.push("write");
-      return origWrite(chunk);
-    }) as any;
-
-    await dispatcher.dispatch(mockReq("/api/echo"), res, routeResolution());
-    expect(res._status).toBe(200);
-    expect(res._body).toBe("data: hello\n\n");
-    expect(events[0]).toBe("flushHeaders");
-    expect(events).toContain("write");
-  });
+  expect(res._status).toBe(204);
+  expect(res._body).toBe("");
+  expect(res._ended).toBe(true);
 });

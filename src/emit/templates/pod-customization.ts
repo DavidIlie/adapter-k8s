@@ -35,6 +35,7 @@ export const RESERVED_POD_LABEL_KEYS: ReadonlySet<string> = new Set([
   "app.kubernetes.io/name",
   "app.kubernetes.io/component",
   "app.kubernetes.io/version",
+  "app.kubernetes.io/runtime",
   "app.kubernetes.io/instance",
   "app.kubernetes.io/managed-by",
   ADAPTER_RELEASE_LABEL,

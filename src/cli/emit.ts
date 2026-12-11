@@ -2937,6 +2937,11 @@ export async function runEmit(options: EmitOptions): Promise<void> {
   }
   assertNoSelfNameCollision(releaseName, pools, buildId);
 
+  const goOnlyPools = Array.isArray(metadata.goOnlyPools)
+    ? metadata.goOnlyPools.filter((p: unknown): p is string => typeof p === "string")
+    : [];
+  for (const pool of goOnlyPools) assertSafePoolName(pool);
+
   // 4. CIDRs — from CONFIG, never discovery (deploy inventory A4 "replaced"). Fail-closed:
   // the values default is `strict: true`, and the chart {{- fail }}s at render time when
   // strict has no nodeCidrs — surface that here, at emit time, with the fix spelled out.
@@ -2985,6 +2990,12 @@ export async function runEmit(options: EmitOptions): Promise<void> {
           : "With no podCidrs either, the bundle renders NO NetworkPolicies at all: the " +
             "routing service stays reachable from in-cluster pods."),
     );
+    if (podCidrs.length === 0 && goOnlyPools.length > 0) {
+      console.warn(
+        "  ! Next.js Go route binaries listen on all pod interfaces. Without a NetworkPolicy, " +
+          "in-cluster traffic can reach their child ports directly. Configure networkPolicy.nodeCidrs to restrict ingress.",
+      );
+    }
   }
 
   // 5. A6/A7 — image build/push (CI is exactly where these belong). --skip-push opts out.
@@ -3004,11 +3015,13 @@ export async function runEmit(options: EmitOptions): Promise<void> {
       distDir: metadata.distDir,
       fetchCacheSource: metadata.fetchCacheSource,
       pools,
+      ...(goOnlyPools.length ? { goOnlyPools } : {}),
       containerStrategy,
       poolImageLayout,
     });
     const dockerCommands = buildDockerCommands({
       pools,
+      ...(goOnlyPools.length ? { goOnlyPools } : {}),
       buildId,
       registry,
       outputDir: outputDirRelative,

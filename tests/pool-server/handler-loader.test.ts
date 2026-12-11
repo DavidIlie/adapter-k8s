@@ -7,333 +7,199 @@ import {
   isGoOutput,
 } from "../../src/pool-server/handler-loader.js";
 
-describe("resolveUpgradeHandlerExport", () => {
-  it("resolves Next's generated top-level entrypoint", () => {
+describe("resolveUpgradeHandlerExport & resolveRouteHandlerExport", () => {
+  afterEach(() => {
+    delete (globalThis as Record<string, unknown>)._ENTRIES;
+  });
+
+  it("resolves top-level/CJS upgradeHandler and ignores userland exports", () => {
     const upgradeHandler = () => {};
     expect(resolveUpgradeHandlerExport({ upgradeHandler })).toBe(upgradeHandler);
-  });
-
-  it("accepts the dynamic-import wrapper around CommonJS module.exports", () => {
-    const upgradeHandler = () => {};
     expect(resolveUpgradeHandlerExport({ default: { upgradeHandler } })).toBe(upgradeHandler);
-  });
-
-  it("does not mistake a userland export for the generated adapter contract", () => {
-    const upgradeHandler = () => {};
     expect(
       resolveUpgradeHandlerExport({ routeModule: { userland: { upgradeHandler } } }),
     ).toBeUndefined();
   });
-});
 
-describe("resolveRouteHandlerExport", () => {
-  it("resolves module.handler", () => {
+  it("resolves direct, CJS-wrapped, fetch, and bound routeModule handler exports and throws when missing", () => {
     const fn = () => {};
-    const handler = resolveRouteHandlerExport({ handler: fn });
-    expect(handler).toBe(fn);
-  });
+    expect(resolveRouteHandlerExport({ handler: fn })).toBe(fn);
+    expect(resolveRouteHandlerExport({ default: fn })).toBe(fn);
+    expect(resolveRouteHandlerExport({ default: { handler: fn } })).toBe(fn);
+    expect(resolveRouteHandlerExport({ default: { fetch: fn } })).toBe(fn);
+    expect(resolveRouteHandlerExport({ fetch: fn })).toBe(fn);
 
-  it("resolves module.default when it is a function", () => {
-    const fn = () => {};
-    const handler = resolveRouteHandlerExport({ default: fn });
-    expect(handler).toBe(fn);
-  });
-
-  it("resolves module.default.handler", () => {
-    const fn = () => {};
-    const handler = resolveRouteHandlerExport({ default: { handler: fn } });
-    expect(handler).toBe(fn);
-  });
-
-  it("resolves module.default.fetch", () => {
-    const fn = () => {};
-    const handler = resolveRouteHandlerExport({ default: { fetch: fn } });
-    expect(handler).toBe(fn);
-  });
-
-  it("resolves module.fetch", () => {
-    const fn = () => {};
-    const handler = resolveRouteHandlerExport({ fetch: fn });
-    expect(handler).toBe(fn);
-  });
-
-  it("preserves the routeModule receiver for instance handlers", () => {
     const routeModule = {
       marker: "bound",
       handle(this: { marker: string }) {
         return this.marker;
       },
     };
-    const handler = resolveRouteHandlerExport({ routeModule });
-    expect(handler()).toBe("bound");
-  });
-
-  it("throws when no handler found", () => {
+    expect(resolveRouteHandlerExport({ routeModule })()).toBe("bound");
     expect(() => resolveRouteHandlerExport({ foo: "bar" })).toThrow(/handler/i);
   });
 
-  describe("_ENTRIES fallback (Turbopack edge modules)", () => {
-    afterEach(() => {
-      delete (globalThis as Record<string, unknown>)._ENTRIES;
-    });
+  it("_ENTRIES fallback: resolves keyed app/pages/dynamic/group/interception entries (N17), prefers own exports, and falls back to a lone entry", () => {
+    const fnA = () => "a";
+    const fnB = () => "b";
+    const page = () => "page";
+    const pagesApi = () => "pagesApi";
+    const dynamic = () => "dynamic";
+    const intercepted = () => "intercepted";
+    const plain = () => "plain";
+    const doubleUp = () => "double-up";
+    const grouped = () => "grouped";
+    const own = () => "own";
 
-    it("uses the single registered entry when exactly one exists", () => {
-      const fn = () => {};
-      (globalThis as Record<string, unknown>)._ENTRIES = {
-        "middleware_edge/one": { default: fn },
-      };
-      expect(resolveRouteHandlerExport({})).toBe(fn);
-    });
+    (globalThis as Record<string, unknown>)._ENTRIES = {
+      "middleware_app/api/edge-a/route": { default: fnA },
+      "middleware_app/api/edge-b/route": { default: fnB },
+      "middleware_app/(marketing)/about/page": { default: page },
+      "middleware_pages/api/legacy": { default: pagesApi },
+      "middleware_app/blog/[slug]/route": { default: dynamic },
+      "middleware_app/feed/@modal/(..)photo/[id]/page": { default: intercepted },
+      "middleware_app/feed/[id]/page": { default: plain },
+      "middleware_app/(..)(..)b/page": { default: doubleUp },
+      "middleware_app/(group)/c/page": { default: grouped },
+    };
 
-    it("refuses to guess when multiple entries are registered and no route is given", () => {
-      const fnA = () => "a";
-      const fnB = () => "b";
-      (globalThis as Record<string, unknown>)._ENTRIES = {
-        "middleware_edge/route-a": { default: fnA },
-        "middleware_edge/route-b": { default: fnB },
-      };
-      expect(() => resolveRouteHandlerExport({})).toThrow(/handler/i);
-    });
+    expect(resolveRouteHandlerExport({ handler: own })).toBe(own);
+    expect(resolveRouteHandlerExport({}, "/api/edge-a")).toBe(fnA);
+    expect(resolveRouteHandlerExport({}, "/api/edge-b")).toBe(fnB);
+    expect(resolveRouteHandlerExport({}, "/about")).toBe(page);
+    expect(resolveRouteHandlerExport({}, "/api/legacy")).toBe(pagesApi);
+    expect(resolveRouteHandlerExport({}, "/blog/[slug]")).toBe(dynamic);
+    // N17: interception markers survive while whole-segment groups/slots are stripped.
+    expect(resolveRouteHandlerExport({}, "/feed/(..)photo/[id]")).toBe(intercepted);
+    expect(resolveRouteHandlerExport({}, "/feed/[id]")).toBe(plain);
+    expect(resolveRouteHandlerExport({}, "/(..)(..)b")).toBe(doubleUp);
+    expect(resolveRouteHandlerExport({}, "/c")).toBe(grouped);
 
-    it("selects THIS route's entry by key when multiple edge routes are registered", () => {
-      // _ENTRIES is process-global and cumulative: with two edge routes loaded, the
-      // old exactly-one gate made the second route 500 forever. The keys embed the
-      // route (`middleware_app/api/edge/route`), so the lookup must be keyed.
-      const fnA = () => "a";
-      const fnB = () => "b";
-      (globalThis as Record<string, unknown>)._ENTRIES = {
-        "middleware_app/api/edge-a/route": { default: fnA },
-        "middleware_app/api/edge-b/route": { default: fnB },
-      };
-      expect(resolveRouteHandlerExport({}, "/api/edge-a")).toBe(fnA);
-      expect(resolveRouteHandlerExport({}, "/api/edge-b")).toBe(fnB);
-    });
+    // A lone registered entry works with or without a matching key.
+    const only = () => "only";
+    (globalThis as Record<string, unknown>)._ENTRIES = { some_unexpected_key: { default: only } };
+    expect(resolveRouteHandlerExport({})).toBe(only);
+    expect(resolveRouteHandlerExport({}, "/api/edge")).toBe(only);
+  });
 
-    it("matches pages entries, dynamic segments, and route groups", () => {
-      const page = () => "page";
-      const pagesApi = () => "pagesApi";
-      const dynamic = () => "dynamic";
-      (globalThis as Record<string, unknown>)._ENTRIES = {
-        "middleware_app/(marketing)/about/page": { default: page },
-        "middleware_pages/api/legacy": { default: pagesApi },
-        "middleware_app/blog/[slug]/route": { default: dynamic },
-      };
-      expect(resolveRouteHandlerExport({}, "/about")).toBe(page);
-      expect(resolveRouteHandlerExport({}, "/api/legacy")).toBe(pagesApi);
-      expect(resolveRouteHandlerExport({}, "/blog/[slug]")).toBe(dynamic);
-    });
-
-    // N17: `(group)` and `@slot` are invisible in the URL, but an INTERCEPTION marker is glued
-    // to its segment (`(...)post`, `(.)modal`, `(..)(..)b`) and is part of the route id. The
-    // old unanchored strips (`/\/\([^/]+\)/g`) ate `(...)post` whole, collapsing
-    // `app/feed/@modal/(..)photo/[id]/page` to `/feed/[id]` — the interception route was never
-    // found, AND the bogus key could shadow a real `/feed/[id]`.
-    it("preserves interception markers while still stripping whole-segment groups/slots", () => {
-      const intercepted = () => "intercepted";
-      const plain = () => "plain";
-      (globalThis as Record<string, unknown>)._ENTRIES = {
-        "middleware_app/feed/@modal/(..)photo/[id]/page": { default: intercepted },
-        "middleware_app/feed/[id]/page": { default: plain },
-      };
-      // The interception marker survives, so its own route id resolves...
-      expect(resolveRouteHandlerExport({}, "/feed/(..)photo/[id]")).toBe(intercepted);
-      // ...and it does not shadow the real sibling route.
-      expect(resolveRouteHandlerExport({}, "/feed/[id]")).toBe(plain);
-    });
-
-    it("keeps a leading-segment interception marker like (..)(..)b", () => {
-      const fn = () => "double-up";
-      const other = () => "other";
-      (globalThis as Record<string, unknown>)._ENTRIES = {
-        "middleware_app/(..)(..)b/page": { default: fn },
-        "middleware_app/(group)/c/page": { default: other },
-      };
-      expect(resolveRouteHandlerExport({}, "/(..)(..)b")).toBe(fn);
-      // A whole-segment route group is still invisible in the URL.
-      expect(resolveRouteHandlerExport({}, "/c")).toBe(other);
-    });
-
-    it("throws on genuine ambiguity: several entries and none match the route", () => {
-      const other = () => "other";
-      (globalThis as Record<string, unknown>)._ENTRIES = {
-        "middleware_app/api/edge-a/route": { default: other },
-        "middleware_app/api/edge-b/route": { default: other },
-      };
-      expect(() => resolveRouteHandlerExport({}, "/api/unrelated")).toThrow(/handler/i);
-    });
-
-    it("falls back to a lone registered entry when the key doesn't match the route", () => {
-      // A single entry is unambiguous even if the key format is unexpected —
-      // preserve the pre-keying behavior for one-edge-route pools.
-      const only = () => "only";
-      (globalThis as Record<string, unknown>)._ENTRIES = {
-        some_unexpected_key_format: { default: only },
-      };
-      expect(resolveRouteHandlerExport({}, "/api/edge")).toBe(only);
-    });
-
-    it("still prefers the module's own exports over _ENTRIES", () => {
-      const own = () => "own";
-      const other = () => "other";
-      (globalThis as Record<string, unknown>)._ENTRIES = {
-        "middleware_edge/route-a": { default: other },
-        "middleware_edge/route-b": { default: other },
-      };
-      expect(resolveRouteHandlerExport({ handler: own })).toBe(own);
-    });
+  it("_ENTRIES fallback: throws on genuine ambiguity when multiple entries exist and none matches", () => {
+    (globalThis as Record<string, unknown>)._ENTRIES = {
+      "middleware_app/api/edge-a/route": { default: () => "a" },
+      "middleware_app/api/edge-b/route": { default: () => "b" },
+    };
+    expect(() => resolveRouteHandlerExport({})).toThrow(/handler/i);
+    expect(() => resolveRouteHandlerExport({}, "/api/unrelated")).toThrow(/handler/i);
   });
 });
 
 describe("createHandlerLoader", () => {
-  it("imports one module for its HTTP and WebSocket entrypoints", async () => {
+  afterEach(() => {
+    delete (globalThis as Record<string, unknown>)._ENTRIES;
+  });
+
+  it("caches and shares one module load across HTTP, WebSocket, and aliased outputs, rejects unknown IDs, and evicts rejected loads", async () => {
+    class FakeResponseCache {
+      async handleRevalidate() {
+        return null;
+      }
+    }
     const handler = () => {};
     const upgradeHandler = () => {};
-    const loadModule = vi.fn().mockResolvedValue({ handler, upgradeHandler });
-    const manifest = {
-      buildId: "test123",
-      poolName: "routes",
-      outputs: {
-        "/socket": {
-          id: "/socket",
-          filePath: "handlers/socket.js",
-          pathname: "/socket",
-          type: "APP_ROUTE",
-          runtime: "nodejs",
-        },
-      },
-    } as any;
-    const loader = createHandlerLoader(manifest, loadModule);
+    const routeModule = { getResponseCache: () => undefined };
+    const loadModule = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("transient import failure"))
+      .mockResolvedValue({ handler, upgradeHandler, routeModule });
 
-    expect(await loader.load("/socket")).toBe(handler);
-    expect(await loader.loadUpgrade("/socket")).toBe(upgradeHandler);
-    expect(loadModule).toHaveBeenCalledOnce();
-  });
-
-  it("exposes the route module's response-cache owner from the shared module load", async () => {
-    // Next 16.5 keys every response entry by getRouteCacheKey(pathname, routeModule.cacheOwner);
-    // the dispatcher needs the same owner to read what the entrypoint stored.
-    const owner = { kind: "APP_PAGE", sourceRoute: "/(shop)/posts/[id]/page" };
-    const loadModule = vi.fn().mockResolvedValue({
-      handler: () => {},
-      routeModule: { cacheOwner: owner },
-    });
-    const manifest = {
-      buildId: "test123",
-      poolName: "ssr",
-      outputs: {
-        "/posts/[id]": {
-          id: "/posts/[id]",
-          filePath: "handlers/post.js",
-          pathname: "/posts/[id]",
-          type: "APP_PAGE",
-          runtime: "nodejs",
-        },
-      },
-    } as any;
-    const loader = createHandlerLoader(manifest, loadModule);
-
-    expect(await loader.cacheOwner("/posts/[id]")).toBe(owner);
-    await loader.load("/posts/[id]");
-    expect(loadModule).toHaveBeenCalledOnce();
-    expect(await loader.cacheOwner("/unknown")).toBeUndefined();
-  });
-
-  it("uses the build-time cache owner without importing the page module", async () => {
-    // Review M3: seed and segment serves only need a storage key. Importing a heavy page module
-    // to learn its owner put a cold module load on what used to be a file read.
-    const owner = { kind: "APP_PAGE", sourceRoute: "/(shop)/posts/[id]/page" };
-    const loadModule = vi.fn().mockResolvedValue({ handler: () => {} });
     const loader = createHandlerLoader(
       {
         buildId: "test123",
         poolName: "ssr",
         outputs: {
-          "/posts/[id]": {
-            id: "/posts/[id]",
-            filePath: "handlers/post.js",
-            pathname: "/posts/[id]",
+          page: { id: "page", filePath: "shared.js", pathname: "/page", type: "APP_PAGE" },
+          rsc: { id: "rsc", filePath: "shared.js", pathname: "/page.rsc", type: "APP_PAGE" },
+        },
+      } as any,
+      loadModule,
+      { responseCacheCtor: FakeResponseCache as any },
+    );
+
+    await expect(loader.load("unknown")).rejects.toThrow(/unknown/i);
+    // Transient failure is evicted so retry succeeds and is subsequently shared across IDs.
+    await expect(loader.load("page")).rejects.toThrow(/transient/i);
+    expect(await loader.load("page")).toBe(handler);
+    expect(await loader.load("page")).toBe(handler);
+    expect(await loader.load("rsc")).toBe(handler);
+    expect(await loader.loadUpgrade("page")).toBe(upgradeHandler);
+    expect(loadModule).toHaveBeenCalledTimes(2);
+  });
+
+  it("exposes cacheOwner from build metadata without importing, falls back to module cacheOwner, and skips ResponseCache without the seam", async () => {
+    const owner = { kind: "APP_PAGE", sourceRoute: "/(shop)/posts/[id]/page" };
+    const responseCacheCtor = vi.fn(() => {
+      throw new Error("private ResponseCache should not be required");
+    });
+    const loadModule = vi
+      .fn()
+      .mockImplementation(async (fp: string) =>
+        fp === "dynamic.js"
+          ? { handler: () => "dyn", routeModule: { cacheOwner: owner } }
+          : { handler: () => "ok" },
+      );
+
+    const loader = createHandlerLoader(
+      {
+        buildId: "test123",
+        poolName: "ssr",
+        outputs: {
+          "/static-meta": {
+            id: "/static-meta",
+            filePath: "static.js",
+            pathname: "/static-meta",
             type: "APP_PAGE",
             runtime: "nodejs",
             cacheOwner: owner,
           },
-        },
-      } as any,
-      loadModule,
-    );
-
-    expect(await loader.cacheOwner("/posts/[id]")).toEqual(owner);
-    expect(loadModule).not.toHaveBeenCalled();
-  });
-
-  it("loads and caches handler modules", async () => {
-    const mockHandler = () => {};
-    const loadModule = vi.fn().mockResolvedValue({ handler: mockHandler });
-
-    const manifest = {
-      buildId: "test123",
-      poolName: "ssr",
-      outputs: {
-        "/": {
-          id: "/app/page",
-          filePath: "/app/.next/server/app/page.js",
-          pathname: "/",
-          type: "APP_PAGE",
-        },
-      },
-    } as any;
-
-    const loader = createHandlerLoader(manifest, loadModule);
-
-    const handler1 = await loader.load("/");
-    expect(handler1).toBe(mockHandler);
-    expect(loadModule).toHaveBeenCalledTimes(1);
-
-    // Second call uses cache
-    const handler2 = await loader.load("/");
-    expect(handler2).toBe(mockHandler);
-    expect(loadModule).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not load private ResponseCache code for a module without the route-module seam", async () => {
-    const responseCacheCtor = vi.fn(() => {
-      throw new Error("private ResponseCache should not be required");
-    });
-    const loader = createHandlerLoader(
-      {
-        buildId: "test123",
-        poolName: "routes",
-        outputs: {
-          route: {
-            id: "route",
+          "/dynamic-meta": {
+            id: "/dynamic-meta",
+            filePath: "dynamic.js",
+            pathname: "/dynamic-meta",
+            type: "APP_PAGE",
+            runtime: "nodejs",
+          },
+          "/route": {
+            id: "/route",
             filePath: "route.js",
             pathname: "/route",
             type: "APP_ROUTE",
           },
         },
       } as any,
-      vi.fn().mockResolvedValue({ handler: () => "ok" }),
+      loadModule,
       { responseCacheCtor: responseCacheCtor as any },
     );
 
-    expect((await loader.load("route"))()).toBe("ok");
+    // Build-time cacheOwner avoids importing the page module.
+    expect(await loader.cacheOwner("/static-meta")).toEqual(owner);
+    expect(loadModule).not.toHaveBeenCalled();
+
+    // Without build-time cacheOwner, falls back to shared module load.
+    expect(await loader.cacheOwner("/dynamic-meta")).toBe(owner);
+    await loader.load("/dynamic-meta");
+    expect(loadModule).toHaveBeenCalledTimes(1);
+    expect(await loader.cacheOwner("/unknown")).toBeUndefined();
+
+    // Modules without getResponseCache never touch private ResponseCache.
+    expect((await loader.load("/route"))()).toBe("ok");
     expect(responseCacheCtor).not.toHaveBeenCalled();
   });
 
-  it("un-latches ResponseCache: per-request minimalMode, one instance per mode", async () => {
-    // route-module.ts:1101 lazily constructs `new ResponseCache(minimalMode)` ONCE per
-    // route-module instance — latching the FIRST request's mode for the process lifetime
-    // (our loader caches the module). response-cache/index.ts:493 skips the incremental
-    // write under latched-minimal, so a cold pod whose first hit was a MINIMAL document
-    // render never persisted a background revalidation again: resume-data-cache served
-    // stale >12s on fresh pods while byte-identical sequences passed on warmed ones
-    // (codex-traced, 2026-08-04). The loader now wraps getResponseCache to pick a
-    // per-MODE instance from the live request's meta.
+  it("un-latches ResponseCache per minimalMode (preserving per-mode batching) and refuses incompatible runtimes", async () => {
     const ctorCalls: boolean[] = [];
     class FakeResponseCache {
       constructor(minimal: boolean) {
         ctorCalls.push(minimal);
       }
-
       async handleRevalidate() {
         return null;
       }
@@ -343,17 +209,17 @@ describe("createHandlerLoader", () => {
         throw new Error("original latch should have been replaced");
       },
     };
-    const loadModule = vi.fn().mockResolvedValue({ handler: () => {}, routeModule });
     const manifest = {
       buildId: "test123",
       poolName: "ssr",
-      outputs: {
-        "/": { id: "/app/page", filePath: "x.js", pathname: "/", type: "APP_PAGE" },
-      },
+      outputs: { "/": { id: "/app/page", filePath: "x.js", pathname: "/", type: "APP_PAGE" } },
     } as any;
-    const loader = createHandlerLoader(manifest, loadModule, {
-      responseCacheCtor: FakeResponseCache as any,
-    });
+
+    const loader = createHandlerLoader(
+      manifest,
+      vi.fn().mockResolvedValue({ handler: () => {}, routeModule }),
+      { responseCacheCtor: FakeResponseCache as any },
+    );
     await loader.load("/");
 
     const META = Symbol.for("NextInternalRequestMeta");
@@ -361,13 +227,23 @@ describe("createHandlerLoader", () => {
     const reqNonMin = { [META]: { minimalMode: false } };
     const a = routeModule.getResponseCache(reqMin as any);
     const b = routeModule.getResponseCache(reqNonMin as any);
-    const a2 = routeModule.getResponseCache(reqMin as any);
     expect(a).not.toBe(b);
-    expect(a2).toBe(a); // batcher dedupe preserved within a mode
+    expect(routeModule.getResponseCache(reqMin as any)).toBe(a);
     expect(ctorCalls).toEqual([true, false]);
+
+    // Incompatible ResponseCache without handleRevalidate must fail loudly.
+    class IncompatibleResponseCache {}
+    const badModule = { getResponseCache: () => undefined };
+    const badLoader = createHandlerLoader(
+      manifest,
+      vi.fn().mockResolvedValue({ handler: () => {}, routeModule: badModule }),
+      { responseCacheCtor: IncompatibleResponseCache as any },
+    );
+    await badLoader.load("/");
+    expect(() => badModule.getResponseCache({} as any)).toThrow(/unsupported.*handleRevalidate/i);
   });
 
-  it("forces stale non-minimal PPR regeneration to ignore the old page's RDC", async () => {
+  it("forces stale non-minimal PPR RSC regeneration to ignore the old page's RDC", async () => {
     class FakeResponseCache {
       async handleRevalidate(
         _key: string,
@@ -385,12 +261,7 @@ describe("createHandlerLoader", () => {
         buildId: "test123",
         poolName: "ssr",
         outputs: {
-          "/page": {
-            id: "/app/page",
-            filePath: "x.js",
-            pathname: "/page",
-            type: "APP_PAGE",
-          },
+          "/page": { id: "/app/page", filePath: "x.js", pathname: "/page", type: "APP_PAGE" },
         },
       } as any,
       vi.fn().mockResolvedValue({ handler: () => {}, routeModule }),
@@ -398,9 +269,8 @@ describe("createHandlerLoader", () => {
     );
     await loader.load("/page");
 
-    const META = Symbol.for("NextInternalRequestMeta");
     const responseCache = routeModule.getResponseCache({
-      [META]: { minimalMode: false },
+      [Symbol.for("NextInternalRequestMeta")]: { minimalMode: false },
     } as any) as any;
     const generator = vi.fn((context) => ({
       cacheControl: { revalidate: 900 },
@@ -443,52 +313,6 @@ describe("createHandlerLoader", () => {
     expect(generator).toHaveBeenCalledWith(expect.objectContaining({ forceStaticRender: false }));
   });
 
-  it("refuses a ResponseCache runtime without the required revalidation seam", async () => {
-    class IncompatibleResponseCache {}
-    const routeModule = { getResponseCache: () => undefined };
-    const loader = createHandlerLoader(
-      {
-        buildId: "test123",
-        poolName: "ssr",
-        outputs: {
-          "/page": { id: "/app/page", filePath: "x.js", pathname: "/page", type: "APP_PAGE" },
-        },
-      } as any,
-      vi.fn().mockResolvedValue({ handler: () => {}, routeModule }),
-      { responseCacheCtor: IncompatibleResponseCache as any },
-    );
-    await loader.load("/page");
-
-    expect(() => routeModule.getResponseCache({})).toThrow(/unsupported.*handleRevalidate/i);
-  });
-
-  it("imports and patches one route module shared by multiple output IDs once", async () => {
-    class FakeResponseCache {
-      async handleRevalidate() {
-        return null;
-      }
-    }
-    const routeModule = { getResponseCache: () => undefined };
-    const handler = () => undefined;
-    const loadModule = vi.fn().mockResolvedValue({ handler, routeModule });
-    const loader = createHandlerLoader(
-      {
-        buildId: "test123",
-        poolName: "ssr",
-        outputs: {
-          page: { id: "page", filePath: "shared.js", pathname: "/page", type: "APP_PAGE" },
-          rsc: { id: "rsc", filePath: "shared.js", pathname: "/page.rsc", type: "APP_PAGE" },
-        },
-      } as any,
-      loadModule,
-      { responseCacheCtor: FakeResponseCache as any },
-    );
-
-    expect(await loader.load("page")).toBe(handler);
-    expect(await loader.load("rsc")).toBe(handler);
-    expect(loadModule).toHaveBeenCalledOnce();
-  });
-
   it("persists normal and prefetch PPR misses through Next's real minimal ResponseCache", async () => {
     const routeModule = {
       cacheOwner: { kind: "APP_PAGE", sourceRoute: "/page" },
@@ -501,40 +325,29 @@ describe("createHandlerLoader", () => {
         buildId: "test123",
         poolName: "ssr",
         outputs: {
-          "/page": {
-            id: "/app/page",
-            filePath: "x.js",
-            pathname: "/page",
-            type: "APP_PAGE",
-          },
+          "/page": { id: "/app/page", filePath: "x.js", pathname: "/page", type: "APP_PAGE" },
         },
       } as any,
       vi.fn().mockResolvedValue({ handler: () => {}, routeModule }),
     );
     await loader.load("/page");
 
-    const META = Symbol.for("NextInternalRequestMeta");
     const responseCache = routeModule.getResponseCache({
-      [META]: { minimalMode: true },
+      [Symbol.for("NextInternalRequestMeta")]: { minimalMode: true },
     } as any) as any;
     const set = vi.fn().mockResolvedValue(undefined);
     const incrementalCache = { get: vi.fn(), set };
-    const generated = (pathname: string) => {
-      return {
-        cacheControl: { revalidate: 900, expire: 31_536_000 },
-        value: {
-          kind: "APP_PAGE",
-          html: {
-            toUnchunkedString: vi.fn().mockResolvedValue(`<html>${pathname}</html>`),
-          },
-          postponed: "fresh-token",
-        },
-      };
-    };
     const get = (pathname: string, isPrefetch = false) =>
       responseCache.get(
         pathname,
-        vi.fn().mockImplementation(async () => generated(pathname)),
+        vi.fn().mockImplementation(async () => ({
+          cacheControl: { revalidate: 900, expire: 31_536_000 },
+          value: {
+            kind: "APP_PAGE",
+            html: { toUnchunkedString: vi.fn().mockResolvedValue(`<html>${pathname}</html>`) },
+            postponed: "fresh-token",
+          },
+        })),
         {
           routeKind: "APP_PAGE",
           incrementalCache,
@@ -546,17 +359,12 @@ describe("createHandlerLoader", () => {
       );
 
     await Promise.all([get("/page"), get("/page")]);
-    // In Next 16.3 a prefetch miss bypasses revalidate() and calls handleRevalidate()
-    // directly. This is the path the old fake proof could not exercise.
     await get("/prefetch", true);
 
     expect(set).toHaveBeenCalledTimes(2);
     expect(set).toHaveBeenCalledWith(
       "/page",
-      expect.objectContaining({
-        kind: "APP_PAGE",
-        html: "<html>/page</html>",
-      }),
+      expect.objectContaining({ kind: "APP_PAGE", html: "<html>/page</html>" }),
       {
         cacheControl: { revalidate: 900, expire: 31_536_000 },
         route: routeModule.cacheOwner,
@@ -581,26 +389,23 @@ describe("createHandlerLoader", () => {
     );
   });
 
-  it("throws for unknown output ID", async () => {
-    const manifest = { buildId: "test123", poolName: "ssr", outputs: {} } as any;
-    const loader = createHandlerLoader(manifest, vi.fn());
-    await expect(loader.load("unknown")).rejects.toThrow(/unknown/i);
-  });
-
-  it("loads BOTH edge routes of a pool via the keyed _ENTRIES fallback", async () => {
-    // Regression: _ENTRIES is process-global, so after the first edge module loaded,
-    // the second edge route's resolution saw two entries and threw — 500ing that
-    // route for the life of the pod.
+  it("loads multiple edge routes via keyed _ENTRIES and never imports Go route executables", async () => {
     const fnA = () => "a";
     const fnB = () => "b";
     (globalThis as Record<string, unknown>)._ENTRIES = {
       "middleware_app/api/edge-a/route": { default: fnA },
       "middleware_app/api/edge-b/route": { default: fnB },
     };
-    try {
-      const manifest = {
-        buildId: "test123",
-        poolName: "edge",
+    const loadModule = vi
+      .fn()
+      .mockImplementation(async (fp: string) =>
+        fp.includes("node") ? { handler: () => "node" } : {},
+      );
+    const loader = createHandlerLoader(
+      {
+        buildId: "b1",
+        poolName: "mixed",
+        goRoutesExecutable: ".next/server/go-routes-abc",
         outputs: {
           "/api/edge-a": {
             id: "/api/edge-a",
@@ -616,90 +421,37 @@ describe("createHandlerLoader", () => {
             type: "APP_ROUTE",
             runtime: "edge",
           },
+          "/api/go": {
+            id: "/api/go",
+            filePath: ".next/server/go-routes-abc",
+            pathname: "/api/go",
+            type: "APP_ROUTE",
+            runtime: "go",
+          },
+          "/api/node": {
+            id: "/api/node",
+            filePath: "server/app/api/node/route.js",
+            pathname: "/api/node",
+            type: "APP_ROUTE",
+            runtime: "nodejs",
+          },
         },
-      } as any;
-      // Edge modules register into _ENTRIES as an import side effect and export
-      // nothing usable themselves.
-      const loadModule = vi.fn().mockResolvedValue({});
-      const loader = createHandlerLoader(manifest, loadModule);
+      } as any,
+      loadModule,
+    );
 
-      expect(await loader.load("/api/edge-a")).toBe(fnA);
-      expect(await loader.load("/api/edge-b")).toBe(fnB);
-    } finally {
-      delete (globalThis as Record<string, unknown>)._ENTRIES;
-    }
-  });
+    expect(await loader.load("/api/edge-a")).toBe(fnA);
+    expect(await loader.load("/api/edge-b")).toBe(fnB);
 
-  it("evicts a rejected load so a later request can retry", async () => {
-    const manifest = {
-      buildId: "test123",
-      poolName: "ssr",
-      outputs: {
-        "/": {
-          id: "/app/page",
-          filePath: "/app/.next/server/app/page.js",
-          pathname: "/",
-          type: "APP_PAGE",
-        },
-      },
-    } as any;
-
-    const mockHandler = () => {};
-    const loadModule = vi
-      .fn()
-      .mockRejectedValueOnce(new Error("transient import failure"))
-      .mockResolvedValueOnce({ handler: mockHandler });
-
-    const loader = createHandlerLoader(manifest, loadModule);
-
-    await expect(loader.load("/")).rejects.toThrow(/transient/i);
-    // The failure must not be cached — the retry should call loadModule again and succeed.
-    const handler = await loader.load("/");
-    expect(handler).toBe(mockHandler);
-    expect(loadModule).toHaveBeenCalledTimes(2);
-  });
-});
-
-describe("createHandlerLoader with Go route outputs", () => {
-  const manifest = {
-    buildId: "b1",
-    poolName: "api",
-    goRoutesExecutable: ".next/server/go-routes-abc",
-    outputs: {
-      "/api/go": {
-        id: "/api/go",
-        filePath: ".next/server/go-routes-abc",
-        pathname: "/api/go",
-        type: "APP_ROUTE",
-        runtime: "go",
-      },
-      "/api/node": {
-        id: "/api/node",
-        filePath: "server/app/api/node/route.js",
-        pathname: "/api/node",
-        type: "APP_ROUTE",
-        runtime: "nodejs",
-      },
-    },
-  };
-
-  it("never imports the Go executable, through any entrypoint", async () => {
-    const loadModule = vi.fn().mockResolvedValue({ handler: () => {} });
-    const loader = createHandlerLoader(manifest, loadModule);
-
+    loadModule.mockClear();
     await expect(loader.load("/api/go")).rejects.toThrow(/is a Go route/);
     await expect(loader.loadUpgrade("/api/go")).resolves.toBeUndefined();
     await expect(loader.cacheOwner("/api/go")).resolves.toBeUndefined();
     expect(loadModule).not.toHaveBeenCalled();
-
-    // Still a known output: dispatch finds it and routes it to the Go process.
     expect(loader.has("/api/go")).toBe(true);
-    expect(loader.get("/api/go")?.runtime).toBe("go");
     expect(isGoOutput(loader.get("/api/go"))).toBe(true);
     expect(isGoOutput(loader.get("/api/node"))).toBe(false);
-
     await loader.load("/api/node");
-    expect(loadModule).toHaveBeenCalledTimes(1);
     expect(loadModule).toHaveBeenCalledWith("server/app/api/node/route.js");
   });
 });

@@ -314,7 +314,8 @@ describe("CEL public-file handling (N40, post-exclusion-removal)", () => {
 });
 
 describe("pool build context staging", () => {
-  it("carries Next case-sensitive routing policy into the staged manifest", async () => {
+  it("carries Next's case-sensitive routing policy and logging opt-out into the staged routing manifest", async () => {
+    // carries Next case-sensitive routing policy into the staged manifest
     seedProject();
     await build({
       config: { experimental: { caseSensitiveRoutes: true } },
@@ -326,9 +327,7 @@ describe("pool build context staging", () => {
     const manifest = JSON.parse(outputFile("routing-manifest.json"));
     expect(manifest.routeGraph.caseSensitive).toBe(true);
     expect(manifest.routeGraph.afterFiles[0].sourceRegex).toBe("^/exact$");
-  });
-
-  it("carries the top-level Next logging opt-out into the staged routing manifest", async () => {
+    // carries the top-level Next logging opt-out into the staged routing manifest
     seedProject();
     await build({ config: { logging: false } });
     expect(JSON.parse(outputFile("routing-manifest.json")).requestLogging).toBe(false);
@@ -1261,14 +1260,11 @@ describe("pool build context staging", () => {
       seedProject();
       rmSync(path.join(bundleDir, name));
       await expect(build()).rejects.toThrow(
-        new RegExp(`Missing adapter runtime bundle.*${name.replace(".", "\\.")}`, "s"),
+        new RegExp(
+          `Missing adapter runtime bundle.*${name.replace(".", "\\.")}.*npm run build`,
+          "s",
+        ),
       );
-    });
-
-    it("names `npm run build` in the message", async () => {
-      seedProject();
-      rmSync(path.join(bundleDir, "pool-server.cjs"));
-      await expect(build()).rejects.toThrow(/npm run build/);
     });
   });
 

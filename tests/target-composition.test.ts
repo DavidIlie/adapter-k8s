@@ -74,6 +74,51 @@ function context(overrides: Partial<TargetBuildContext> = {}): TargetBuildContex
   };
 }
 
+type Compiled = ReturnType<typeof compileTarget>;
+/** Compile a plain-Kubernetes target around `exposure` (and optionally `routing`). */
+function compileK8s(
+  exposure: Parameters<typeof defineTarget>[0]["exposure"],
+  routing?: Parameters<typeof defineTarget>[0]["routing"],
+  ctx: TargetBuildContext = context(),
+): Compiled {
+  return compileTarget(
+    defineTarget({ cluster: kubernetesCluster(), exposure, ...(routing ? { routing } : {}) }),
+    ctx,
+  );
+}
+const objectOfKind = (compiled: Compiled, kind: string) =>
+  compiled.plan.operations.resources.objects.find((object) => object.kind === kind);
+
+/** A hand-written exposure attaching to an existing Gateway, as a fleet-managed edge would. */
+const customGatewayExposure = (name: string, gatewayNamespace: string, routeNamespace: string) =>
+  defineExposureComponent({
+    name,
+    hosts,
+    build: () => ({
+      ingressSources: envoySources,
+      capabilities: [
+        {
+          kind: "gateway-api",
+          className: "eg",
+          gateway: {
+            apiVersion: "gateway.networking.k8s.io/v1",
+            resource: "gateways",
+            name: "shared-edge",
+            namespace: gatewayNamespace,
+          },
+          applicationRoutes: [
+            {
+              apiVersion: "gateway.networking.k8s.io/v1",
+              resource: "httproutes",
+              name: "custom-app-route",
+              namespace: routeNamespace,
+            },
+          ],
+        },
+      ],
+    }),
+  });
+
 function nginxTelemetrySource(
   id = "provider.nginx-ingress",
   metricName = "nginx_ingress_controller_requests",
@@ -110,84 +155,78 @@ function nginxTelemetrySource(
 }
 
 describe("Kubernetes target composition", () => {
-  describe.each(["owned", "shared"] as const)("%s Gateway request timeouts", (kind) => {
-    function exposure(requestTimeout?: string) {
+  // One validator (validateRequestTimeout) serves both the owned-Gateway and the shared-Gateway
+  // exposure, so the duration grammar is exercised once and each exposure only proves it is
+  // wired through that validator and emits the result.
+  describe("Gateway request timeouts", () => {
+    type Kind = "owned" | "shared";
+    function exposure(kind: Kind, requestTimeout?: string) {
       const options = { className: "eg", hosts, ingressSources: envoySources, requestTimeout };
       return kind === "owned"
         ? gatewayApiExposure(options)
         : httpRouteExposure({ ...options, parentRefs: [{ name: "shared", namespace: "network" }] });
     }
-
-    function compile(requestTimeout?: string, native = false) {
-      return compileTarget(
-        defineTarget({
-          cluster: kubernetesCluster(),
-          exposure: exposure(requestTimeout),
-          routing: native ? envoyNativeRouting({ escapedSlashes: "external" }) : portableRouting(),
-        }),
-        context(),
+    const compile = (kind: Kind, requestTimeout?: string, native = false) =>
+      compileK8s(
+        exposure(kind, requestTimeout),
+        native ? envoyNativeRouting({ escapedSlashes: "external" }) : portableRouting(),
       );
-    }
+    const routeRules = (compiled: Compiled) =>
+      (objectOfKind(compiled, "HTTPRoute")!.body.spec as { rules: Record<string, unknown>[] })
+        .rules;
 
-    it.each([false, true])("preserves routing and backends with native=%s", (native) => {
-      const baseline = compile(undefined, native);
-      const streaming = compile("0s", native);
-      const route = (compiled: ReturnType<typeof compile>) =>
-        compiled.plan.operations.resources.objects.find((object) => object.kind === "HTTPRoute")!;
-      const before = route(baseline).body.spec as { rules: Record<string, unknown>[] };
-      const after = route(streaming).body.spec as { rules: Record<string, unknown>[] };
-      expect(before.rules[0]).not.toHaveProperty("timeouts");
-      expect(after.rules).toEqual(
-        before.rules.map((rule) => ({ ...rule, timeouts: { request: "0s" } })),
-      );
-      expect(streaming.plan.operations.routing).toEqual(baseline.plan.operations.routing);
-      expect(streaming.plan.target.fingerprint).not.toBe(baseline.plan.target.fingerprint);
-    });
-
-    it.each(["1ms", "30s", "1h30m", "1h2m3s4ms", "99999h", "0ms"])(
+    // Every unit, the 5-digit maximum, and the 4-group maximum.
+    it.each(["1ms", "1h30m", "1h2m3s4ms", "99999h"])(
       "accepts Gateway API duration %s",
       (duration) => {
-        const compiled = compile(duration);
-        expect(compiled.plan.operations.resources.objects).toContainEqual(
-          expect.objectContaining({
-            kind: "HTTPRoute",
-            body: expect.objectContaining({
-              spec: expect.objectContaining({
-                rules: [expect.objectContaining({ timeouts: { request: duration } })],
-              }),
-            }),
-          }),
+        expect(routeRules(compile("owned", duration))).toEqual([
+          expect.objectContaining({ timeouts: { request: duration } }),
+        ]);
+      },
+    );
+
+    // Empty, fractional, unknown unit, 6 digits, 5 groups, each anchor, and a non-string.
+    it.each(["", "0.5s", "1d", "100000s", "1s1s1s1s1s", "1s\n", " 1s", 0])(
+      "rejects invalid request timeout %j before emission",
+      (duration) => {
+        expect(() => exposure("owned", duration as string)).toThrow(
+          /requestTimeout.*Gateway API duration/,
         );
       },
     );
 
-    it("captures the validated timeout before the caller can mutate its options", () => {
-      const options = {
-        className: "eg",
-        hosts,
-        ingressSources: envoySources,
-        requestTimeout: "0s",
-      };
-      const sharedOptions = { ...options, parentRefs: [{ name: "shared", namespace: "network" }] };
-      const component =
-        kind === "owned" ? gatewayApiExposure(options) : httpRouteExposure(sharedOptions);
-      options.requestTimeout = sharedOptions.requestTimeout = "invalid";
-      const compiled = compileTarget(
-        defineTarget({ cluster: kubernetesCluster(), exposure: component }),
-        context(),
-      );
-      const route = compiled.plan.operations.resources.objects.find(
-        (object) => object.kind === "HTTPRoute",
-      )!;
-      expect(route.body.spec).toMatchObject({ rules: [{ timeouts: { request: "0s" } }] });
-    });
+    describe.each(["owned", "shared"] as const)("on a %s Gateway", (kind) => {
+      it("validates the timeout and adds it to every rule without changing routing or backends", () => {
+        expect(() => exposure(kind, "1d")).toThrow(/requestTimeout.*Gateway API duration/);
+        for (const native of [false, true]) {
+          const baseline = compile(kind, undefined, native);
+          const streaming = compile(kind, "0s", native);
+          expect(routeRules(baseline)[0]).not.toHaveProperty("timeouts");
+          expect(routeRules(streaming)).toEqual(
+            routeRules(baseline).map((rule) => ({ ...rule, timeouts: { request: "0s" } })),
+          );
+          expect(streaming.plan.operations.routing).toEqual(baseline.plan.operations.routing);
+          expect(streaming.plan.target.fingerprint).not.toBe(baseline.plan.target.fingerprint);
+        }
+      });
 
-    it.each(["", "-1s", "0.5s", "1d", "1us", "100000s", "1s1s1s1s1s", "1s\n", " 1s", 0, null])(
-      "rejects invalid request timeout %j before emission",
-      (duration) => {
-        expect(() => exposure(duration as string)).toThrow(/requestTimeout.*Gateway API duration/);
-      },
-    );
+      it("captures the validated timeout before the caller can mutate its options", () => {
+        const options = {
+          className: "eg",
+          hosts,
+          ingressSources: envoySources,
+          requestTimeout: "0s",
+        };
+        const sharedOptions = {
+          ...options,
+          parentRefs: [{ name: "shared", namespace: "network" }],
+        };
+        const component =
+          kind === "owned" ? gatewayApiExposure(options) : httpRouteExposure(sharedOptions);
+        options.requestTimeout = sharedOptions.requestTimeout = "invalid";
+        expect(routeRules(compileK8s(component))).toMatchObject([{ timeouts: { request: "0s" } }]);
+      });
+    });
   });
 
   it("rejects invalid GCP routing registration resource names at build time", () => {
@@ -289,11 +328,9 @@ describe("Kubernetes target composition", () => {
   });
 
   it("records an explicit portable origin pool independently of declaration order", () => {
-    const compiled = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure: manualExposure({ hosts }),
-      }),
+    const compiled = compileK8s(
+      manualExposure({ hosts }),
+      undefined,
       context({ defaultPool: "api" }),
     );
     expect(compiled.defaultPool).toBe("api");
@@ -301,41 +338,21 @@ describe("Kubernetes target composition", () => {
       dataplane: { kind: "portable-http-origin", targetPool: "api" },
     });
     expect(compiled.plan.target.fingerprint).not.toBe(
-      compileTarget(
-        defineTarget({
-          cluster: kubernetesCluster(),
-          exposure: manualExposure({ hosts }),
-        }),
-        context({ defaultPool: "default" }),
-      ).plan.target.fingerprint,
+      compileK8s(manualExposure({ hosts }), undefined, context({ defaultPool: "default" })).plan
+        .target.fingerprint,
     );
   });
 
   it("changes target identity when exposure or routing composition changes", () => {
-    const manual = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure: manualExposure({ hosts }),
-      }),
-      context(),
-    );
-    const gateway = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure: gatewayApiExposure({ className: "eg", hosts }),
-        routing: envoyNativeRouting({ escapedSlashes: "external" }),
-      }),
-      context(),
+    const manual = compileK8s(manualExposure({ hosts }));
+    const gateway = compileK8s(
+      gatewayApiExposure({ className: "eg", hosts }),
+      envoyNativeRouting({ escapedSlashes: "external" }),
     );
     expect(gateway.plan.target.fingerprint).not.toBe(manual.plan.target.fingerprint);
     expect(
-      compileTarget(
-        defineTarget({
-          cluster: kubernetesCluster(),
-          exposure: manualExposure({ hosts }),
-        }),
-        context({ buildId: "another-build" }),
-      ).plan.target.fingerprint,
+      compileK8s(manualExposure({ hosts }), undefined, context({ buildId: "another-build" })).plan
+        .target.fingerprint,
     ).toBe(manual.plan.target.fingerprint);
   });
 
@@ -346,13 +363,12 @@ describe("Kubernetes target composition", () => {
         placement === "dedicated"
           ? gatewayApiExposure({ className: "eg", hosts })
           : httpRouteExposure({ className: "eg", hosts, parentRefs: [{ name: "shared" }] });
-      const compiled = compileTarget(
-        defineTarget({ cluster: kubernetesCluster(), exposure, routing: envoyNativeRouting() }),
+      const compiled = compileK8s(
+        exposure,
+        envoyNativeRouting(),
         context({ pools: ["web", "heavy", "api"], defaultPool: "web" }),
       );
-      const route = compiled.plan.operations.resources.objects.find(
-        (object) => object.kind === "HTTPRoute",
-      );
+      const route = objectOfKind(compiled, "HTTPRoute");
       expect((route?.body.spec as any)?.rules).toEqual([
         {
           matches: [
@@ -377,9 +393,7 @@ describe("Kubernetes target composition", () => {
           backendRefs: [{ name: "test-app-origin", port: 3000 }],
         },
       ]);
-      const policy = compiled.plan.operations.resources.objects.find(
-        (object) => object.kind === "EnvoyExtensionPolicy",
-      );
+      const policy = objectOfKind(compiled, "EnvoyExtensionPolicy");
       expect((policy?.body.spec as any)?.targetRefs).toEqual([
         { group: "gateway.networking.k8s.io", kind: "HTTPRoute", name: route?.metadata.name },
       ]);
@@ -387,16 +401,8 @@ describe("Kubernetes target composition", () => {
   );
 
   it("emits typed Gateway API objects targeting the origin Service", () => {
-    const compiled = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure: gatewayApiExposure({ className: "example", hosts }),
-      }),
-      context(),
-    );
-    const route = compiled.plan.operations.resources.objects.find(
-      (object) => object.kind === "HTTPRoute",
-    );
+    const compiled = compileK8s(gatewayApiExposure({ className: "example", hosts }));
+    const route = objectOfKind(compiled, "HTTPRoute");
     expect(route?.apiVersion).toBe("gateway.networking.k8s.io/v1");
     expect(route?.resource).toBe("httproutes");
     expect(JSON.stringify(route?.body)).toContain('"name":"test-app-origin"');
@@ -462,26 +468,13 @@ describe("Kubernetes target composition", () => {
         poolHeaderRouting: true as const,
       }),
     };
-    expect(() =>
-      compileTarget(
-        defineTarget({
-          cluster: kubernetesCluster(),
-          exposure: gatewayApiExposure({ className: "example", hosts }),
-          routing,
-        }),
-        context(),
-      ),
-    ).toThrow(/requires ext_proc for poolHeaderRouting/);
+    expect(() => compileK8s(gatewayApiExposure({ className: "example", hosts }), routing)).toThrow(
+      /requires ext_proc for poolHeaderRouting/,
+    );
   });
 
   it("emits a networking.k8s.io/v1 Ingress targeting the origin Service", () => {
-    const compiled = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure: ingressExposure({ className: "nginx", hosts }),
-      }),
-      context(),
-    );
+    const compiled = compileK8s(ingressExposure({ className: "nginx", hosts }));
     const ingress = compiled.plan.operations.resources.objects[0];
     expect(ingress).toMatchObject({
       apiVersion: "networking.k8s.io/v1",
@@ -496,21 +489,15 @@ describe("Kubernetes target composition", () => {
       { hostname: "app.example.com", tls: { enabled: true } },
       { hostname: "www.example.com", tls: { enabled: true } },
     ];
-    const compiled = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure: gatewayApiExposure({
-          className: "eg",
-          hosts: tlsHosts,
-          certManager: { issuerRef: { name: "letsencrypt-production", kind: "ClusterIssuer" } },
-          requestTimeout: "0s",
-        }),
+    const compiled = compileK8s(
+      gatewayApiExposure({
+        className: "eg",
+        hosts: tlsHosts,
+        certManager: { issuerRef: { name: "letsencrypt-production", kind: "ClusterIssuer" } },
+        requestTimeout: "0s",
       }),
-      context(),
     );
-    const certificate = compiled.plan.operations.resources.objects.find(
-      (object) => object.kind === "Certificate",
-    );
+    const certificate = objectOfKind(compiled, "Certificate");
     expect(certificate).toMatchObject({
       apiVersion: "cert-manager.io/v1",
       resource: "certificates",
@@ -524,9 +511,7 @@ describe("Kubernetes target composition", () => {
       },
     });
     // The derived Secret name is what the HTTPS listener terminates from.
-    const gateway = compiled.plan.operations.resources.objects.find(
-      (object) => object.kind === "Gateway",
-    );
+    const gateway = objectOfKind(compiled, "Gateway");
     expect(JSON.stringify(gateway?.body)).toContain(
       '"certificateRefs":[{"kind":"Secret","name":"test-app-tls"}]',
     );
@@ -565,23 +550,17 @@ describe("Kubernetes target composition", () => {
 
   it("uses tlsSecretName as the Certificate's secretName when both are set", () => {
     const tlsHosts = [{ hostname: "app.example.com", tls: { enabled: true } }];
-    const compiled = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure: gatewayApiExposure({
-          className: "eg",
-          hosts: tlsHosts,
-          tlsSecretName: "app-wildcard-tls",
-          certManager: {
-            issuerRef: { name: "vault-issuer", kind: "Issuer", group: "cert-manager.io" },
-          },
-        }),
+    const compiled = compileK8s(
+      gatewayApiExposure({
+        className: "eg",
+        hosts: tlsHosts,
+        tlsSecretName: "app-wildcard-tls",
+        certManager: {
+          issuerRef: { name: "vault-issuer", kind: "Issuer", group: "cert-manager.io" },
+        },
       }),
-      context(),
     );
-    const certificate = compiled.plan.operations.resources.objects.find(
-      (object) => object.kind === "Certificate",
-    );
+    const certificate = objectOfKind(compiled, "Certificate");
     expect(certificate?.metadata.name).toBe("app-wildcard-tls");
     expect(certificate?.body).toEqual({
       spec: {
@@ -594,20 +573,14 @@ describe("Kubernetes target composition", () => {
 
   it("emits a cert-manager Certificate for a TLS ingressExposure with certManager", () => {
     const tlsHosts = [{ hostname: "app.example.com", tls: { enabled: true } }];
-    const compiled = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure: ingressExposure({
-          className: "nginx",
-          hosts: tlsHosts,
-          certManager: { issuerRef: { name: "letsencrypt-production", kind: "ClusterIssuer" } },
-        }),
+    const compiled = compileK8s(
+      ingressExposure({
+        className: "nginx",
+        hosts: tlsHosts,
+        certManager: { issuerRef: { name: "letsencrypt-production", kind: "ClusterIssuer" } },
       }),
-      context(),
     );
-    const certificate = compiled.plan.operations.resources.objects.find(
-      (object) => object.kind === "Certificate",
-    );
+    const certificate = objectOfKind(compiled, "Certificate");
     expect(certificate?.metadata.name).toBe("test-app-tls");
     expect(certificate?.body).toEqual({
       spec: {
@@ -617,9 +590,7 @@ describe("Kubernetes target composition", () => {
       },
     });
     // The Ingress spec.tls references the derived Secret even without tlsSecretName.
-    const ingress = compiled.plan.operations.resources.objects.find(
-      (object) => object.kind === "Ingress",
-    );
+    const ingress = objectOfKind(compiled, "Ingress");
     expect(JSON.stringify(ingress?.body)).toContain('"secretName":"test-app-tls"');
     expect(compiled.plan.requirements.kubernetes.resources).toContainEqual({
       apiVersion: "cert-manager.io/v1",
@@ -641,10 +612,7 @@ describe("Kubernetes target composition", () => {
       gatewayApiExposure({ className: "eg", hosts: tlsHosts, tlsSecretName: "app-tls" }),
       ingressExposure({ className: "nginx", hosts: tlsHosts, tlsSecretName: "app-tls" }),
     ]) {
-      const compiled = compileTarget(
-        defineTarget({ cluster: kubernetesCluster(), exposure }),
-        context(),
-      );
+      const compiled = compileK8s(exposure);
       expect(JSON.stringify(compiled.plan)).not.toContain("cert-manager.io");
     }
   });
@@ -710,32 +678,22 @@ describe("Kubernetes target composition", () => {
     ).not.toThrow();
   });
 
-  it("requires Envoy-native routing to attach to a Gateway API HTTPRoute", () => {
-    const target = defineTarget({
-      cluster: kubernetesCluster(),
-      exposure: ingressExposure({ className: "nginx", hosts }),
-      routing: envoyNativeRouting(),
-    });
-    expect(() => compileTarget(target, context())).toThrow(/requires Gateway API class "eg"/i);
-  });
-
-  it("requires the configured GatewayClass for native routing", () => {
-    const target = defineTarget({
-      cluster: kubernetesCluster(),
-      exposure: gatewayApiExposure({ className: "traefik", hosts }),
-      routing: envoyNativeRouting({ gatewayClassName: "eg" }),
-    });
-    expect(() => compileTarget(target, context())).toThrow(/requires Gateway API class "eg"/i);
+  it.each([
+    [
+      "an Ingress, which has no HTTPRoute to attach to",
+      () => ingressExposure({ className: "nginx", hosts }),
+    ],
+    ["a Gateway of another class", () => gatewayApiExposure({ className: "traefik", hosts })],
+  ])("refuses Envoy-native routing on %s", (_name, exposure) => {
+    expect(() => compileK8s(exposure(), envoyNativeRouting({ gatewayClassName: "eg" }))).toThrow(
+      /requires Gateway API class "eg"/i,
+    );
   });
 
   it("emits Envoy APIs only when Envoy-native routing is explicit", () => {
-    const compiled = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure: gatewayApiExposure({ className: "eg", hosts }),
-        routing: envoyNativeRouting(),
-      }),
-      context(),
+    const compiled = compileK8s(
+      gatewayApiExposure({ className: "eg", hosts }),
+      envoyNativeRouting(),
     );
     expect(compiled.plan.operations.routing.protocol).toBe("envoy-ext-proc-v3");
     expect(compiled.plan.operations.resources.objects).toContainEqual(
@@ -760,46 +718,9 @@ describe("Kubernetes target composition", () => {
   });
 
   it("binds native routing to exposure-provided object identities", () => {
-    const exposure = defineExposureComponent({
-      name: "shared-gateway-route",
-      hosts,
-      build(ctx) {
-        return {
-          ingressSources: envoySources,
-          capabilities: [
-            {
-              kind: "gateway-api",
-              className: "eg",
-              gateway: {
-                apiVersion: "gateway.networking.k8s.io/v1",
-                resource: "gateways",
-                name: "shared-edge",
-                namespace: ctx.namespace,
-              },
-              applicationRoutes: [
-                {
-                  apiVersion: "gateway.networking.k8s.io/v1",
-                  resource: "httproutes",
-                  name: "custom-app-route",
-                  namespace: ctx.namespace,
-                },
-              ],
-            },
-          ],
-        };
-      },
-    });
-    const compiled = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure,
-        routing: envoyNativeRouting({ escapedSlashes: "external" }),
-      }),
-      context(),
-    );
-    const policy = compiled.plan.operations.resources.objects.find(
-      (entry) => entry.kind === "EnvoyExtensionPolicy",
-    );
+    const exposure = customGatewayExposure("shared-gateway-route", "apps", "apps");
+    const compiled = compileK8s(exposure, envoyNativeRouting({ escapedSlashes: "external" }));
+    const policy = objectOfKind(compiled, "EnvoyExtensionPolicy");
     expect(policy?.body).toMatchObject({
       spec: { targetRefs: [{ name: "custom-app-route" }] },
     });
@@ -811,123 +732,40 @@ describe("Kubernetes target composition", () => {
   });
 
   it("allows a cross-namespace Gateway and suppresses the ClientTrafficPolicy", () => {
-    const exposure = defineExposureComponent({
-      name: "shared-gateway",
-      hosts,
-      build() {
-        return {
-          ingressSources: envoySources,
-          capabilities: [
-            {
-              kind: "gateway-api",
-              className: "eg",
-              gateway: {
-                apiVersion: "gateway.networking.k8s.io/v1",
-                resource: "gateways",
-                name: "shared-edge",
-                namespace: "edge-system",
-              },
-              applicationRoutes: [
-                {
-                  apiVersion: "gateway.networking.k8s.io/v1",
-                  resource: "httproutes",
-                  name: "custom-app-route",
-                  namespace: "apps",
-                },
-              ],
-            },
-          ],
-        };
-      },
-    });
+    const exposure = customGatewayExposure("shared-gateway", "edge-system", "apps");
     // Default escapedSlashes (would be "policy" locally) is suppressed cross-namespace:
     // a ClientTrafficPolicy targets the Gateway namespace-locally and cannot reach it.
-    const compiled = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure,
-        routing: envoyNativeRouting(),
-      }),
-      context(),
-    );
+    const compiled = compileK8s(exposure, envoyNativeRouting());
     expect(
       compiled.plan.operations.resources.objects.some(
         (entry) => entry.kind === "ClientTrafficPolicy",
       ),
     ).toBe(false);
-    expect(
-      compiled.plan.operations.resources.objects.find(
-        (entry) => entry.kind === "EnvoyExtensionPolicy",
-      )?.body,
-    ).toMatchObject({ spec: { targetRefs: [{ name: "custom-app-route" }] } });
+    expect(objectOfKind(compiled, "EnvoyExtensionPolicy")?.body).toMatchObject({
+      spec: { targetRefs: [{ name: "custom-app-route" }] },
+    });
 
     // An EXPLICIT "policy" against a cross-namespace Gateway is a build error naming it.
-    expect(() =>
-      compileTarget(
-        defineTarget({
-          cluster: kubernetesCluster(),
-          exposure,
-          routing: envoyNativeRouting({ escapedSlashes: "policy" }),
-        }),
-        context(),
-      ),
-    ).toThrow(/"edge-system\/shared-edge".*namespace-local/i);
+    expect(() => compileK8s(exposure, envoyNativeRouting({ escapedSlashes: "policy" }))).toThrow(
+      /"edge-system\/shared-edge".*namespace-local/i,
+    );
   });
 
   it("rejects an Envoy policy targeting an HTTPRoute in another namespace", () => {
-    const exposure = defineExposureComponent({
-      name: "shared-route",
-      hosts,
-      build() {
-        return {
-          ingressSources: envoySources,
-          capabilities: [
-            {
-              kind: "gateway-api",
-              className: "eg",
-              gateway: {
-                apiVersion: "gateway.networking.k8s.io/v1",
-                resource: "gateways",
-                name: "shared-edge",
-                namespace: "apps",
-              },
-              applicationRoutes: [
-                {
-                  apiVersion: "gateway.networking.k8s.io/v1",
-                  resource: "httproutes",
-                  name: "custom-app-route",
-                  namespace: "edge-system",
-                },
-              ],
-            },
-          ],
-        };
-      },
-    });
-    expect(() =>
-      compileTarget(
-        defineTarget({
-          cluster: kubernetesCluster(),
-          exposure,
-          routing: envoyNativeRouting(),
-        }),
-        context(),
-      ),
-    ).toThrow(/cannot target HTTPRoute "edge-system\/custom-app-route".*namespace-local/i);
+    const exposure = customGatewayExposure("shared-route", "apps", "edge-system");
+    expect(() => compileK8s(exposure, envoyNativeRouting())).toThrow(
+      /cannot target HTTPRoute "edge-system\/custom-app-route".*namespace-local/i,
+    );
   });
 
   it("leaves ClientTrafficPolicy to the owner of a same-namespace shared Gateway", () => {
-    const compiled = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure: httpRouteExposure({
-          className: "eg",
-          hosts,
-          parentRefs: [{ name: "shared-edge" }],
-        }),
-        routing: envoyNativeRouting(),
+    const compiled = compileK8s(
+      httpRouteExposure({
+        className: "eg",
+        hosts,
+        parentRefs: [{ name: "shared-edge" }],
       }),
-      context(),
+      envoyNativeRouting(),
     );
     expect(compiled.plan.operations.resources.objects.map((object) => object.kind)).not.toContain(
       "ClientTrafficPolicy",
@@ -935,19 +773,15 @@ describe("Kubernetes target composition", () => {
   });
 
   it("attaches an HTTPRoute to existing shared Gateways via verbatim parentRefs", () => {
-    const compiled = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure: httpRouteExposure({
-          className: "envoy",
-          parentRefs: [
-            { name: "envoy-external", namespace: "network", sectionName: "https" },
-            { name: "envoy-internal", namespace: "network" },
-          ],
-          hosts,
-        }),
+    const compiled = compileK8s(
+      httpRouteExposure({
+        className: "envoy",
+        parentRefs: [
+          { name: "envoy-external", namespace: "network", sectionName: "https" },
+          { name: "envoy-internal", namespace: "network" },
+        ],
+        hosts,
       }),
-      context(),
     );
     const objects = compiled.plan.operations.resources.objects;
     expect(objects).toHaveLength(1);
@@ -1010,19 +844,15 @@ describe("Kubernetes target composition", () => {
   });
 
   it("gates httpRouteExposure readiness on Accepted and ResolvedRefs from every named parent", () => {
-    const compiled = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure: httpRouteExposure({
-          className: "envoy",
-          parentRefs: [
-            { name: "envoy-external", namespace: "network", sectionName: "https" },
-            { name: "envoy-internal", namespace: "network" },
-          ],
-          hosts,
-        }),
+    const compiled = compileK8s(
+      httpRouteExposure({
+        className: "envoy",
+        parentRefs: [
+          { name: "envoy-external", namespace: "network", sectionName: "https" },
+          { name: "envoy-internal", namespace: "network" },
+        ],
+        hosts,
       }),
-      context(),
     );
     const routeRef = {
       apiVersion: "gateway.networking.k8s.io/v1",
@@ -1053,21 +883,15 @@ describe("Kubernetes target composition", () => {
   });
 
   it("binds envoyNativeRouting to the httpRouteExposure route without any ClientTrafficPolicy", () => {
-    const compiled = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure: httpRouteExposure({
-          className: "eg",
-          parentRefs: [{ name: "envoy-external", namespace: "network" }],
-          hosts,
-        }),
-        routing: envoyNativeRouting(),
+    const compiled = compileK8s(
+      httpRouteExposure({
+        className: "eg",
+        parentRefs: [{ name: "envoy-external", namespace: "network" }],
+        hosts,
       }),
-      context(),
+      envoyNativeRouting(),
     );
-    const policy = compiled.plan.operations.resources.objects.find(
-      (entry) => entry.kind === "EnvoyExtensionPolicy",
-    );
+    const policy = objectOfKind(compiled, "EnvoyExtensionPolicy");
     expect(policy?.body).toMatchObject({
       spec: { targetRefs: [{ kind: "HTTPRoute", name: "test-app-routes" }] },
     });
@@ -1079,61 +903,39 @@ describe("Kubernetes target composition", () => {
       ),
     ).toBe(false);
     expect(() =>
-      compileTarget(
-        defineTarget({
-          cluster: kubernetesCluster(),
-          exposure: httpRouteExposure({
-            className: "eg",
-            parentRefs: [{ name: "envoy-external", namespace: "network" }],
-            hosts,
-          }),
-          routing: envoyNativeRouting({ escapedSlashes: "policy" }),
+      compileK8s(
+        httpRouteExposure({
+          className: "eg",
+          parentRefs: [{ name: "envoy-external", namespace: "network" }],
+          hosts,
         }),
-        context(),
+        envoyNativeRouting({ escapedSlashes: "policy" }),
       ),
     ).toThrow(/"network\/envoy-external".*namespace-local/i);
   });
 
   it("keeps httpRouteExposure fingerprints distinct and stable", () => {
     const httpRoute = () =>
-      compileTarget(
-        defineTarget({
-          cluster: kubernetesCluster(),
-          exposure: httpRouteExposure({
-            className: "eg",
-            parentRefs: [{ name: "envoy-external", namespace: "network" }],
-            hosts,
-          }),
+      compileK8s(
+        httpRouteExposure({
+          className: "eg",
+          parentRefs: [{ name: "envoy-external", namespace: "network" }],
+          hosts,
         }),
-        context(),
       );
-    const gateway = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure: gatewayApiExposure({ className: "eg", hosts }),
-      }),
-      context(),
-    );
-    const manual = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure: manualExposure({ hosts }),
-      }),
-      context(),
-    );
+    const gateway = compileK8s(gatewayApiExposure({ className: "eg", hosts }));
+    const manual = compileK8s(manualExposure({ hosts }));
     const compiled = httpRoute();
     expect(compiled.plan.target.fingerprint).not.toBe(gateway.plan.target.fingerprint);
     expect(compiled.plan.target.fingerprint).not.toBe(manual.plan.target.fingerprint);
     expect(
-      compileTarget(
-        defineTarget({
-          cluster: kubernetesCluster(),
-          exposure: httpRouteExposure({
-            className: "eg",
-            parentRefs: [{ name: "envoy-external", namespace: "network" }],
-            hosts,
-          }),
+      compileK8s(
+        httpRouteExposure({
+          className: "eg",
+          parentRefs: [{ name: "envoy-external", namespace: "network" }],
+          hosts,
         }),
+        undefined,
         context({ buildId: "another-build" }),
       ).plan.target.fingerprint,
     ).toBe(compiled.plan.target.fingerprint);
@@ -1194,12 +996,10 @@ describe("Kubernetes target composition", () => {
       }),
     ).toThrow(/must admit at least one/i);
 
-    expect(
-      compileTarget(
-        defineTarget({ cluster: kubernetesCluster(), exposure: manualExposure({ hosts }) }),
-        context(),
-      ).ingressSources,
-    ).toEqual({ cidrs: [], podSelectors: [] });
+    expect(compileK8s(manualExposure({ hosts })).ingressSources).toEqual({
+      cidrs: [],
+      podSelectors: [],
+    });
   });
 
   it("provides explicit GKE and Envoy Gateway source presets", () => {
@@ -1346,29 +1146,25 @@ describe("Kubernetes target composition", () => {
   });
 
   it("passes httpRouteExposure ingressSources through to the compiled target", () => {
-    const compiled = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure: httpRouteExposure({
-          className: "envoy",
-          parentRefs: [{ name: "envoy-external", namespace: "network" }],
-          hosts,
-          ingressSources: {
-            cidrs: [],
-            podSelectors: [
-              {
-                namespace: "network",
-                labels: {
-                  "app.kubernetes.io/name": "envoy",
-                  "gateway.envoyproxy.io/owning-gateway-name": "envoy-external",
-                  "gateway.envoyproxy.io/owning-gateway-namespace": "network",
-                },
+    const compiled = compileK8s(
+      httpRouteExposure({
+        className: "envoy",
+        parentRefs: [{ name: "envoy-external", namespace: "network" }],
+        hosts,
+        ingressSources: {
+          cidrs: [],
+          podSelectors: [
+            {
+              namespace: "network",
+              labels: {
+                "app.kubernetes.io/name": "envoy",
+                "gateway.envoyproxy.io/owning-gateway-name": "envoy-external",
+                "gateway.envoyproxy.io/owning-gateway-namespace": "network",
               },
-            ],
-          },
-        }),
+            },
+          ],
+        },
       }),
-      context(),
     );
     expect(compiled.ingressSources).toEqual({
       cidrs: [],
@@ -1583,11 +1379,9 @@ describe("Kubernetes target composition", () => {
 
   it("rejects managed-cache intent when no target component declares provisioning", () => {
     expect(() =>
-      compileTarget(
-        defineTarget({
-          cluster: kubernetesCluster(),
-          exposure: manualExposure({ hosts }),
-        }),
+      compileK8s(
+        manualExposure({ hosts }),
+        undefined,
         context({
           cache: {
             kind: "managed",
@@ -1680,16 +1474,7 @@ describe("open build-time hooks", () => {
       },
     });
 
-    expect(() =>
-      compileTarget(
-        defineTarget({
-          cluster: kubernetesCluster(),
-          exposure: manualExposure({ hosts }),
-          routing: invalid,
-        }),
-        context(),
-      ),
-    ).toThrow(/caller authentication/i);
+    expect(() => compileK8s(manualExposure({ hosts }), invalid)).toThrow(/caller authentication/i);
   });
 
   it("rejects routing adapters whose tier disagrees with their plan", () => {
@@ -1724,16 +1509,9 @@ describe("open build-time hooks", () => {
       },
     });
 
-    expect(() =>
-      compileTarget(
-        defineTarget({
-          cluster: kubernetesCluster(),
-          exposure: manualExposure({ hosts }),
-          routing: invalid,
-        }),
-        context(),
-      ),
-    ).toThrow(/h2c transport.*declares tls/i);
+    expect(() => compileK8s(manualExposure({ hosts }), invalid)).toThrow(
+      /h2c transport.*declares tls/i,
+    );
   });
 
   it("rejects routing adapters whose failure policy disagrees with the build", () => {
@@ -1769,14 +1547,7 @@ describe("open build-time hooks", () => {
     });
 
     expect(() =>
-      compileTarget(
-        defineTarget({
-          cluster: kubernetesCluster(),
-          exposure: manualExposure({ hosts }),
-          routing: invalid,
-        }),
-        context({ failurePolicy: "closed" }),
-      ),
+      compileK8s(manualExposure({ hosts }), invalid, context({ failurePolicy: "closed" })),
     ).toThrow(/failure policy.*open.*closed/i);
   });
 
@@ -1790,16 +1561,9 @@ describe("open build-time hooks", () => {
       build: (ctx) => portableRouting().build(ctx),
     });
 
-    expect(() =>
-      compileTarget(
-        defineTarget({
-          cluster: kubernetesCluster(),
-          exposure: manualExposure({ hosts }),
-          routing: invalid,
-        }),
-        context(),
-      ),
-    ).toThrow(/invalid-backend.*Service/i);
+    expect(() => compileK8s(manualExposure({ hosts }), invalid)).toThrow(
+      /invalid-backend.*Service/i,
+    );
   });
 
   it.each([
@@ -1816,16 +1580,9 @@ describe("open build-time hooks", () => {
       }),
       build: (ctx) => portableRouting().build(ctx),
     });
-    expect(() =>
-      compileTarget(
-        defineTarget({
-          cluster: kubernetesCluster(),
-          exposure: gatewayApiExposure({ className: "envoy", hosts }),
-          routing: invalid,
-        }),
-        context(),
-      ),
-    ).toThrow(/invalid-origin.*Service/i);
+    expect(() => compileK8s(gatewayApiExposure({ className: "envoy", hosts }), invalid)).toThrow(
+      /invalid-origin.*Service/i,
+    );
   });
 
   it("rejects a pool-local plan that describes a different Service than the exposure origin", () => {
@@ -1849,16 +1606,9 @@ describe("open build-time hooks", () => {
         };
       },
     });
-    expect(() =>
-      compileTarget(
-        defineTarget({
-          cluster: kubernetesCluster(),
-          exposure: manualExposure({ hosts }),
-          routing: invalid,
-        }),
-        context(),
-      ),
-    ).toThrow(/split-origin.*same origin Service/i);
+    expect(() => compileK8s(manualExposure({ hosts }), invalid)).toThrow(
+      /split-origin.*same origin Service/i,
+    );
   });
 
   it.each([
@@ -1880,16 +1630,9 @@ describe("open build-time hooks", () => {
         return { ...result, routingTier } as never;
       },
     });
-    expect(() =>
-      compileTarget(
-        defineTarget({
-          cluster: kubernetesCluster(),
-          exposure: manualExposure({ hosts }),
-          routing: invalid,
-        }),
-        context(),
-      ),
-    ).toThrow(/invalid-tier.*routingTier/i);
+    expect(() => compileK8s(manualExposure({ hosts }), invalid)).toThrow(
+      /invalid-tier.*routingTier/i,
+    );
   });
 
   it("lets an NGINX ingress component contribute telemetry and fingerprints the contract", () => {
@@ -1905,14 +1648,7 @@ describe("open build-time hooks", () => {
           };
         },
       });
-    const compile = (metricName: string) =>
-      compileTarget(
-        defineTarget({
-          cluster: kubernetesCluster(),
-          exposure: nginxExposure(metricName),
-        }),
-        context(),
-      );
+    const compile = (metricName: string) => compileK8s(nginxExposure(metricName));
 
     const compiled = compile("nginx_ingress_controller_requests");
     expect(compiled.plan.operations.telemetry).toContainEqual(nginxTelemetrySource());
@@ -2208,12 +1944,7 @@ describe("open build-time hooks", () => {
         };
       },
     });
-    expect(() =>
-      compileTarget(
-        defineTarget({ cluster: kubernetesCluster(), exposure: duplicateExposure }),
-        context(),
-      ),
-    ).toThrow(/duplicate Kubernetes object/i);
+    expect(() => compileK8s(duplicateExposure)).toThrow(/duplicate Kubernetes object/i);
   });
 
   it("rejects unknown target and contribution fields", () => {
@@ -2237,9 +1968,7 @@ describe("open build-time hooks", () => {
         } as never;
       },
     });
-    expect(() =>
-      compileTarget(defineTarget({ cluster: kubernetesCluster(), exposure }), context()),
-    ).toThrow(/unknown field.*yaml/i);
+    expect(() => compileK8s(exposure)).toThrow(/unknown field.*yaml/i);
   });
 });
 

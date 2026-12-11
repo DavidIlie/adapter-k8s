@@ -40,7 +40,13 @@ describe("resolveGoProxyExecutable", () => {
     );
   });
 
-  it.each([
+  it("refuses every unsafe or unusable executable value", () => {
+    for (const [name, value, message] of REFUSALS) {
+      expect(() => resolveGoProxyExecutable(appDir, value), name).toThrow(GoProxyError);
+      expect(() => resolveGoProxyExecutable(appDir, value), name).toThrow(message);
+    }
+  });
+  const REFUSALS: [string, string | undefined, RegExp][] = [
     ["a missing value", undefined, /missing from the routing manifest/],
     ["an empty value", "", /missing from the routing manifest/],
     ["a NUL byte", ".next/server/proxy\0", /missing from the routing manifest/],
@@ -52,10 +58,7 @@ describe("resolveGoProxyExecutable", () => {
     ["a missing file", ".next/server/absent", /not found/],
     ["a directory", ".next/server", /not a regular file/],
     ["a file without the execute bit", ".next/server/plain", /not executable/],
-  ])("refuses %s", (_name, value, message) => {
-    expect(() => resolveGoProxyExecutable(appDir, value)).toThrow(GoProxyError);
-    expect(() => resolveGoProxyExecutable(appDir, value)).toThrow(message);
-  });
+  ];
 });
 
 describe("prepareGoProxyRequestHeaders", () => {
@@ -90,21 +93,18 @@ describe("prepareGoProxyRequestHeaders", () => {
 });
 
 describe("Go proxy terminal contract", () => {
-  it("treats only an explicit next or rewrite as continuing", () => {
+  it("treats only an explicit next or rewrite as continuing and marks a Location-bearing non-redirect finished", () => {
+    // treats only an explicit next or rewrite as continuing
     const terminal = (init: ResponseInit) => isTerminalGoProxyResponse(new Response(null, init));
     expect(terminal({ headers: { "x-middleware-next": "1" } })).toBe(false);
     expect(terminal({ headers: { "x-middleware-rewrite": "http://a/b" } })).toBe(false);
     expect(terminal({ status: 200 })).toBe(true);
     expect(terminal({ status: 401 })).toBe(true);
     expect(terminal({ status: 307, headers: { location: "/login" } })).toBe(true);
-  });
-
-  it("marks a non-redirect response carrying Location as finished", () => {
+    // marks a non-redirect response carrying Location as finished
     const response = new Response(null, { status: 401, headers: { location: "/login" } });
     expect(enforceGoProxyTerminalResult(response, {})).toEqual({ bodySent: true });
-  });
-
-  it("leaves a redirect and a continuing verdict untouched", () => {
+    // leaves a redirect and a continuing verdict untouched
     const redirect = { redirect: { url: new URL("http://a/login"), status: 307 } };
     expect(
       enforceGoProxyTerminalResult(
@@ -202,14 +202,13 @@ describe.skipIf(!hasGoToolchain())("GoProxyProcess with a compiled proxy.go", ()
     fixture?.cleanup();
   });
 
-  it("is ready once the child accepts connections, on a port of its own", async () => {
+  it("is ready on a port of its own and runs in the project directory without the adapter's credentials", async () => {
+    // is ready once the child accepts connections, on a port of its own
     expect(proxy.isReady()).toBe(true);
     const port = await portOf(proxy);
     expect([8443, 8081, 3000]).not.toContain(port);
     expect(await canConnect(port)).toBe(true);
-  });
-
-  it("runs the child in the project directory without the adapter's credentials", async () => {
+    // runs the child in the project directory without the adapter's credentials
     const env = (await (await invoke("/env")).json()) as Record<string, string>;
     expect(env.cwd).toMatch(/go-proxy-app-/);
     expect(env.appSetting).toBe("from-app");
@@ -288,28 +287,31 @@ describe.skipIf(!hasGoToolchain())("GoProxyProcess with a compiled proxy.go", ()
     );
   });
 
-  it("resolves a relative rewrite against the Host and scheme it was given", async () => {
+  it("resolves a relative rewrite against the given Host and scheme and keeps an external destination absolute", async () => {
+    // resolves a relative rewrite against the Host and scheme it was given
     const response = await invoke("/rewrite-internal");
     expect(response.headers.get("x-middleware-rewrite")).toBe(
       "https://app.example.com/target?from=go",
     );
     expect(response.body).toBeNull();
+    {
+      // keeps an external rewrite destination absolute
+      const response = await invoke("/rewrite-external");
+      expect(response.headers.get("x-middleware-rewrite")).toBe("https://external.example/api?x=1");
+    }
   });
 
-  it("keeps an external rewrite destination absolute", async () => {
-    const response = await invoke("/rewrite-external");
-    expect(response.headers.get("x-middleware-rewrite")).toBe("https://external.example/api?x=1");
-  });
-
-  it.each([
-    ["/deny", 401, "denied"],
-    ["/bad", 400, "bad request\n"],
-    ["/empty", 200, ""],
-  ])("returns %s as a terminal response with its body", async (target, status, body) => {
-    const response = await invoke(target);
-    expect(response.status).toBe(status);
-    expect(isTerminalGoProxyResponse(response)).toBe(true);
-    expect(await response.text()).toBe(body);
+  it("returns a non-continuing verdict as a terminal response with its body", async () => {
+    for (const [target, status, body] of [
+      ["/deny", 401, "denied"],
+      ["/bad", 400, "bad request\n"],
+      ["/empty", 200, ""],
+    ] as const) {
+      const response = await invoke(target);
+      expect(response.status, target).toBe(status);
+      expect(isTerminalGoProxyResponse(response), target).toBe(true);
+      expect(await response.text(), target).toBe(body);
+    }
   });
 
   it("returns a redirect with an absolute Location, its cookies and no body", async () => {
@@ -344,15 +346,20 @@ describe.skipIf(!hasGoToolchain())("GoProxyProcess with a compiled proxy.go", ()
     expect(response.body).toBeNull();
   });
 
-  it.each([
-    ["an absolute-form target", { rawRequestTarget: "http://evil.example/x" }],
-    ["an unsupported scheme", { proto: "ftp" }],
-    ["a target with a raw space", { rawRequestTarget: "/a b" }],
-  ])("throws instead of guessing for %s", async (_name, init) => {
-    await expect(invoke("/next", init)).rejects.toBeInstanceOf(GoProxyError);
+  it("throws instead of guessing for an absolute-form target, an unsupported scheme or a raw space", async () => {
+    for (const init of [
+      { rawRequestTarget: "http://evil.example/x" },
+      { proto: "ftp" },
+      { rawRequestTarget: "/a b" },
+    ]) {
+      await expect(invoke("/next", init), JSON.stringify(init)).rejects.toBeInstanceOf(
+        GoProxyError,
+      );
+    }
   });
 
-  it("throws when the child does not answer within the budget", async () => {
+  it("throws on the time budget and rethrows the caller's abort reason, leaving the process usable", async () => {
+    // throws when the child does not answer within the budget
     const started = Date.now();
     await expect(invoke("/slow", { timeoutMs: 150 })).rejects.toThrow(
       /did not answer within 150ms/,
@@ -360,9 +367,7 @@ describe.skipIf(!hasGoToolchain())("GoProxyProcess with a compiled proxy.go", ()
     expect(Date.now() - started).toBeLessThan(3_000);
     // The process itself is unaffected.
     expect((await invoke("/next")).headers.get("x-middleware-next")).toBe("1");
-  });
-
-  it("rethrows the caller's abort reason", async () => {
+    // rethrows the caller's abort reason
     const controller = new AbortController();
     const pending = invoke("/slow", { signal: controller.signal });
     const reason = new DOMException("shed", "TimeoutError");
@@ -424,33 +429,29 @@ describe.skipIf(!hasGoToolchain())("GoProxyProcess with a compiled proxy.go", ()
     expect(await canConnect(port)).toBe(false);
   });
 
-  it("rejects start when the executable cannot be spawned", async () => {
+  it("rejects start for an unspawnable, early-exiting or never-listening child, and refuses a second start", async () => {
+    // rejects start when the executable cannot be spawned
     const missing = spawnProxy({ executablePath: path.join(fixture.appDir, "absent") });
     await expect(missing.start()).rejects.toThrow(/could not be started/);
     expect(missing.isReady()).toBe(false);
-  });
-
-  it("rejects start when the child exits before it listens", async () => {
+    // rejects start when the child exits before it listens
     const exiting = spawnProxy({ env: { PATH: process.env.PATH, FIXTURE_STARTUP: "exit" } });
     await expect(exiting.start()).rejects.toThrow(/exited before it was ready \(code 7/);
     expect(exiting.isReady()).toBe(false);
-  });
-
-  it("rejects start, and kills the child, when it never listens", async () => {
+    // rejects start, and kills the child, when it never listens
     const hanging = spawnProxy({
       env: { PATH: process.env.PATH, FIXTURE_STARTUP: "hang" },
       startupTimeoutMs: 300,
     });
     await expect(hanging.start()).rejects.toThrow(/did not become ready within 300ms/);
     expect(hanging.isReady()).toBe(false);
-  });
-
-  it("refuses a second start", async () => {
+    // refuses a second start
     await expect(proxy.start()).rejects.toThrow(/already started/);
   });
 
   describe("startGoProxyForManifest", () => {
-    it("starts the executable the manifest names", async () => {
+    it("startGoProxyForManifest starts the named executable and rejects a missing, non-executable or unnamed one", async () => {
+      // starts the executable the manifest names
       const started = await startGoProxyForManifest({
         appDir: fixture.appDir,
         middleware: { executablePath: fixture.executableRelPath },
@@ -459,9 +460,7 @@ describe.skipIf(!hasGoToolchain())("GoProxyProcess with a compiled proxy.go", ()
       });
       extra.push(started);
       expect(started.isReady()).toBe(true);
-    });
-
-    it("rejects when the executable is missing or not executable", async () => {
+      // rejects when the executable is missing or not executable
       await expect(
         startGoProxyForManifest({
           appDir: fixture.appDir,

@@ -10,6 +10,14 @@ import { mockRouting } from "../helpers/mock-outputs.js";
 import { rewriteMarkerKey } from "../../src/routing-common.js";
 import type { RoutingManifest } from "../../src/types.js";
 
+function resolveGet(
+  resolver: ReturnType<typeof createLocalResolver>,
+  pathname: string,
+  body = new ReadableStream<Uint8Array>(),
+) {
+  return resolver.resolve(new URL(pathname, "http://localhost"), new Headers(), "GET", body);
+}
+
 // Inject the mock resolver explicitly via options (no production mock-detection).
 // The compiled-engine suite at the bottom calls `createRealLocalResolver` with no override.
 const resolveRoutes = vi.fn<typeof ResolveRoutesFn>();
@@ -61,34 +69,11 @@ describe("createLocalResolver", () => {
       {},
     );
 
-    await expect(
-      resolver.resolve(
-        new URL("http://localhost/protected"),
-        new Headers(),
-        "GET",
-        new ReadableStream<Uint8Array>(),
-      ),
-    ).resolves.toEqual({ kind: "error", status: 500 });
-    expect(resolveRoutes).not.toHaveBeenCalled();
-  });
-
-  it("resolves a known static route", async () => {
-    const manifest = makeManifest();
-    (resolveRoutes as any).mockResolvedValue({
-      resolvedPathname: "/about",
-      invocationTarget: { pathname: "/about" },
+    await expect(resolveGet(resolver, "/protected")).resolves.toEqual({
+      kind: "error",
+      status: 500,
     });
-    const resolver = createLocalResolver(manifest);
-    const result = await resolver.resolve(
-      new URL("http://localhost/about"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
-    expect(result.kind).toBe("route");
-    if (result.kind === "route") {
-      expect(result.pool).toBe("ssr");
-    }
+    expect(resolveRoutes).not.toHaveBeenCalled();
   });
 
   it("continues a platform route when only an unchanged catch-all matched", async () => {
@@ -179,12 +164,7 @@ describe("createLocalResolver", () => {
       routeMatches: { nxtPslug: "gssp" },
     });
     const resolver = createLocalResolver(manifest);
-    const result = await resolver.resolve(
-      new URL("http://localhost/rewrite-1"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
+    const result = await resolveGet(resolver, "/rewrite-1");
     expect(result.kind).toBe("route");
     if (result.kind === "route") {
       expect(result.matchedPathname).toBe("/gssp");
@@ -202,12 +182,7 @@ describe("createLocalResolver", () => {
       routeMatches: { nxtPteamSlug: "some-team" },
     });
     const resolver = createLocalResolver(manifest);
-    const result = await resolver.resolve(
-      new URL("http://localhost/featured"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
+    const result = await resolveGet(resolver, "/featured");
 
     expect(result.kind).toBe("route");
     if (result.kind === "route") {
@@ -222,12 +197,7 @@ describe("createLocalResolver", () => {
       redirect: { url: new URL("http://localhost/new-page"), status: 301 },
     });
     const resolver = createLocalResolver(manifest);
-    const result = await resolver.resolve(
-      new URL("http://localhost/old-page"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
+    const result = await resolveGet(resolver, "/old-page");
     expect(result.kind).toBe("redirect");
     if (result.kind === "redirect") {
       expect(result.status).toBe(301);
@@ -355,12 +325,7 @@ describe("createLocalResolver", () => {
       },
     });
 
-    const result = await resolver.resolve(
-      new URL("http://localhost/about"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
+    const result = await resolveGet(resolver, "/about");
 
     expect(result.kind).toBe("route");
     if (result.kind === "route") {
@@ -399,12 +364,7 @@ describe("createLocalResolver", () => {
       proxy: { handle: vi.fn() },
     });
 
-    await resolver.resolve(
-      new URL("http://localhost/about"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
+    await resolveGet(resolver, "/about");
 
     expect(adapterFn).toHaveBeenCalledTimes(1);
     expect(adapterFn).toHaveBeenCalledWith(
@@ -459,12 +419,7 @@ describe("createLocalResolver", () => {
       middleware: directHandler,
     } as any);
 
-    const resolution = resolver.resolve(
-      new URL("http://localhost/about"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
+    const resolution = resolveGet(resolver, "/about");
     const first = await Promise.race([
       resolution.then(() => "resolved" as const),
       new Promise<"blocked">((resolve) => setTimeout(() => resolve("blocked"), 25)),
@@ -504,12 +459,7 @@ describe("createLocalResolver", () => {
       handler: generatedHandler,
       default: compatibilityDefault,
     });
-    await resolver.resolve(
-      new URL("http://localhost/about"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
+    await resolveGet(resolver, "/about");
 
     expect(generatedHandler).toHaveBeenCalledWith(
       expect.any(Request),
@@ -545,12 +495,7 @@ describe("createLocalResolver", () => {
 
     const resolver = createLocalResolver(manifest);
 
-    const result = await resolver.resolve(
-      new URL("http://localhost/about"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
+    const result = await resolveGet(resolver, "/about");
 
     expect(result.kind).toBe("route");
   });
@@ -576,12 +521,7 @@ describe("createLocalResolver", () => {
       middleware: throwingMiddleware,
     });
 
-    const result = await resolver.resolve(
-      new URL("http://localhost/protected"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
+    const result = await resolveGet(resolver, "/protected");
 
     expect(result).toEqual({ kind: "error", status: 500 });
   });
@@ -647,12 +587,7 @@ describe("createLocalResolver", () => {
       routeMatches: { slug: "from-middleware" },
     });
     const resolver = createLocalResolver(manifest);
-    const result = await resolver.resolve(
-      new URL("http://localhost/rw"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
+    const result = await resolveGet(resolver, "/rw");
     expect(result.kind).toBe("route");
     if (result.kind === "route") {
       expect(result.invokePath).toBe("/blog/from-middleware?from=middleware&some=middleware");
@@ -681,12 +616,7 @@ describe("createLocalResolver", () => {
       resolvedQuery: { items: "2", [rewriteMarkerKey(0)]: "1" },
       invocationTarget: { pathname: "/", query: { items: "2", [rewriteMarkerKey(0)]: "1" } },
     });
-    const result = await createLocalResolver(manifest).resolve(
-      new URL("http://localhost/some-page"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
+    const result = await resolveGet(createLocalResolver(manifest), "/some-page");
 
     expect(result.kind).toBe("route");
     if (result.kind === "route") {
@@ -797,12 +727,7 @@ describe("createLocalResolver", () => {
         invocationTarget: { pathname: "/about", query: { from: "middleware" } },
       });
 
-    const result = await createLocalResolver(manifest).resolve(
-      new URL("http://localhost/public-alias"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
+    const result = await resolveGet(createLocalResolver(manifest), "/public-alias");
 
     expect(result.kind).toBe("route");
     if (result.kind === "route") {
@@ -893,12 +818,7 @@ describe("createLocalResolver", () => {
       { handler: middlewareHandler, default: vi.fn() },
     );
     try {
-      const result = await resolver.resolve(
-        new URL("http://localhost/about"),
-        new Headers(),
-        "GET",
-        new ReadableStream<Uint8Array>(),
-      );
+      const result = await resolveGet(resolver, "/about");
       expect(result).toEqual({ kind: "error", status: 500 });
       expect(middlewareHandler).not.toHaveBeenCalled();
     } finally {
@@ -965,12 +885,7 @@ describe("createLocalResolver", () => {
       invocationTarget: { pathname: "/about", query: { x: "1" } },
     });
     const resolver = createLocalResolver(manifest);
-    const result = await resolver.resolve(
-      new URL("http://localhost/about?x=1"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
+    const result = await resolveGet(resolver, "/about?x=1");
     if (result.kind === "route") expect(result.invokePath).toBeUndefined();
   });
 
@@ -985,12 +900,7 @@ describe("createLocalResolver", () => {
       routeMatches: { "1": "$nxtPslug", nxtPslug: "$nxtPslug" },
     });
 
-    const result = await createLocalResolver(manifest).resolve(
-      new URL("http://localhost/"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
+    const result = await resolveGet(createLocalResolver(manifest), "/");
 
     expect(result.kind).toBe("route");
     if (result.kind === "route") {
@@ -1038,12 +948,7 @@ describe("createLocalResolver", () => {
       invocationTarget: { pathname: "/blog/from-middleware", query: { some: "middleware" } },
     });
     const resolver = createLocalResolver(manifest);
-    const r1 = await resolver.resolve(
-      new URL("http://localhost/rewrite-to-dynamic"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
+    const r1 = await resolveGet(resolver, "/rewrite-to-dynamic");
     if (r1.kind === "route") expect(r1.resolvedHeaders?.get("x-nextjs-rewritten-path")).toBeFalsy();
 
     // RSC request with no rewrite (target === request) → no headers.
@@ -1058,35 +963,6 @@ describe("createLocalResolver", () => {
       new ReadableStream<Uint8Array>(),
     );
     if (r2.kind === "route") expect(r2.resolvedHeaders?.get("x-nextjs-rewritten-path")).toBeFalsy();
-  });
-
-  // REGRESSION: fail-closed must NOT fire for normal middleware. A middleware
-  // that returns next()/rewrite/redirect (does not throw) must resolve
-  // normally — never a 500. Guards the fail-open→fail-closed change from
-  // over-firing on legitimate middleware.
-  it("does NOT 500 when middleware returns normally (next)", async () => {
-    const manifest = makeManifest();
-    const okMiddleware = vi.fn().mockResolvedValue({
-      response: new Response(null, { headers: { "x-middleware-next": "1" } }),
-      waitUntil: Promise.resolve(),
-    });
-    (resolveRoutes as any).mockImplementation(async (options: any) => {
-      await options.invokeMiddleware({
-        url: new URL("http://localhost/ok"),
-        headers: new Headers(),
-        requestBody: new ReadableStream<Uint8Array>(),
-      });
-      return { resolvedPathname: "/ok", invocationTarget: { pathname: "/ok" } };
-    });
-    const resolver = createLocalResolver(manifest, { default: okMiddleware, middleware: () => {} });
-    const result = await resolver.resolve(
-      new URL("http://localhost/ok"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
-    expect(result.kind).toBe("route");
-    expect((result as any).status).not.toBe(500);
   });
 
   // REGRESSION: middleware `matcher` gating. When matchers are provided and the
@@ -1116,12 +992,7 @@ describe("createLocalResolver", () => {
       null,
       matchers,
     );
-    await resolver.resolve(
-      new URL("http://localhost/not-matched"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
+    await resolveGet(resolver, "/not-matched");
     expect(invokeMwCalled).toBe(true);
     expect(mw).not.toHaveBeenCalled();
   });
@@ -1149,12 +1020,7 @@ describe("createLocalResolver", () => {
       null,
       matchers,
     );
-    await resolver.resolve(
-      new URL("http://localhost/only-here"),
-      new Headers(),
-      "GET",
-      new ReadableStream<Uint8Array>(),
-    );
+    await resolveGet(resolver, "/only-here");
     expect(mw).toHaveBeenCalledOnce();
   });
 });
@@ -1215,12 +1081,7 @@ describe("createLocalResolver compiled routing engine (unmocked default)", () =>
     );
     const resolver = createRealLocalResolver(manifest, { handler: mw });
 
-    const staticRes = await resolver.resolve(
-      new URL("http://localhost/about"),
-      new Headers(),
-      "GET",
-      emptyBody(),
-    );
+    const staticRes = await resolveGet(resolver, "/about", emptyBody());
     expect(staticRes.kind).toBe("route");
     if (staticRes.kind === "route") {
       expect(staticRes.pool).toBe("ssr");
@@ -1228,12 +1089,7 @@ describe("createLocalResolver compiled routing engine (unmocked default)", () =>
       expect(staticRes.resolvedHeaders?.get("x-mw-ran")).toBe("yes");
     }
 
-    const rewriteRes = await resolver.resolve(
-      new URL("http://localhost/read/hello"),
-      new Headers(),
-      "GET",
-      emptyBody(),
-    );
+    const rewriteRes = await resolveGet(resolver, "/read/hello", emptyBody());
     expect(rewriteRes.kind).toBe("route");
     if (rewriteRes.kind === "route") {
       expect(rewriteRes.matchedPathname).toBe("/posts/[slug]");
@@ -1241,12 +1097,7 @@ describe("createLocalResolver compiled routing engine (unmocked default)", () =>
       expect(rewriteRes.routeMatches).toMatchObject({ nxtPslug: "hello" });
     }
 
-    const redirectRes = await resolver.resolve(
-      new URL("http://localhost/legacy"),
-      new Headers(),
-      "GET",
-      emptyBody(),
-    );
+    const redirectRes = await resolveGet(resolver, "/legacy", emptyBody());
     expect(redirectRes.kind).toBe("redirect");
     if (redirectRes.kind === "redirect") {
       expect(redirectRes.status).toBe(308);

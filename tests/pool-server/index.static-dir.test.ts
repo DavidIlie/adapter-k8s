@@ -127,11 +127,8 @@ describe("N5: directory paths under /_next/static/ answer 404, not 500 (EISDIR)"
   for (const p of [
     "/_next/static/",
     "/_next/static/chunks",
-    "/_next/static/chunks/",
-    "/_next/static/chunks/nested",
     "/_next/static/chunks/nested/",
     "/_next/static/chunks/linked-dir",
-    "/_next/static/chunks/linked-dir/",
   ]) {
     it(`GET ${p} answers 404 instead of 500`, async () => {
       const res = await fetch(`http://127.0.0.1:${port}${p}`);

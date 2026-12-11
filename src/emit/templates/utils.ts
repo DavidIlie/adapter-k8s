@@ -860,7 +860,7 @@ export function parseCpuQuantityMillicores(value: string): number | undefined {
   return match[2] === "m" ? Math.round(numeric) : Math.round(numeric * 1000);
 }
 
-const MEMORY_UNIT_MULTIPLIERS: Record<string, number> = {
+export const MEMORY_UNIT_MULTIPLIERS: Readonly<Record<string, number>> = {
   "": 1,
   K: 1e3,
   M: 1e6,
@@ -1118,7 +1118,6 @@ const RESERVED_ENV_NAMES = new Set([
   "TLS_KEY_FILE",
   "ADAPTER_K8S_ROUTING_INSECURE_PLAINTEXT",
   "ADAPTER_K8S_SHUTDOWN_GRACE_MS",
-  "GOMEMLIMIT",
   "MIDDLE_CACHE_LISTEN_ADDRESS",
   "EMIT_METADATA_PATH",
   "FORCE_PROMOTION",
@@ -1145,8 +1144,13 @@ const RESERVED_ENV_NAMES = new Set([
  * NODE_OPTIONS: the routing Deployment derives `--max-old-space-size` from its memory limit and
  * merges the user's own flags into that one entry; a user heap flag or a Secret/ConfigMap ref
  * replaces the derived entry (routing-service-deployment.ts).
+ * GOMEMLIMIT: a pool's explicit env entry replaces the limit derived for a Go-only pool.
+ * The middle-cache container still has its own fixed limit.
  */
-export const ADAPTER_MERGED_ENV_NAMES: ReadonlySet<string> = new Set(["NODE_OPTIONS"]);
+export const ADAPTER_MERGED_ENV_NAMES: ReadonlySet<string> = new Set([
+  "NODE_OPTIONS",
+  "GOMEMLIMIT",
+]);
 
 // POSIX-ish, and the subset Kubernetes accepts for an env var name. Deliberately excludes
 // lowercase: a lowercase name is almost always a typo for the uppercase one, and admitting

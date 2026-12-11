@@ -6,6 +6,7 @@ import { EXEC_TIMEOUTS, execCapture } from "./exec.js";
 import { sanitizeForTerminal } from "./terminal.js";
 import { checkContainerRuntime } from "./container-runtime.js";
 import {
+  assertSafePoolName,
   forwardingRuleIpFilter,
   resolveK8sNamespace,
   sanitizeK8sName,
@@ -795,6 +796,7 @@ export async function runDoctor(options: {
     // Deliberately NOT gated on deploy state: the deploy this catches is one that failed
     // before it could commit any.
     let localBuildPlatform: string | undefined;
+    let goOnlyPools: string[] = [];
     const localMetadataPath = path.join(
       projectDir,
       ".k8s-adapter",
@@ -803,12 +805,37 @@ export async function runDoctor(options: {
     );
     if (existsSync(localMetadataPath)) {
       try {
-        const platform = readJsonFile<{ targetPlatform?: unknown }>(
+        const metadata = readJsonFile<{ targetPlatform?: unknown; goOnlyPools?: unknown }>(
           localMetadataPath,
-        ).targetPlatform;
-        if (typeof platform === "string") localBuildPlatform = platform;
+        );
+        if (typeof metadata.targetPlatform === "string")
+          localBuildPlatform = metadata.targetPlatform;
+        if (Array.isArray(metadata.goOnlyPools)) {
+          const pools = metadata.goOnlyPools.filter(
+            (pool): pool is string => typeof pool === "string",
+          );
+          for (const pool of pools) assertSafePoolName(pool);
+          goOnlyPools = pools;
+        }
       } catch {
         // Malformed metadata is another check's finding; this one just has one source fewer.
+      }
+    }
+    if (goOnlyPools.length > 0) {
+      const policies = goOnlyPools.map((pool) => sanitizeK8sName(`${releaseName}-${pool}`));
+      const result = await execCapture(
+        "kubectl",
+        ["get", "networkpolicy", ...policies, "-n", namespace, "--ignore-not-found", "-o", "name"],
+        { timeoutMs: EXEC_TIMEOUTS.kubectl },
+      );
+      if (result.exitCode === 0 && !result.stdout.trim()) {
+        results.push({
+          name: "Go-only pool NetworkPolicies",
+          status: "warn",
+          message:
+            "The local build declares Go-only pools, but none of their adapter NetworkPolicies exist in the namespace. Next.js Go route binaries listen on all pod interfaces.",
+          fix: "Configure networkPolicy.nodeCidrs and redeploy to restrict ingress to the pool front",
+        });
       }
     }
     results.push(

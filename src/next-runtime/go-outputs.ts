@@ -180,3 +180,65 @@ export function collectGoRouteOutputs(outputs: unknown): {
   }
   return { routes, executable: executables[0] };
 }
+
+/**
+ * True when a pool owns at least one route output and every output in it runs on the Go
+ * runtime (`route.go`). Such a pool can run the zero-Node distroless `go-front` image when
+ * an ext_proc routing tier is present to mint `x-internal-dispatch-proof`.
+ */
+export function isGoOnlyPool(pool: { outputs: ReadonlyArray<{ runtime?: unknown }> }): boolean {
+  return pool.outputs.length > 0 && pool.outputs.every((o) => o.runtime === "go");
+}
+
+/**
+ * Determine which pools qualify for the zero-Node distroless `go-front` image and identify
+ * the fallback Node pool Service for untrusted / body-capable requests.
+ *
+ * Requires `experimental.goRoutes`, per-pool images (not `shared-image`), an active
+ * ext_proc routing tier (GKE traffic extension or Envoy Gateway) so normal traffic arrives
+ * with a verified `x-internal-dispatch-proof`, AND at least one sibling Node pool to serve
+ * as the fallback for mutating requests under middleware, `/_not-found`, and `retention-cleanup`.
+ * Prefers a non-empty Node pool (`pool.outputs.length > 0`) as `fallbackNodePool`, falling back
+ * to any non-Go pool if all non-Go pools are empty. If an app has no Node pool at all, every
+ * Go pool stays on the Node pool image (`GoProcessManager`) so local Phase-1 routing works.
+ */
+export function resolveGoOnlyPools<T extends { outputs: ReadonlyArray<{ runtime?: unknown }> }>(
+  pools: ReadonlyMap<string, T>,
+  opts: {
+    goRoutesEnabled: boolean;
+    sharedImage: boolean;
+    hasRoutingService: boolean;
+  },
+): {
+  goOnlyPools: Set<string>;
+  fallbackNodePool: string | undefined;
+} {
+  let nonEmptyNodePool: string | undefined;
+  let anyNodePool: string | undefined;
+  const candidateGoOnlyPools: string[] = [];
+
+  for (const [poolName, pool] of pools) {
+    if (isGoOnlyPool(pool)) {
+      candidateGoOnlyPools.push(poolName);
+    } else {
+      if (anyNodePool === undefined) anyNodePool = poolName;
+      if (nonEmptyNodePool === undefined && pool.outputs.length > 0) {
+        nonEmptyNodePool = poolName;
+      }
+    }
+  }
+
+  const fallbackNodePool = nonEmptyNodePool ?? anyNodePool;
+  const goOnlyPools = new Set<string>();
+  if (
+    opts.goRoutesEnabled &&
+    !opts.sharedImage &&
+    opts.hasRoutingService &&
+    fallbackNodePool !== undefined
+  ) {
+    for (const poolName of candidateGoOnlyPools) {
+      goOnlyPools.add(poolName);
+    }
+  }
+  return { goOnlyPools, fallbackNodePool };
+}

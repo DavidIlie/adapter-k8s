@@ -16,6 +16,7 @@
   "files": [
     "dist",
     "docker",
+    "!docker/**/*_test.go",
     "docs",
     "plans/gitops-deployment-strategies.md",
     "skills",
@@ -68,7 +69,7 @@
     "build:routing-service": "node scripts/esbuild.mjs ./src/routing-service/index.ts --bundle --format=cjs --platform=node --outfile=./dist/routing-service.cjs --external:@next/routing",
     "build:cli": "node scripts/esbuild.mjs ./src/cli/index.ts --bundle --format=cjs --platform=node --outfile=./dist/cli.cjs --banner:js='#!/usr/bin/env node' && chmod +x ./dist/cli.cjs && cp ./integration/envoy.yaml ./dist/envoy.yaml",
     "build:cutover-job": "node scripts/esbuild.mjs ./src/cutover/job-main.ts --bundle --format=cjs --platform=node --outfile=./dist/cutover-job.cjs --banner:js='#!/usr/bin/env node' && chmod +x ./dist/cutover-job.cjs",
-    "build": "npm run build:clean && npm run build:types && npm run build:package && npm run build:pool-server && npm run build:cache-handler && npm run build:protos && npm run build:routing-service && npm run build:cli && npm run build:cutover-job && npm run build:middle-cache && npm run build:retention-cleanup",
+    "build": "npm run build:clean && npm run build:types && npm run build:package && npm run build:pool-server && npm run build:cache-handler && npm run build:protos && npm run build:routing-service && npm run build:cli && npm run build:cutover-job && npm run build:middle-cache && npm run build:go-front && npm run build:retention-cleanup",
     "prepack": "npm run build",
     "prepublishOnly": "npm run release:check",
     "release:check": "npm run fmt:check && npm run lint && npm run typecheck && npm run audit && npm test && npm run test:schema && npm run test:package",
@@ -80,6 +81,8 @@
     "typecheck": "tsc --noEmit",
     "build:middle-cache": "cp docker/middle-cache/main.go dist/middle-cache.go",
     "test:middle-cache": "cd docker/middle-cache && go test -race ./...",
+    "build:go-front": "cp docker/go-front/main.go dist/go-front.go",
+    "test:go-front": "cd docker/go-front && go test -race ./...",
     "test:e2e:continuity": "npm run build && E2E_CONTINUITY_BUILD=1 vitest run --config vitest.e2e-live.config.ts tests/e2e/live/continuity.test.ts",
     "build:retention-cleanup": "node scripts/esbuild.mjs ./src/retention-cleanup-main.ts --bundle --format=cjs --platform=node --outfile=./dist/retention-cleanup.cjs"
   },
@@ -90,7 +93,7 @@
     "@next/routing": "16.5.1",
     "@opentelemetry/api": "^1.9.0",
     "boxen": "^8.0.1",
-    "minimatch": "^10.2.4",
+    "minimatch": "^11.0.12",
     "redos-detector": "^6.1.4"
   },
   "devDependencies": {
@@ -107,7 +110,7 @@
     "oxfmt": "^0.72.0",
     "oxlint": "1.80.0",
     "typescript": "^6.0.2",
-    "vitest": "^4.1.1"
+    "vitest": "^4.1.12"
   },
   "peerDependencies": {
     "next": ">=16.3.8 <17.0.0"

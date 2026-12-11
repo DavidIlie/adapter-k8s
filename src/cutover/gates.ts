@@ -1059,17 +1059,21 @@ export async function waitReadyCapacity(
         "-l",
         `app.kubernetes.io/name=${releaseName},app.kubernetes.io/version=${safeBuildId},app.kubernetes.io/component!=routing-service`,
         "-o",
-        'jsonpath={range .items[*]}{.metadata.name}|{.status.phase}{"\\n"}{end}',
+        'jsonpath={range .items[*]}{.metadata.name}|{.status.phase}|{.metadata.labels.app\\.kubernetes\\.io/runtime}{"\\n"}{end}',
       ],
       { timeoutMs: EXEC_TIMEOUTS.kubectl },
     );
     if (newPods.exitCode === 0 && newPods.stdout.trim()) {
       const podLines = newPods.stdout.trim().split("\n");
       for (const line of podLines) {
-        const [podName, phase] = line.split("|");
+        const [podName, phase, runtime] = line.split("|");
         if (!podName) continue; // selector already scoped to this build's pool pods
         console.error(`  Pod ${podName}: ${phase}`);
-        if (ctx.allowExecDiagnostics !== false) {
+        if (runtime === "go") {
+          console.error(
+            `  Readiness (${POOL_READINESS_PATH}): skipped for distroless Go-only pod (no node binary); see pod logs below.`,
+          );
+        } else if (ctx.allowExecDiagnostics !== false) {
           // N32: probe the READINESS endpoint, not `/healthz`. `/healthz` returns a
           // hardcoded 200 before any routing or handler load — it cannot fail, so asking it
           // here told the operator nothing at exactly the moment they need something.

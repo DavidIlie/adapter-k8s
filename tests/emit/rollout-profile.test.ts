@@ -93,6 +93,17 @@ function targetChart(
   });
 }
 
+type DeploymentOptions = Parameters<typeof renderDeployment>[0];
+const poolYaml = (options: Partial<DeploymentOptions>): string =>
+  renderDeployment({ poolName: "web", buildId: "b1", releaseName: "site", ...options });
+/** A valid legacy config behind Envoy Gateway; tests add the key under test. */
+const GENERIC_CONFIG = {
+  pools: { web: { routes: ["appPages"] } },
+  provider: {
+    generic: { gateway: { hosts: [{ hostname: "app.example.com", tls: { enabled: false } }] } },
+  },
+};
+
 const poolPreStop = (yaml: string) =>
   /name: pool-server[^]*?command: \["\/bin\/sh", "-c", "sleep (\d+)"\]/.exec(yaml)?.[1];
 
@@ -197,13 +208,7 @@ describe("templates render the resolved profile", () => {
   };
 
   it("pool Deployment: every container's hook, the grace period and minReadySeconds", () => {
-    const yaml = renderDeployment({
-      poolName: "web",
-      buildId: "b1",
-      releaseName: "site",
-      middleCache: true,
-      rollout: profile,
-    });
+    const yaml = poolYaml({ middleCache: true, rollout: profile });
     expect(yaml).toContain("terminationGracePeriodSeconds: 45");
     expect(yaml).toContain("minReadySeconds: 5");
     // Google: "Containers without the hook will exit as soon as the Pod is deleted" — the
@@ -221,35 +226,19 @@ describe("templates render the resolved profile", () => {
   });
 
   it("sets the pool server's drain budget itself and refuses a user value", () => {
-    const yaml = renderDeployment({
-      poolName: "web",
-      buildId: "b1",
-      releaseName: "site",
-      rollout: profile,
-    });
+    const yaml = poolYaml({ rollout: profile });
     // 35s after preStop -> 17s of work, so the process exits before the kubelet's SIGKILL.
     expect(yaml.match(/name: ADAPTER_K8S_SHUTDOWN_GRACE_MS\n {14}value: "17000"/g)).toHaveLength(1);
     // Adapter-owned, and not by virtue of where user env happens to be rendered: Kubernetes
     // takes the LAST duplicate, so "ours comes later" would silently become "theirs wins" the
     // day the order changes. A user value is refused outright, at the template...
     expect(() =>
-      renderDeployment({
-        poolName: "web",
-        buildId: "b1",
-        releaseName: "site",
-        rollout: profile,
-        env: { ADAPTER_K8S_SHUTDOWN_GRACE_MS: "300000" },
-      }),
+      poolYaml({ rollout: profile, env: { ADAPTER_K8S_SHUTDOWN_GRACE_MS: "300000" } }),
     ).toThrow(
       /pool "web" env sets ADAPTER_K8S_SHUTDOWN_GRACE_MS, which the adapter sets itself.*raise rollout\.terminationGracePeriodSeconds/s,
     );
     // ...and at config load, for the top-level map and for a pool's.
-    const base = {
-      pools: { web: { routes: ["appPages"] } },
-      provider: {
-        generic: { gateway: { hosts: [{ hostname: "app.example.com", tls: { enabled: false } }] } },
-      },
-    };
+    const base = GENERIC_CONFIG;
     expect(() =>
       validateConfig({ ...base, env: { ADAPTER_K8S_SHUTDOWN_GRACE_MS: "300000" } }),
     ).toThrow(
@@ -280,12 +269,7 @@ describe("templates render the resolved profile", () => {
       // A WIDER window is how an operator gives long responses more time: it must follow.
       [{ preStopDrainSeconds: 15, terminationGracePeriodSeconds: 225, minReadySeconds: 0 }, 180],
     ] as const) {
-      const yaml = renderDeployment({
-        poolName: "web",
-        buildId: "b1",
-        releaseName: "site",
-        rollout,
-      });
+      const yaml = poolYaml({ rollout });
       expect(yaml, String(seconds)).toMatch(
         new RegExp(`name: ADAPTER_K8S_SHUTDOWN_GRACE_MS\\n {14}value: "${seconds * 1000}"`),
       );
@@ -314,17 +298,8 @@ describe("templates render the resolved profile", () => {
   });
 
   describe("compression preStop behavioural drain loop (real bash)", () => {
-    function extractEmittedPreStop(rollout: {
-      preStopDrainSeconds: number;
-      terminationGracePeriodSeconds: number;
-      minReadySeconds: number;
-    }): string {
-      const yaml = renderDeployment({
-        poolName: "web",
-        buildId: "b1",
-        releaseName: "site",
-        rollout,
-      });
+    function extractEmittedPreStop(rollout: NonNullable<DeploymentOptions["rollout"]>): string {
+      const yaml = poolYaml({ rollout });
       const m = /command: \["\/bin\/bash", "-c", ("[^]*?")\]/.exec(yaml);
       if (!m) throw new Error("compression preStop command not found");
       return JSON.parse(m[1]!) as string;
@@ -502,9 +477,7 @@ describe("templates render the resolved profile", () => {
       terminationGracePeriodSeconds: 60,
       minReadySeconds: 5,
     };
-    expect(() =>
-      renderDeployment({ poolName: "web", buildId: "b1", releaseName: "site", rollout: injected }),
-    ).toThrow(/rollout\.preStopDrainSeconds/);
+    expect(() => poolYaml({ rollout: injected })).toThrow(/rollout\.preStopDrainSeconds/);
     expect(() =>
       renderRoutingServiceDeployment({
         releaseName: "site",
@@ -551,30 +524,30 @@ describe("generateHelmChart picks the profile from what routes to the pods", () 
     expect(poolPreStop(yaml)).toBe("120");
   });
 
-  it("a kubernetesCluster target on Envoy Gateway gets the short profile on both tiers", () => {
-    const files = targetChart(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure: envoyExposure(),
-        routing: envoyNativeRouting({ gatewayClassName: "envoy" }),
-      }),
-    );
-    expect(poolPreStop(files["templates/web-deployment.yaml"]!)).toBe("15");
-    expect(files["templates/routing-service-deployment.yaml"]).toContain(
-      "terminationGracePeriodSeconds: 105",
-    );
-  });
-
-  it("a portable target gets the short profile", () => {
-    const files = targetChart(
-      defineTarget({
-        cluster: kubernetesCluster(),
-        exposure: envoyExposure(),
-        routing: portableRouting(),
-      }),
-    );
-    expect(poolPreStop(files["templates/web-deployment.yaml"]!)).toBe("15");
-  });
+  it.each([
+    ["Envoy-native", () => envoyNativeRouting({ gatewayClassName: "envoy" }), true],
+    ["portable", () => portableRouting(), false],
+  ])(
+    "a kubernetesCluster target with %s routing gets the short profile",
+    (_name, routing, hasRoutingTier) => {
+      const files = targetChart(
+        defineTarget({
+          cluster: kubernetesCluster(),
+          exposure: envoyExposure(),
+          routing: routing(),
+        }),
+      );
+      expect(poolPreStop(files["templates/web-deployment.yaml"]!)).toBe("15");
+      // Both tiers follow the same profile when the target has a routing tier at all.
+      if (hasRoutingTier) {
+        expect(files["templates/routing-service-deployment.yaml"]).toContain(
+          "terminationGracePeriodSeconds: 105",
+        );
+      } else {
+        expect(files["templates/routing-service-deployment.yaml"]).toBeUndefined();
+      }
+    },
+  );
 
   it("any GKE signal keeps the long profile, because guessing short there drops requests", () => {
     const files = targetChart(
@@ -617,12 +590,7 @@ describe("generateHelmChart picks the profile from what routes to the pods", () 
 });
 
 describe("validateConfig", () => {
-  const base = {
-    pools: { web: { routes: ["appPages"] } },
-    provider: {
-      generic: { gateway: { hosts: [{ hostname: "app.example.com", tls: { enabled: false } }] } },
-    },
-  };
+  const base = GENERIC_CONFIG;
 
   it("accepts a partial rollout block", () => {
     expect(() => validateConfig({ ...base, rollout: { preStopDrainSeconds: 5 } })).not.toThrow();

@@ -8,12 +8,12 @@ import {
   readFileSync,
   existsSync,
   realpathSync,
-  statSync,
 } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import { isIP } from "node:net";
+import type { Duplex } from "node:stream";
 import dns from "node:dns/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -50,6 +50,7 @@ import {
   assertValidRoutingManifest,
 } from "../routing-common.js";
 import { resolveNextDistDir } from "../next-runtime/dist-dir.js";
+import { resolveGoChildExecutable } from "../next-runtime/go-child-supervisor.js";
 import { startGoProxyForManifest, type GoProxyProcess } from "../next-runtime/go-proxy.js";
 import { fallbackIncrementalCacheOptions } from "../next-runtime/incremental-cache-options.js";
 import { resolveRouteCacheKey } from "../next-runtime/route-cache-key.js";
@@ -2132,6 +2133,23 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     middlewareMatchers,
     goProxy ? { goProxy } : undefined,
   );
+  async function resolveWithClientSignal<T>(
+    client: ServerResponse | Duplex,
+    resolve: (signal?: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    if (!goProxy) return resolve();
+    const controller = new AbortController();
+    const onClose = () => controller.abort();
+    // IncomingMessage's close can fire as soon as its body has been consumed.
+    // Watch the response or upgrade socket for an actual client disconnect.
+    client.once("close", onClose);
+    if (client.destroyed) onClose();
+    try {
+      return await resolve(controller.signal);
+    } finally {
+      client.off("close", onClose);
+    }
+  }
   const runsMiddleware = !!(middlewareModule || edgeMiddlewareRunner || goProxy);
   let cachedAppRequire: NodeRequire | undefined;
   const getAppRequire = (): NodeRequire => {
@@ -2373,14 +2391,17 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
           `rebuild with a matching adapter version`,
       );
     }
-    const executablePath = path.resolve(process.cwd(), relative);
-    const fromCwd = path.relative(process.cwd(), executablePath);
-    if (!fromCwd || fromCwd.startsWith("..") || path.isAbsolute(fromCwd)) {
-      throw new Error(`Pool manifest goRoutesExecutable escapes the application directory`);
-    }
-    if (!statSync(executablePath, { throwIfNoEntry: false })?.isFile()) {
-      throw new Error(`Go route executable not found: ${executablePath}`);
-    }
+    const executablePath = resolveGoChildExecutable(process.cwd(), relative, {
+      label: "Go route",
+      manifestLabel: "pool manifest",
+      wrapError: (message, cause) =>
+        new Error(
+          message.includes("escapes the app directory")
+            ? `Pool manifest goRoutesExecutable escapes the application directory: ${relative}`
+            : message,
+          cause !== undefined ? { cause } : undefined,
+        ),
+    });
     goRuntime = new GoProcessManager({
       executablePath,
       cwd: process.cwd(),
@@ -3100,13 +3121,17 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
         delete req.headers[header];
         headers.delete(header);
       }
-      const resolution = await resolvePlatformRequest(
-        resolver,
-        url,
-        headers,
-        req.method ?? "GET",
-        createBufferedStream(bodyBuffer),
+      const resolution = await resolveWithClientSignal(res, (signal) =>
+        resolvePlatformRequest(
+          resolver,
+          url,
+          headers,
+          req.method ?? "GET",
+          createBufferedStream(bodyBuffer),
+          signal,
+        ),
       );
+      if (res.destroyed) return;
       if (resolution.kind !== "continue-platform") {
         // N3: if middleware/rewrite steered /_next/image to a render, restore draft policy.
         const targetIsPlain =
@@ -3691,17 +3716,21 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     }
 
     // Phase 1: resolve route locally
-    const resolution = await resolver.resolve(
-      pagesDataRoutingUrl ?? url,
-      headers,
-      req.method ?? "GET",
-      createBufferedStream(bodyBuffer),
-      undefined,
-      undefined,
-      undefined,
-      // The target as the client sent it, for a `proxy.go` build (see resolve.ts).
-      req.url ?? "/",
+    const resolution = await resolveWithClientSignal(res, (signal) =>
+      resolver.resolve(
+        pagesDataRoutingUrl ?? url,
+        headers,
+        req.method ?? "GET",
+        createBufferedStream(bodyBuffer),
+        undefined,
+        undefined,
+        undefined,
+        // The target as the client sent it, for a `proxy.go` build (see resolve.ts).
+        req.url ?? "/",
+        signal,
+      ),
     );
+    if (res.destroyed) return;
     // The explicit app-owned cache-control discovered by local resolution (next.config
     // headers() / middleware response headers) — the forced-cache wrapper reads this at
     // writeHead time, which always happens after this point (Phase 2 populated it from
@@ -3794,7 +3823,20 @@ export async function startPoolServer(): Promise<ReturnType<typeof createPoolSer
     onUpgrade: (req, socket, head) =>
       handleWebSocketUpgrade(
         {
-          resolve: (url, headers, method, body) => resolver.resolve(url, headers, method, body),
+          resolve: (url, headers, method, body) =>
+            resolveWithClientSignal(socket, (signal) =>
+              resolver.resolve(
+                url,
+                headers,
+                method,
+                body,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                signal,
+              ),
+            ),
           handlerLoader,
           poolName,
           releaseName,

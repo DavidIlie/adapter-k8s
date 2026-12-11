@@ -17,10 +17,31 @@ import {
   mockRouting,
 } from "./helpers/mock-outputs.js";
 import type { PoolDefinition } from "../src/types.js";
-import { conditionRegex, type RouteHasCondition } from "../src/routing-common.js";
+import { conditionRegex, lookupPool, type RouteHasCondition } from "../src/routing-common.js";
+
+/** `buildRoutingManifest` with the boilerplate every case shares; a case names only what it varies. */
+const manifestFor = (overrides: Record<string, unknown> = {}) =>
+  buildRoutingManifest({
+    routing: mockRouting(),
+    outputs: mockOutputs({}),
+    pools: new Map<string, PoolDefinition>(),
+    buildId: "test123",
+    basePath: "",
+    i18n: null,
+    nextVersion: "16.2.0",
+    projectDir: "/app",
+    ...overrides,
+  } as any);
+
+/** One `ssr` pool owning the first app page of `outputs`. */
+const ssrPools = (outputs: ReturnType<typeof mockOutputs>) =>
+  new Map<string, PoolDefinition>([
+    ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
+  ]);
 
 describe("collectOutputPathnames", () => {
-  it("collects unique sorted pathnames from all output types", () => {
+  it("collectOutputPathnames collects unique sorted pathnames and aliases the Pages '/index' root as '/'", () => {
+    // collects unique sorted pathnames from all output types
     const outputs = mockOutputs({
       appPages: [mockAppPage({ pathname: "/about" }), mockAppPage({ pathname: "/" })],
       appRoutes: [mockAppRoute({ pathname: "/api/hello" })],
@@ -28,17 +49,17 @@ describe("collectOutputPathnames", () => {
     });
     const result = collectOutputPathnames(outputs);
     expect(result).toEqual(["/", "/_next/static/chunk.js", "/about", "/api/hello"]);
-  });
-
-  it("adds the public '/' alias for the Pages Router '/index' root output", () => {
-    const outputs = mockOutputs({
-      appPages: [mockAppPage({ pathname: "/index" }), mockAppPage({ pathname: "/about" })],
-    });
-    const result = collectOutputPathnames(outputs);
-    // both the internal "/index" key and the public "/" the request arrives as
-    expect(result).toContain("/");
-    expect(result).toContain("/index");
-    expect(result).toContain("/about");
+    {
+      // adds the public '/' alias for the Pages Router '/index' root output
+      const outputs = mockOutputs({
+        appPages: [mockAppPage({ pathname: "/index" }), mockAppPage({ pathname: "/about" })],
+      });
+      const result = collectOutputPathnames(outputs);
+      // both the internal "/index" key and the public "/" the request arrives as
+      expect(result).toContain("/");
+      expect(result).toContain("/index");
+      expect(result).toContain("/about");
+    }
   });
 });
 
@@ -87,16 +108,12 @@ describe("buildRoutingManifest", () => {
       ],
     ]);
 
-    const manifest = buildRoutingManifest({
-      routing: mockRouting(),
+    const manifest = manifestFor({
       outputs,
       pools,
       buildId: "b",
-      basePath: "",
-      i18n: null,
       trailingSlash: false,
       nextVersion: "16.3.8",
-      projectDir: "/app",
     });
 
     expect(manifest.poolResponseHeadTimeouts).toEqual({ ssr: 15_000 });
@@ -112,20 +129,14 @@ describe("buildRoutingManifest", () => {
         appPages: [mockAppPage({ pathname: "/" })],
         middleware: { pathname: "/_middleware", ...middleware } as any,
       });
-      const pools = new Map<string, PoolDefinition>([
-        ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
-      ]);
-      return buildRoutingManifest({
-        routing: mockRouting(),
+      const pools = ssrPools(outputs);
+      return manifestFor({
         outputs,
         pools,
         buildId: "b",
-        basePath: "",
-        i18n: null,
         trailingSlash: false,
         nextVersion: "16.5.1",
-        projectDir: "/app",
-      } as any).middleware;
+      }).middleware;
     };
 
     it("records a proxy.go executable relative to the app directory, matchers intact", () => {
@@ -183,20 +194,8 @@ describe("buildRoutingManifest", () => {
         },
       } as any,
     });
-    const pools = new Map<string, PoolDefinition>([
-      ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
-    ]);
-    const manifest = buildRoutingManifest({
-      routing: mockRouting(),
-      outputs,
-      pools,
-      buildId: "b",
-      basePath: "",
-      i18n: null,
-      trailingSlash: false,
-      nextVersion: "16.2.0",
-      projectDir: "/app",
-    } as any);
+    const pools = ssrPools(outputs);
+    const manifest = manifestFor({ outputs, pools, buildId: "b", trailingSlash: false });
     expect(manifest.middleware?.matchers).toEqual([
       {
         regexp: "^\\/only-here$",
@@ -223,53 +222,36 @@ describe("buildRoutingManifest", () => {
           },
         } as any,
       });
-      const pools = new Map<string, PoolDefinition>([
-        ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
-      ]);
-      return () =>
-        buildRoutingManifest({
-          routing: mockRouting(),
-          outputs,
-          pools,
-          buildId: "b",
-          basePath: "",
-          i18n: null,
-          trailingSlash: false,
-          nextVersion: "16.2.0",
-          projectDir: "/app",
-        } as any);
+      const pools = ssrPools(outputs);
+      return () => manifestFor({ outputs, pools, buildId: "b", trailingSlash: false });
     }
 
-    it("THROWS naming the matcher, the field, the key and the pattern", () => {
+    it("a pathological has/missing pattern throws, naming matcher, field, key and pattern and explaining the consequence", () => {
+      // THROWS naming the matcher, the field, the key and the pattern
       expect(buildWithCondition({ type: "header", key: "x-tier", value: "^(a+)+$" })).toThrow(
         /Middleware matcher "\/gated" has an unevaluatable has\.header condition on "x-tier": "\^\(a\+\)\+\$"/,
       );
-    });
-
-    it("explains the consequence rather than just refusing", () => {
+      // explains the consequence rather than just refusing
       // The message has to say what WOULD have happened, because the failure mode it prevents
       // (exact-match degradation ⇒ middleware skipped for requests that should run it) is not
       // something an author would guess from "invalid pattern".
       expect(buildWithCondition({ type: "header", key: "x", value: "^(a+)+$" })).toThrow(
         /EXACT string comparison, silently narrowing which requests run middleware/,
       );
-    });
-
-    it("checks `missing` conditions too, not only `has`", () => {
+      // checks `missing` conditions too, not only `has`
       expect(buildWithCondition({ type: "cookie", key: "sid", value: "(x*)*" }, "missing")).toThrow(
         /unevaluatable missing\.cookie condition on "sid"/,
       );
     });
 
-    it("rejects quantified alternation before `(a|aa)+` reaches a request value", () => {
+    it("rejects quantified alternation and ambiguous adjacent repetitions", () => {
+      // rejects quantified alternation before `(a|aa)+` reaches a request value
       for (const value of ["(a|aa)+", "(aa|a)*", "((?:ab|aba)){2,}"]) {
         expect(buildWithCondition({ type: "query", key: "value", value }), value).toThrow(
           /quantified group containing alternation/,
         );
       }
-    });
-
-    it("rejects ambiguous adjacent repetitions found by bounded automaton analysis", () => {
+      // rejects ambiguous adjacent repetitions found by bounded automaton analysis
       for (const value of ["a*a*a*a*a*b", "a.*a.*a.*a.*a.*b"]) {
         expect(buildWithCondition({ type: "header", key: "x-value", value }), value).toThrow(
           /bounded automaton analysis/,
@@ -277,11 +259,10 @@ describe("buildRoutingManifest", () => {
       }
     });
 
-    it("allows a presence-only condition (no value is ever compiled)", () => {
+    it("allows presence-only conditions and ordinary patterns", () => {
+      // allows a presence-only condition (no value is ever compiled)
       expect(buildWithCondition({ type: "header", key: "x-tier" })).not.toThrow();
-    });
-
-    it("allows ordinary patterns, including a single quantifier", () => {
+      // allows ordinary patterns, including a single quantifier
       for (const value of ["beta", "^(beta|canary)$", "^v[0-9]+$", "a+", "^.*$"]) {
         expect(buildWithCondition({ type: "query", key: "flag", value })).not.toThrow();
       }
@@ -608,16 +589,7 @@ describe("buildRoutingManifest", () => {
       ["web", { name: "web", outputs: [webPage], config: { routes: ["appPages"] } }],
       ["blog", { name: "blog", outputs: [blogTemplate], config: { routes: ["/blog/**"] } }],
     ]);
-    const manifest = buildRoutingManifest({
-      routing: mockRouting(),
-      outputs,
-      pools,
-      buildId: "test123",
-      basePath: "",
-      i18n: null,
-      nextVersion: "16.2.0",
-      projectDir: "/app",
-    });
+    const manifest = manifestFor({ outputs, pools });
 
     expect(manifest.poolAssignments["/blog/hello"]).toBe("blog");
   });
@@ -638,19 +610,8 @@ describe("buildRoutingManifest", () => {
         }),
       ],
     });
-    const pools = new Map<string, PoolDefinition>([
-      ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
-    ]);
-    const manifest = buildRoutingManifest({
-      routing: mockRouting(),
-      outputs,
-      pools,
-      buildId: "test123",
-      basePath: "",
-      i18n: null,
-      nextVersion: "16.2.0",
-      projectDir: "/app",
-    });
+    const pools = ssrPools(outputs);
+    const manifest = manifestFor({ outputs, pools });
 
     expect(manifest.pprRoutes["/dashboard"]).toEqual({
       postponedState: "abc123",
@@ -678,19 +639,8 @@ describe("buildRoutingManifest", () => {
         }),
       ],
     });
-    const pools = new Map<string, PoolDefinition>([
-      ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
-    ]);
-    const manifest = buildRoutingManifest({
-      routing: mockRouting(),
-      outputs,
-      pools,
-      buildId: "test123",
-      basePath: "",
-      i18n: null,
-      nextVersion: "16.2.0",
-      projectDir: "/app",
-    });
+    const pools = ssrPools(outputs);
+    const manifest = manifestFor({ outputs, pools });
 
     expect(manifest.pprRoutes["/dashboard"]).toEqual({
       postponedState: "abc123",
@@ -718,19 +668,8 @@ describe("buildRoutingManifest", () => {
         }),
       ],
     });
-    const pools = new Map<string, PoolDefinition>([
-      ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
-    ]);
-    const manifest = buildRoutingManifest({
-      routing: mockRouting(),
-      outputs,
-      pools,
-      buildId: "test123",
-      basePath: "",
-      i18n: null,
-      nextVersion: "16.2.0",
-      projectDir: "/app",
-    });
+    const pools = ssrPools(outputs);
+    const manifest = manifestFor({ outputs, pools });
 
     expect(manifest.pprRoutes["/partial"]).toBeUndefined();
   });
@@ -810,9 +749,7 @@ describe("buildRoutingManifest", () => {
         appPages: [mockAppPage({ pathname: "/x/[id]" })],
         prerenders,
       });
-      const pools = new Map<string, PoolDefinition>([
-        ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
-      ]);
+      const pools = ssrPools(outputs);
       return buildRoutingManifest({
         routing: mockRouting(),
         outputs,
@@ -850,9 +787,10 @@ describe("buildRoutingManifest", () => {
       });
     });
 
-    // prerender-manifest.json keys routes without the basePath; adapter outputs carry it. A raw
-    // lookup missed every template of a basePath app (Next 16.5 e2e adapter-route-navigation).
-    it("matches prerender-manifest routes under a basePath", () => {
+    it("matches prerender-manifest routes under a basePath, including prefixed output pathnames", () => {
+      // matches prerender-manifest routes under a basePath
+      // prerender-manifest.json keys routes without the basePath; adapter outputs carry it. A raw
+      // lookup missed every template of a basePath app (Next 16.5 e2e adapter-route-navigation).
       writePrerenderManifest({
         dynamicRoutes: { "/[team]/x/[id]": { fallbackRootParams: ["team"] } },
       });
@@ -863,37 +801,40 @@ describe("buildRoutingManifest", () => {
       expect(manifest.pprCapableRoutes).toEqual({
         "/base/[team]/x/[id]": { rootParams: ["team"] },
       });
-    });
-
-    it("matches basePath-prefixed output pathnames against the basePath-free manifest", () => {
-      // build-complete.ts prefixes output pathnames with basePath; prerender-manifest keys are
-      // unprefixed (G10).
-      writePrerenderManifest({
-        dynamicRoutes: { "/[lang]/x/[id]": { fallbackRootParams: ["lang"] } },
-      });
-      const outputs = mockOutputs({
-        appPages: [mockAppPage({ pathname: "/docs/[lang]/x/[id]" })],
-        prerenders: [
-          template("/docs/[lang]/x/[id]", 1),
-          rscSibling("/docs/[lang]/x/[id]", 1, undefined),
-        ],
-      });
-      const pools = new Map<string, PoolDefinition>([
-        ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
-      ]);
-      const manifest = buildRoutingManifest({
-        routing: mockRouting(),
-        outputs,
-        pools,
-        buildId: "test123",
-        basePath: "/docs",
-        i18n: null,
-        nextVersion: "16.2.0",
-        projectDir: dir,
-      });
-      expect(manifest.pprCapableRoutes).toEqual({
-        "/docs/[lang]/x/[id]": { rootParams: ["lang"] },
-      });
+      {
+        // matches basePath-prefixed output pathnames against the basePath-free manifest
+        // build-complete.ts prefixes output pathnames with basePath; prerender-manifest keys are
+        // unprefixed (G10).
+        writePrerenderManifest({
+          dynamicRoutes: { "/[lang]/x/[id]": { fallbackRootParams: ["lang"] } },
+        });
+        const outputs = mockOutputs({
+          appPages: [mockAppPage({ pathname: "/docs/[lang]/x/[id]" })],
+          prerenders: [
+            template("/docs/[lang]/x/[id]", 1),
+            rscSibling("/docs/[lang]/x/[id]", 1, undefined),
+          ],
+        });
+        const pools = new Map<string, PoolDefinition>([
+          [
+            "ssr",
+            { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } },
+          ],
+        ]);
+        const manifest = buildRoutingManifest({
+          routing: mockRouting(),
+          outputs,
+          pools,
+          buildId: "test123",
+          basePath: "/docs",
+          i18n: null,
+          nextVersion: "16.2.0",
+          projectDir: dir,
+        });
+        expect(manifest.pprCapableRoutes).toEqual({
+          "/docs/[lang]/x/[id]": { rootParams: ["lang"] },
+        });
+      }
     });
 
     // DISJOINT from pprRoutes, not a superset: a shell-bearing entry is already driven
@@ -967,19 +908,8 @@ describe("buildRoutingManifest", () => {
 
   it("places rsc inside routeGraph", () => {
     const outputs = mockOutputs({ appPages: [mockAppPage({ pathname: "/" })] });
-    const pools = new Map<string, PoolDefinition>([
-      ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
-    ]);
-    const manifest = buildRoutingManifest({
-      routing: mockRouting(),
-      outputs,
-      pools,
-      buildId: "test123",
-      basePath: "",
-      i18n: null,
-      nextVersion: "16.2.0",
-      projectDir: "/app",
-    });
+    const pools = ssrPools(outputs);
+    const manifest = manifestFor({ outputs, pools });
 
     expect(manifest.routeGraph.rsc).toBeDefined();
     expect(manifest.routeGraph.rsc.header).toBe("RSC");
@@ -1005,19 +935,8 @@ describe("allowQuery on PPR manifest entries (matrix key registry)", () => {
         }),
       ],
     });
-    const pools = new Map<string, PoolDefinition>([
-      ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
-    ]);
-    const manifest = buildRoutingManifest({
-      routing: mockRouting(),
-      outputs,
-      pools,
-      buildId: "test123",
-      basePath: "",
-      i18n: null,
-      nextVersion: "16.2.0",
-      projectDir: "/app",
-    });
+    const pools = ssrPools(outputs);
+    const manifest = manifestFor({ outputs, pools });
     expect((manifest.pprRoutes["/m/[lang]/[id]"] as any)?.allowQuery).toEqual(["lang"]);
   });
 });
@@ -1038,9 +957,7 @@ describe("buildRoutingManifest public files", () => {
       writeFileSync(nodePath.join(projectDir, "public", "another.txt"), "some text");
       writeFileSync(nodePath.join(projectDir, "public", "static", "data.txt"), "some data...");
       const outputs = mockOutputs({ appPages: [mockAppPage({ pathname: "/hello" })] });
-      const pools = new Map<string, PoolDefinition>([
-        ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
-      ]);
+      const pools = ssrPools(outputs);
       const manifest = buildRoutingManifest({
         routing: mockRouting(),
         outputs,
@@ -1071,9 +988,7 @@ describe("buildRoutingManifest public files", () => {
       const outputs = mockOutputs({
         appPages: [mockAppPage({ pathname: "/basepath/hello" })],
       });
-      const pools = new Map<string, PoolDefinition>([
-        ["ssr", { name: "ssr", outputs: [outputs.appPages[0]!], config: { routes: ["appPages"] } }],
-      ]);
+      const pools = ssrPools(outputs);
 
       // 1) basePath without i18n: ONLY basePath-prefixed entries (no unprefixed /file.txt, no locale entries)
       const bpOnly = buildRoutingManifest({
@@ -1460,5 +1375,50 @@ describe("separateConfigSetCookies", () => {
     >[0];
     separateConfigSetCookies(untouched, dir, dir);
     expect(untouched.beforeMiddleware).toEqual(compiled());
+  });
+});
+
+describe("buildRoutingManifest — Go-only pool listed first", () => {
+  it("prefers the first non-Go-only pool as defaultPool for static/error/unmatched paths", () => {
+    const goRoute = {
+      ...mockAppRoute({ id: "/api/go", pathname: "/api/go" }),
+      runtime: "go",
+    } as never;
+    const page = mockAppPage({ pathname: "/" });
+    const staticAsset = mockStaticFile({ pathname: "/_next/static/app.js" });
+    const notFound = mockStaticFile({ pathname: "/404" });
+    const serverError = mockStaticFile({ pathname: "/500" });
+    const outputs = mockOutputs({
+      appPages: [page],
+      appRoutes: [goRoute],
+      staticFiles: [staticAsset, notFound, serverError],
+    });
+    const pools = new Map<string, PoolDefinition>([
+      ["go", { name: "go", outputs: [goRoute], config: { routes: ["/api/go"] } }],
+      ["web", { name: "web", outputs: [page], config: { routes: ["**"] } }],
+    ]);
+
+    const manifest = manifestFor({
+      outputs,
+      pools,
+      buildId: "b",
+      trailingSlash: false,
+      nextVersion: "16.5.1",
+    });
+
+    expect(manifest.defaultPool).toBe("web");
+    expect(manifest.poolAssignments["/api/go"]).toBe("go");
+    expect(manifest.poolAssignments["/_next/static/app.js"]).toBe("web");
+    expect(manifest.poolAssignments["/404"]).toBe("web");
+    expect(manifest.poolAssignments["/500"]).toBe("web");
+    expect(
+      lookupPool(
+        manifest.poolAssignments,
+        undefined,
+        "/does-not-exist",
+        undefined,
+        manifest.defaultPool,
+      ),
+    ).toBe("web");
   });
 });

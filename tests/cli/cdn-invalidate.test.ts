@@ -29,94 +29,73 @@ function fakeRunner(routes: Array<[string, ReturnType<typeof ok>]>): {
 }
 
 describe("resolveCdnUrlMaps", () => {
-  it("resolves the url-map from the release IP via forwarding rule + https proxy", async () => {
-    const { run } = fakeRunner([
+  it("N27: resolves and deduplicates every http/https url-map behind the release IP, tolerating one unreadable proxy", async () => {
+    const dual = fakeRunner([
       ["addresses describe", ok("34.1.2.3")],
-      ["forwarding-rules list", ok("https://www.googleapis.com/x/targetHttpsProxies/rel-proxy")],
-      ["target-https-proxies describe", ok("https://www.googleapis.com/x/urlMaps/rel-urlmap")],
+      [
+        "forwarding-rules list",
+        ok(
+          ".../targetHttpProxies/rel-http\n.../targetHttpsProxies/rel-https\n.../targetHttpsProxies/rel-https-2\n",
+        ),
+      ],
+      ["target-http-proxies describe", ok(".../urlMaps/rel-redirect-map")],
+      ["target-https-proxies describe", ok(".../urlMaps/rel-main-map")],
     ]);
-    expect(await resolveCdnUrlMaps("proj", "rel", run)).toEqual(["rel-urlmap"]);
-  });
-
-  it("N27: resolves EVERY url-map behind the IP (http:80 + https:443 have different route sets)", async () => {
-    // The chart provisions both forwarding rules on the release IP, and
-    // `forwarding-rules list` ordering is unspecified — returning only the first hit
-    // could purge the redirect-only map while every stale entry keeps serving.
-    const run: Runner = async (_cmd, args) => {
-      const j = args.join(" ");
-      if (j.includes("addresses describe")) return ok("34.1.2.3");
-      if (j.includes("forwarding-rules list")) {
-        return ok(".../targetHttpProxies/rel-http\n.../targetHttpsProxies/rel-https\n");
-      }
-      if (j.includes("target-http-proxies describe")) return ok(".../urlMaps/rel-redirect-map");
-      if (j.includes("target-https-proxies describe")) return ok(".../urlMaps/rel-main-map");
-      return fail("unexpected: " + j);
-    };
-    expect(await resolveCdnUrlMaps("proj", "rel", run)).toEqual([
+    expect(await resolveCdnUrlMaps("proj", "rel", dual.run)).toEqual([
       "rel-redirect-map",
       "rel-main-map",
     ]);
-  });
 
-  it("N27: de-duplicates when several forwarding rules share one url-map", async () => {
-    const run: Runner = async (_cmd, args) => {
-      const j = args.join(" ");
-      if (j.includes("addresses describe")) return ok("34.1.2.3");
-      if (j.includes("forwarding-rules list")) {
-        return ok(".../targetHttpsProxies/a\n.../targetHttpsProxies/b\n");
-      }
-      if (j.includes("target-https-proxies describe")) return ok(".../urlMaps/same-map");
-      return fail("unexpected: " + j);
-    };
-    expect(await resolveCdnUrlMaps("proj", "rel", run)).toEqual(["same-map"]);
-  });
-
-  it("N27: one unreadable proxy does not hide the other maps", async () => {
-    const run: Runner = async (_cmd, args) => {
-      const j = args.join(" ");
-      if (j.includes("addresses describe")) return ok("34.1.2.3");
-      if (j.includes("forwarding-rules list")) {
-        return ok(".../targetHttpProxies/rel-http\n.../targetHttpsProxies/rel-https\n");
-      }
-      if (j.includes("target-http-proxies describe")) return fail("permission denied");
-      if (j.includes("target-https-proxies describe")) return ok(".../urlMaps/rel-main-map");
-      return fail("unexpected: " + j);
-    };
-    expect(await resolveCdnUrlMaps("proj", "rel", run)).toEqual(["rel-main-map"]);
-  });
-
-  it("returns nothing when the address describe fails", async () => {
-    const { run } = fakeRunner([["addresses describe", fail()]]);
-    expect(await resolveCdnUrlMaps("proj", "rel", run)).toEqual([]);
-  });
-
-  it("returns nothing when forwarding-rules list fails", async () => {
-    const { run } = fakeRunner([
+    const partial = fakeRunner([
       ["addresses describe", ok("34.1.2.3")],
-      ["forwarding-rules list", fail()],
+      [
+        "forwarding-rules list",
+        ok(".../targetHttpProxies/rel-http\n.../targetHttpsProxies/rel-https\n"),
+      ],
+      ["target-http-proxies describe", fail("permission denied")],
+      ["target-https-proxies describe", ok(".../urlMaps/rel-main-map")],
     ]);
-    expect(await resolveCdnUrlMaps("proj", "rel", run)).toEqual([]);
+    expect(await resolveCdnUrlMaps("proj", "rel", partial.run)).toEqual(["rel-main-map"]);
   });
 
-  it("returns nothing (not a wrong guess) for an unknown target type", async () => {
-    const { run, calls } = fakeRunner([
+  it("returns empty when address, forwarding rules, proxy describe, or target type cannot be resolved", async () => {
+    expect(
+      await resolveCdnUrlMaps("proj", "rel", fakeRunner([["addresses describe", fail()]]).run),
+    ).toEqual([]);
+
+    expect(
+      await resolveCdnUrlMaps(
+        "proj",
+        "rel",
+        fakeRunner([
+          ["addresses describe", ok("34.1.2.3")],
+          ["forwarding-rules list", fail()],
+        ]).run,
+      ),
+    ).toEqual([]);
+
+    const unknown = fakeRunner([
       ["addresses describe", ok("34.1.2.3")],
       ["forwarding-rules list", ok("https://www.googleapis.com/x/targetGrpcProxies/rel-proxy")],
     ]);
-    expect(await resolveCdnUrlMaps("proj", "rel", run)).toEqual([]);
-    // never attempted a describe on the unknown target
+    expect(await resolveCdnUrlMaps("proj", "rel", unknown.run)).toEqual([]);
     expect(
-      calls.some((c) => c.join(" ").includes("describe") && c.join(" ").includes("rel-proxy")),
+      unknown.calls.some(
+        (c) => c.join(" ").includes("describe") && c.join(" ").includes("rel-proxy"),
+      ),
     ).toBe(false);
-  });
 
-  it("returns nothing when the proxy describe fails to yield a url-map", async () => {
-    const { run } = fakeRunner([
-      ["addresses describe", ok("34.1.2.3")],
-      ["forwarding-rules list", ok(".../targetHttpProxies/rel-proxy")],
-      ["target-http-proxies describe", fail()],
-    ]);
-    expect(await resolveCdnUrlMaps("proj", "rel", run)).toEqual([]);
+    expect(
+      await resolveCdnUrlMaps(
+        "proj",
+        "rel",
+        fakeRunner([
+          ["addresses describe", ok("34.1.2.3")],
+          ["forwarding-rules list", ok(".../targetHttpProxies/rel-proxy")],
+          ["target-http-proxies describe", fail()],
+        ]).run,
+      ),
+    ).toEqual([]);
   });
 });
 
@@ -141,21 +120,142 @@ describe("invalidateCdnBuildTag", () => {
   const invalidateCall = (calls: string[][]) =>
     calls.find((c) => c.includes("invalidate-cdn-cache"));
 
-  it("F3: reports a skipped (unreadable) proxy and never claims the purge is complete", async () => {
-    // The redirect proxy is readable, the serving proxy is not. Before, the serving map was
-    // skipped silently and the run printed "complete ✓ (1 url-map)": the N27 failure without
-    // the throw that used to expose it.
-    const run: Runner = async (_cmd, args) => {
+  it("M13: invalidates the recorded tag synchronously with a 10-minute timeout (never guessing current derivation)", async () => {
+    writeFileSync(
+      path.join(dir, "cdn-invalidation.json"),
+      JSON.stringify({ invalidateOnDeploy: true }),
+    );
+    const recorded = `build-${"ab".repeat(32)}`;
+    expect(recorded).not.toBe(cdnTagForBuildId("old42"));
+
+    const calls: string[][] = [];
+    const seenOpts: Array<{ timeoutMs?: number }> = [];
+    const run: Runner = async (_cmd, args, opts) => {
+      calls.push(args);
       const j = args.join(" ");
-      if (j.includes("addresses describe")) return ok("34.1.2.3");
-      if (j.includes("forwarding-rules list")) {
-        return ok(".../targetHttpProxies/rel-http\n.../targetHttpsProxies/rel-https\n");
+      if (j.includes("invalidate-cdn-cache")) {
+        seenOpts.push(opts ?? {});
+        return ok("Completed invalidation");
       }
-      if (j.includes("target-http-proxies describe")) return ok(".../urlMaps/rel-redirect-map");
-      if (j.includes("target-https-proxies describe")) return fail("HTTP 503 backendError");
-      if (j.includes("invalidate-cdn-cache")) return ok("Completed invalidation");
+      if (j.includes("addresses describe")) return ok("34.1.2.3");
+      if (j.includes("forwarding-rules list")) return ok(".../targetHttpsProxies/p");
+      if (j.includes("target-https-proxies describe")) return ok(".../urlMaps/um");
       return fail("unexpected: " + j);
     };
+
+    await invalidateCdnBuildTag({
+      projectId: "proj-12345",
+      releaseName: "rel",
+      outputDir: dir,
+      buildId: "old42",
+      recordedTag: recorded,
+      run,
+      log,
+    });
+
+    const call = invalidateCall(calls)!;
+    expect(call).toEqual(expect.arrayContaining([`--tags=${recorded}`, "um"]));
+    expect(call).not.toContain("--async");
+    expect(call.join(" ")).not.toContain(cdnTagForBuildId("old42"));
+    expect(call.join(" ")).not.toContain("--path");
+    expect(seenOpts).toEqual([{ timeoutMs: 10 * 60 * 1000 }]);
+  });
+
+  it("M13: falls back to full --path=/* purge when recordedTag is missing or malformed (never splicing untrusted tags)", async () => {
+    const missing = fakeRunner(happyRoutes);
+    await invalidateCdnBuildTag({
+      projectId: "proj-12345",
+      releaseName: "rel",
+      outputDir: dir,
+      buildId: "old42",
+      run: missing.run,
+      log,
+    });
+    const missingCall = invalidateCall(missing.calls)!;
+    expect(missingCall).toContain("--path=/*");
+    expect(missingCall.join(" ")).not.toContain("--tags");
+    expect(missingCall.join(" ")).not.toContain(cdnTagForBuildId("old42"));
+    expect(logs.some((l) => /full purge/.test(l))).toBe(true);
+
+    logs.length = 0;
+    const malformed = fakeRunner(happyRoutes);
+    await invalidateCdnBuildTag({
+      projectId: "proj-12345",
+      releaseName: "rel",
+      outputDir: dir,
+      buildId: "old42",
+      recordedTag: "build-XYZ,evil-tag",
+      run: malformed.run,
+      log,
+    });
+    const malformedCall = invalidateCall(malformed.calls)!;
+    expect(malformedCall).toContain("--path=/*");
+    expect(malformedCall.join(" ")).not.toContain("evil");
+    expect(logs.some((l) => /malformed/.test(l))).toBe(true);
+  });
+
+  it("N27: purges every url-map behind the IP and continues non-fatally if one map fails", async () => {
+    const makeMultiRunner = (failRedirect: boolean) => {
+      const invalidated: string[] = [];
+      const run: Runner = async (_cmd, args) => {
+        const j = args.join(" ");
+        if (j.includes("addresses describe")) return ok("34.1.2.3");
+        if (j.includes("forwarding-rules list")) {
+          return ok(".../targetHttpProxies/rel-http\n.../targetHttpsProxies/rel-https\n");
+        }
+        if (j.includes("target-http-proxies describe")) return ok(".../urlMaps/rel-redirect-map");
+        if (j.includes("target-https-proxies describe")) return ok(".../urlMaps/rel-main-map");
+        if (j.includes("invalidate-cdn-cache")) {
+          const map = args[args.indexOf("invalidate-cdn-cache") + 1]!;
+          invalidated.push(map);
+          return failRedirect && map === "rel-redirect-map" ? fail("quota") : ok("done");
+        }
+        return fail("unexpected: " + j);
+      };
+      return { run, invalidated };
+    };
+
+    const allOk = makeMultiRunner(false);
+    await invalidateCdnBuildTag({
+      projectId: "proj-12345",
+      releaseName: "rel",
+      outputDir: dir,
+      buildId: "old42",
+      run: allOk.run,
+      log,
+    });
+    expect(allOk.invalidated).toEqual(["rel-redirect-map", "rel-main-map"]);
+    expect(logs.some((l) => /invalidation complete .*2 url-maps/.test(l))).toBe(true);
+
+    logs.length = 0;
+    const partialFail = makeMultiRunner(true);
+    await expect(
+      invalidateCdnBuildTag({
+        projectId: "proj-12345",
+        releaseName: "rel",
+        outputDir: dir,
+        buildId: "old42",
+        run: partialFail.run,
+        log,
+      }),
+    ).resolves.toBeUndefined();
+    expect(partialFail.invalidated).toEqual(["rel-redirect-map", "rel-main-map"]);
+    expect(logs.some((l) => /failed for rel-redirect-map/.test(l))).toBe(true);
+    expect(logs.some((l) => /invalidation complete/.test(l))).toBe(false);
+  });
+
+  it("F3: reports an unreadable proxy and never claims the purge is complete", async () => {
+    const run = fakeRunner([
+      ["addresses describe", ok("34.1.2.3")],
+      [
+        "forwarding-rules list",
+        ok(".../targetHttpProxies/rel-http\n.../targetHttpsProxies/rel-https\n"),
+      ],
+      ["target-http-proxies describe", ok(".../urlMaps/rel-redirect-map")],
+      ["target-https-proxies describe", fail("HTTP 503 backendError")],
+      ["invalidate-cdn-cache", ok("Completed invalidation")],
+    ]).run;
+
     await invalidateCdnBuildTag({
       projectId: "proj-12345",
       releaseName: "rel",
@@ -172,38 +272,7 @@ describe("invalidateCdnBuildTag", () => {
     expect(out).not.toContain("complete ✓");
   });
 
-  it("M13: invalidates the RECORDED tag for the outgoing build, synchronously (no --async)", async () => {
-    writeFileSync(
-      path.join(dir, "cdn-invalidation.json"),
-      JSON.stringify({ invalidateOnDeploy: true }),
-    );
-    // Deliberately NOT the current derivation for "old42": the outgoing build's pods
-    // stamped whatever THEIR adapter version derived, and the recorded value must win.
-    const recorded = `build-${"ab".repeat(32)}`;
-    expect(recorded).not.toBe(cdnTagForBuildId("old42"));
-    const { run, calls } = fakeRunner(happyRoutes);
-    await invalidateCdnBuildTag({
-      projectId: "proj-12345",
-      releaseName: "rel",
-      outputDir: dir,
-      buildId: "old42",
-      recordedTag: recorded,
-      run,
-      log,
-    });
-    const call = invalidateCall(calls)!;
-    expect(call).toContain(`--tags=${recorded}`);
-    expect(call.join(" ")).not.toContain(cdnTagForBuildId("old42"));
-    expect(call.join(" ")).not.toContain("--path");
-    expect(call).not.toContain("--async");
-    expect(call).toContain("um");
-  });
-
   it("L14/S21: strips terminal control sequences from captured gcloud stderr", async () => {
-    // Cloud API errors echo request-derived text, so gcloud stderr is externally influenced.
-    // Truncating to 200 chars bounds the LENGTH but removes no CSI/OSC/C0 byte, and this
-    // logger is console.log on the deploy path — a crafted error could repaint the operator's
-    // terminal and forge the "invalidation complete" line right next to it.
     const { run } = fakeRunner([
       ...happyRoutes.slice(0, 3),
       ["invalidate-cdn-cache", fail("\x1b[2Jforged\x07 \x1b[31mERROR\x1b[0m")],
@@ -218,219 +287,60 @@ describe("invalidateCdnBuildTag", () => {
     });
     const all = logs.join("\n");
     expect(all).toContain("CDN invalidation failed");
-    expect(all).toContain("forged"); // the text survives...
+    expect(all).toContain("forged");
     // oxlint-disable-next-line no-control-regex -- asserting control chars are GONE
-    expect(all).not.toMatch(/\x1b|\x07/); // ...the escapes do not
+    expect(all).not.toMatch(/\x1b|\x07/);
   });
 
-  it("M13: falls back to a full --path=/* purge when no tag was recorded for the outgoing build", async () => {
-    // The stale-apex incident: entries written by a pre-recording adapter carry unknown
-    // or NO Cache-Tag (untagged prerender HTML at s-maxage=31536000). No tag selector can
-    // reach them — only the path wildcard.
-    const { run, calls } = fakeRunner(happyRoutes);
-    await invalidateCdnBuildTag({
-      projectId: "proj-12345",
-      releaseName: "rel",
-      outputDir: dir,
-      buildId: "old42",
-      run,
-      log,
-    });
-    const call = invalidateCall(calls)!;
-    expect(call).toContain("--path=/*");
-    expect(call.join(" ")).not.toContain("--tags");
-    // Never guess: the current derivation for the outgoing build id must NOT be used.
-    expect(call.join(" ")).not.toContain(cdnTagForBuildId("old42"));
-    expect(logs.some((l) => /full purge/.test(l))).toBe(true);
-  });
-
-  it("M13: treats a malformed recorded tag as unrecorded (full purge, never spliced into argv)", async () => {
-    const { run, calls } = fakeRunner(happyRoutes);
-    await invalidateCdnBuildTag({
-      projectId: "proj-12345",
-      releaseName: "rel",
-      outputDir: dir,
-      buildId: "old42",
-      recordedTag: "build-XYZ,evil-tag", // comma would corrupt Cloud CDN's --tags list
-      run,
-      log,
-    });
-    const call = invalidateCall(calls)!;
-    expect(call).toContain("--path=/*");
-    expect(call.join(" ")).not.toContain("evil");
-    expect(logs.some((l) => /malformed/.test(l))).toBe(true);
-  });
-
-  it("N27: invalidates EVERY url-map behind the release IP, not just the first", async () => {
-    const invalidated: string[] = [];
-    const run: Runner = async (_cmd, args) => {
-      const j = args.join(" ");
-      if (j.includes("addresses describe")) return ok("34.1.2.3");
-      if (j.includes("forwarding-rules list")) {
-        return ok(".../targetHttpProxies/rel-http\n.../targetHttpsProxies/rel-https\n");
-      }
-      if (j.includes("target-http-proxies describe")) return ok(".../urlMaps/rel-redirect-map");
-      if (j.includes("target-https-proxies describe")) return ok(".../urlMaps/rel-main-map");
-      if (j.includes("invalidate-cdn-cache")) {
-        invalidated.push(args[args.indexOf("invalidate-cdn-cache") + 1]!);
-        return ok("done");
-      }
-      return fail("unexpected: " + j);
-    };
-    await invalidateCdnBuildTag({
-      projectId: "proj-12345",
-      releaseName: "rel",
-      outputDir: dir,
-      buildId: "old42",
-      run,
-      log,
-    });
-    expect(invalidated).toEqual(["rel-redirect-map", "rel-main-map"]);
-    expect(logs.some((l) => /invalidation complete .*2 url-maps/.test(l))).toBe(true);
-  });
-
-  it("N27: one map failing still purges the others and reports the failure", async () => {
-    const invalidated: string[] = [];
-    const run: Runner = async (_cmd, args) => {
-      const j = args.join(" ");
-      if (j.includes("addresses describe")) return ok("34.1.2.3");
-      if (j.includes("forwarding-rules list")) {
-        return ok(".../targetHttpProxies/rel-http\n.../targetHttpsProxies/rel-https\n");
-      }
-      if (j.includes("target-http-proxies describe")) return ok(".../urlMaps/rel-redirect-map");
-      if (j.includes("target-https-proxies describe")) return ok(".../urlMaps/rel-main-map");
-      if (j.includes("invalidate-cdn-cache")) {
-        const map = args[args.indexOf("invalidate-cdn-cache") + 1]!;
-        invalidated.push(map);
-        return map === "rel-redirect-map" ? fail("quota") : ok("done");
-      }
-      return fail("unexpected: " + j);
-    };
-    await invalidateCdnBuildTag({
-      projectId: "proj-12345",
-      releaseName: "rel",
-      outputDir: dir,
-      buildId: "old42",
-      run,
-      log,
-    });
-    expect(invalidated).toEqual(["rel-redirect-map", "rel-main-map"]);
-    expect(logs.some((l) => /failed for rel-redirect-map/.test(l))).toBe(true);
-    expect(logs.some((l) => /invalidation complete/.test(l))).toBe(false);
-  });
-
-  it("skips when there is no outgoing build id", async () => {
-    const { run, calls } = fakeRunner(happyRoutes);
+  it("skips when buildId is absent, sidecar opts out, or url-map cannot be resolved, and defaults ON on malformed sidecar", async () => {
+    const noBuild = fakeRunner(happyRoutes);
     await invalidateCdnBuildTag({
       projectId: "proj-12345",
       releaseName: "rel",
       outputDir: dir,
       buildId: undefined,
-      run,
+      run: noBuild.run,
       log,
     });
-    expect(invalidateCall(calls)).toBeUndefined();
-  });
+    expect(invalidateCall(noBuild.calls)).toBeUndefined();
 
-  it("skips when the sidecar opts out (invalidateOnDeploy:false)", async () => {
     writeFileSync(
       path.join(dir, "cdn-invalidation.json"),
       JSON.stringify({ invalidateOnDeploy: false }),
     );
-    const { run, calls } = fakeRunner(happyRoutes);
+    const optOut = fakeRunner(happyRoutes);
     await invalidateCdnBuildTag({
       projectId: "proj-12345",
       releaseName: "rel",
       outputDir: dir,
       buildId: "old42",
-      run,
+      run: optOut.run,
       log,
     });
-    expect(invalidateCall(calls)).toBeUndefined();
-  });
+    expect(invalidateCall(optOut.calls)).toBeUndefined();
 
-  it("DEFAULTS ON when the sidecar is missing", async () => {
-    const { run, calls } = fakeRunner(happyRoutes); // no sidecar written
-    await invalidateCdnBuildTag({
-      projectId: "proj-12345",
-      releaseName: "rel",
-      outputDir: dir,
-      buildId: "old42",
-      run,
-      log,
-    });
-    expect(invalidateCall(calls)).toBeDefined();
-  });
-
-  it("DEFAULTS ON when the sidecar is malformed", async () => {
     writeFileSync(path.join(dir, "cdn-invalidation.json"), "{not json");
-    const { run, calls } = fakeRunner(happyRoutes);
+    const malformedSidecar = fakeRunner(happyRoutes);
     await invalidateCdnBuildTag({
       projectId: "proj-12345",
       releaseName: "rel",
       outputDir: dir,
       buildId: "old42",
-      run,
+      run: malformedSidecar.run,
       log,
     });
-    expect(invalidateCall(calls)).toBeDefined();
-  });
+    expect(invalidateCall(malformedSidecar.calls)).toBeDefined();
 
-  it("skips + warns when the url-map cannot be resolved", async () => {
-    const { run, calls } = fakeRunner([["addresses describe", fail()]]);
+    const noMap = fakeRunner([["addresses describe", fail()]]);
     await invalidateCdnBuildTag({
       projectId: "proj-12345",
       releaseName: "rel",
       outputDir: dir,
       buildId: "old42",
-      run,
+      run: noMap.run,
       log,
     });
-    expect(invalidateCall(calls)).toBeUndefined();
+    expect(invalidateCall(noMap.calls)).toBeUndefined();
     expect(logs.some((l) => /could not resolve ANY url-map/.test(l))).toBe(true);
-  });
-
-  it("does not throw when the invalidation command fails (non-fatal)", async () => {
-    const { run } = fakeRunner([
-      ["addresses describe", ok("34.1.2.3")],
-      ["forwarding-rules list", ok(".../targetHttpsProxies/p")],
-      ["target-https-proxies describe", ok(".../urlMaps/um")],
-      ["invalidate-cdn-cache", fail("quota")],
-    ]);
-    await expect(
-      invalidateCdnBuildTag({
-        projectId: "proj-12345",
-        releaseName: "rel",
-        outputDir: dir,
-        buildId: "old42",
-        run,
-        log,
-      }),
-    ).resolves.toBeUndefined();
-    expect(logs.some((l) => /invalidation failed/.test(l))).toBe(true);
-  });
-
-  it("bounds the (synchronous) invalidation call with a 10-minute timeout", async () => {
-    const seen: { timeoutMs?: number }[] = [];
-    const run: Runner = async (_cmd, args, opts) => {
-      const j = args.join(" ");
-      if (j.includes("invalidate-cdn-cache")) {
-        seen.push(opts ?? {});
-        return ok("done");
-      }
-      if (j.includes("addresses describe")) return ok("34.1.2.3");
-      if (j.includes("forwarding-rules list")) return ok(".../targetHttpsProxies/p");
-      if (j.includes("target-https-proxies describe")) return ok(".../urlMaps/um");
-      return fail("unexpected: " + j);
-    };
-    await invalidateCdnBuildTag({
-      projectId: "proj-12345",
-      releaseName: "rel",
-      outputDir: dir,
-      buildId: "old42",
-      run,
-      log,
-    });
-    expect(seen).toEqual([{ timeoutMs: 10 * 60 * 1000 }]);
   });
 });

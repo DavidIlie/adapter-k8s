@@ -219,6 +219,9 @@ function renderLegacyChart(options: {
   }
 }
 
+const ok = (stdout = "") => ({ exitCode: 0, stdout, stderr: "" });
+const fail = (stderr = "") => ({ exitCode: 1, stdout: "", stderr });
+
 describe("resolveEstablishedPools and findUnestablishedPools", () => {
   it("treats first deploy as having every incoming pool established", () => {
     const established = resolveEstablishedPools({
@@ -275,10 +278,8 @@ describe("switchTrafficToNewBuild — RBAC-aligned previous-pool redirects", () 
     vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
       const service = args[2]!;
       if (args[0] === "get" && args[1] === "service") {
-        return {
-          exitCode: 0,
-          stderr: "",
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             spec: {
               selector: {
                 "app.kubernetes.io/name": "site",
@@ -287,20 +288,16 @@ describe("switchTrafficToNewBuild — RBAC-aligned previous-pool redirects", () 
               },
             },
           }),
-        };
+        );
       }
       if (args[0] === "patch" && args[1] === "service") {
         patched.push(service);
         if (service === "site-stale") {
-          return {
-            exitCode: 1,
-            stdout: "",
-            stderr: "Error from server (Forbidden): services is forbidden",
-          };
+          return fail("Error from server (Forbidden): services is forbidden");
         }
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return ok();
       }
-      return { exitCode: 0, stdout: "", stderr: "" };
+      return ok();
     });
 
     await switchTrafficToNewBuild({
@@ -329,10 +326,8 @@ describe("switchTrafficToNewBuild — RBAC-aligned previous-pool redirects", () 
     vi.mocked(execCapture).mockImplementation(async (_cmd, args) => {
       const service = args[2]!;
       if (args[0] === "get" && args[1] === "service") {
-        return {
-          exitCode: 0,
-          stderr: "",
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             spec: {
               selector: {
                 "app.kubernetes.io/name": "site",
@@ -341,19 +336,15 @@ describe("switchTrafficToNewBuild — RBAC-aligned previous-pool redirects", () 
               },
             },
           }),
-        };
+        );
       }
       if (args[0] === "patch" && args[1] === "service") {
         if (service === forbidService) {
-          return {
-            exitCode: 1,
-            stdout: "",
-            stderr: `Error from server (Forbidden): services "${service}" is forbidden`,
-          };
+          return fail(`Error from server (Forbidden): services "${service}" is forbidden`);
         }
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return ok();
       }
-      return { exitCode: 0, stdout: "", stderr: "" };
+      return ok();
     });
 
     const restoreEdge = vi.fn(async () => ({ attempted: true, restored: true, error: "" }));
@@ -670,15 +661,12 @@ describe.skipIf(!helm)(
         const service = args[2]!;
         if (args[0] === "get" && args[1] === "service") {
           const current = selectors.get(service);
-          if (!current) return { exitCode: 0, stdout: "", stderr: "" };
-          return {
-            exitCode: 0,
-            stderr: "",
-            stdout:
-              args.includes("-o") && args[args.indexOf("-o") + 1] === "name"
-                ? `service/${service}`
-                : JSON.stringify({ spec: { selector: current } }),
-          };
+          if (!current) return ok();
+          return ok(
+            args.includes("-o") && args[args.indexOf("-o") + 1] === "name"
+              ? `service/${service}`
+              : JSON.stringify({ spec: { selector: current } }),
+          );
         }
         expect(args.slice(0, 2)).toEqual(["patch", "service"]);
         const patch = JSON.parse(args[args.indexOf("-p") + 1]!) as {
@@ -687,10 +675,10 @@ describe.skipIf(!helm)(
         }[];
         expect(patch[0]!.value).toEqual(selectors.get(service));
         if (failOldpoolPatch && service === "site-oldpool") {
-          return { exitCode: 1, stdout: "", stderr: "injected patch failure" };
+          return fail("injected patch failure");
         }
         selectors.set(service, patch[1]!.value);
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return ok();
       });
 
       const restoreEdge = vi.fn(async () => ({ attempted: true, restored: true, error: "" }));

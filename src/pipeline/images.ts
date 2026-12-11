@@ -53,6 +53,8 @@ export interface DockerCommandOptions {
   registryAuthentication?: RegistryAuthentication;
   /** Portable routing has no routing-service workload or image. */
   includeRoutingService?: boolean;
+  /** Pools emitted with the zero-Node distroless `go-front` image (no `POOL_BASE_IMAGE` arg). */
+  goOnlyPools?: readonly string[];
 }
 
 /**
@@ -81,6 +83,7 @@ export function refreshFetchCacheStaging(
     distDir?: unknown;
     fetchCacheSource?: unknown;
     pools: string[];
+    goOnlyPools?: readonly string[] | undefined;
     containerStrategy: string;
     poolImageLayout?: unknown;
   },
@@ -96,6 +99,10 @@ export function refreshFetchCacheStaging(
         `project-relative path inside the project (S20). Re-run the build.`,
     );
   }
+  const goOnlyPools = metadata.goOnlyPools ?? [];
+  for (const pool of goOnlyPools) assertSafePoolName(pool);
+  const goOnlySet = new Set(goOnlyPools);
+  const nodePools = metadata.pools.filter((pool) => !goOnlySet.has(pool));
   const poolImageLayout = parsePoolImageLayout(metadata.poolImageLayout);
   if (
     poolImageLayout === SHARED_POOL_IMAGE_LAYOUT ||
@@ -103,7 +110,7 @@ export function refreshFetchCacheStaging(
   ) {
     // An older CLI does not understand layered layouts and writes into `context/`. Remove any
     // stale seed there so retries with this CLI never leave an unreferenced copy behind.
-    for (const pool of metadata.pools) {
+    for (const pool of nodePools) {
       rmSync(path.join(outputDir, "pools", pool, "context", ".k8s-adapter", "fetch-cache-seed"), {
         recursive: true,
         force: true,
@@ -160,11 +167,12 @@ export function refreshFetchCacheStaging(
       : poolImageLayout === SHARED_POOL_IMAGE_LAYOUT
         ? [path.join(outputDir, "pool-base", "fetch-cache")]
         : poolImageLayout === LAYERED_POOL_IMAGE_LAYOUT
-          ? metadata.pools.map((pool) => path.join(outputDir, "pools", pool, "fetch-cache"))
-          : metadata.pools.map((pool) => path.join(outputDir, "pools", pool, "context"));
+          ? nodePools.map((pool) => path.join(outputDir, "pools", pool, "fetch-cache"))
+          : nodePools.map((pool) => path.join(outputDir, "pools", pool, "context"));
   for (const context of contexts) {
     // A context can legitimately be absent (ADAPTER_K8S_SKIP_STAGING builds have no
-    // contexts, and those deploys never reach the docker step anyway).
+    // contexts, and those deploys never reach the docker step anyway). Go-only pools are
+    // already filtered out via `metadata.goOnlyPools` above.
     if (!existsSync(context)) continue;
     // NOT the runtime location: the pod mounts a writable emptyDir over /app/.next/cache
     // that shadows image content there; the pool server restores this seed at boot
@@ -283,15 +291,19 @@ export function buildDockerCommands(options: DockerCommandOptions): GcloudComman
         args: ["image", "inspect", poolBaseTag],
       });
     }
+    const goOnlyPools = options.goOnlyPools ?? [];
+    for (const pool of goOnlyPools) assertSafePoolName(pool);
+    const goOnlySet = new Set(goOnlyPools);
     for (const pool of pools) {
       const tag = `${registry}/${imageRepos.pools[pool]!}:${buildId}`;
+      const usesPoolBase = poolBaseTag !== undefined && !goOnlySet.has(pool);
       commands.push({
         description: `Build ${pool} image`,
         command: cli,
         args: [
           "build",
           platformArg,
-          ...(poolBaseTag ? ["--build-arg", `POOL_BASE_IMAGE=${poolBaseTag}`] : []),
+          ...(usesPoolBase ? ["--build-arg", `POOL_BASE_IMAGE=${poolBaseTag}`] : []),
           "-t",
           tag,
           `${outputDir}/pools/${pool}`,

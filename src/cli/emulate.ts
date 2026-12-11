@@ -166,7 +166,12 @@ ${DIM}Local Envoy → routing service → pool request path${RESET}
     await execOrThrow("npx", ["next", "build"], {
       cwd: projectDir,
       timeoutMs: EXEC_TIMEOUTS.build,
-      env: { [EMIT_BUILD_NONCE_ENV]: buildNonce },
+      env: {
+        [EMIT_BUILD_NONCE_ENV]: buildNonce,
+        // Local emulation runs the host's own build directly instead of building Linux images:
+        // skip Docker context staging and the Linux ELF gate for route.go/proxy.go binaries.
+        ADAPTER_K8S_SKIP_STAGING: "1",
+      },
     });
     verifyEmitBuildHandoff({
       projectDir,

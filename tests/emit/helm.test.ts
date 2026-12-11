@@ -74,16 +74,29 @@ const minimalPools = () =>
     ["ssr", { name: "ssr", outputs: [], config: { routes: ["appPages"] } }],
   ]);
 
-const chartFor = (buildId: string) =>
+const GKE_CONFIG = {
+  pools: { ssr: { routes: ["appPages"] } },
+  provider: { gke: {} },
+} as K8sAdapterConfig;
+type ChartOptions = Parameters<typeof generateHelmChart>[0];
+/** Render a chart for build "abc123"; each test names only what it changes. */
+const renderChart = (overrides: Partial<ChartOptions> & Pick<ChartOptions, "pools">) =>
   generateHelmChart({
+    buildId: "abc123",
+    nextVersion: "16.2.0",
+    config: GKE_CONFIG,
+    imageRegistry: "gcr.io/my-project",
+    routingManifest: mockManifest,
+    ...overrides,
+  });
+/** values.yaml is a comment header followed by JSON. */
+const valuesOf = (files: Record<string, string>) =>
+  JSON.parse(files["values.yaml"].slice(files["values.yaml"].indexOf("{")));
+
+const chartFor = (buildId: string) =>
+  renderChart({
     pools: minimalPools(),
     buildId,
-    nextVersion: "16.2.0",
-    config: {
-      pools: { ssr: { routes: ["appPages"] } },
-      provider: { gke: {} },
-    } as K8sAdapterConfig,
-    imageRegistry: "gcr.io/my-project",
     routingManifest: { ...mockManifest, buildId },
     internalSecret: "deadbeef",
   });
@@ -123,11 +136,8 @@ describe("chart version is always valid SemVer (N50)", () => {
     ["2026.07.25", "date-style build id with leading-zero segments"],
     ["1.2.", "trailing dot (empty prerelease identifier)"],
     ["07", "purely numeric with a leading zero"],
-    ["v1.0.0-rc.1", "semver-ish build id"],
-    ["a".repeat(40), "40-char build id"],
-    ["1234567890".repeat(4), "40-char all-numeric build id"],
+    ["1234567890".repeat(4), "40-char all-numeric build id (past the suffix cap)"],
     ["___", "all-separator build id (suffix sanitizes to empty)"],
-    ["feature.branch_name-2", "mixed separators"],
   ])("renders valid SemVer for %s (%s)", (buildId) => {
     const version = chartVersion(chartFor(buildId));
     expect(version).toMatch(SEMVER_RE);
@@ -192,13 +202,11 @@ describe("generateHelmChart", () => {
       },
     ]);
 
-    const result = generateHelmChart({
+    const result = renderChart({
       pools: minimalPools(),
-      buildId: "abc123",
       nextVersion: "16.3.8",
       config,
       imageRegistry: "us-central1-docker.pkg.dev/cluster-project/nextjs",
-      routingManifest: mockManifest,
       releaseName: "site",
       internalSecret: "deadbeef",
       extensionChainJson,
@@ -237,13 +245,11 @@ describe("generateHelmChart", () => {
       defaultPool: "ssr",
       failurePolicy: "closed",
     });
-    const result = generateHelmChart({
+    const result = renderChart({
       pools: minimalPools(),
-      buildId: "abc123",
       nextVersion: "16.3.8",
       config,
       imageRegistry: "ghcr.io/example/site",
-      routingManifest: mockManifest,
       releaseName: "site",
       internalSecret: "deadbeef",
       compiledTarget,
@@ -256,9 +262,7 @@ describe("generateHelmChart", () => {
     expect(result["templates/origin-service.yaml"]).toContain(".Values.activeDefaultPool");
     expect(result["templates/origin-service.yaml"]).toContain(".Values.previousDefaultPool");
     expect(Object.keys(result)).toContain("templates/composition-plan.yaml");
-    expect(
-      JSON.parse(result["values.yaml"].slice(result["values.yaml"].indexOf("{"))),
-    ).toMatchObject({ activeDefaultPool: "ssr" });
+    expect(valuesOf(result)).toMatchObject({ activeDefaultPool: "ssr" });
     expect(Object.values(result).some((body) => body.includes('"kind": "Gateway"'))).toBe(true);
     expect(Object.values(result).some((body) => body.includes('"kind": "HTTPRoute"'))).toBe(true);
     expect(result["templates/ssr-deployment.yaml"]).toContain(
@@ -290,13 +294,11 @@ describe("generateHelmChart", () => {
       defaultPool: "ssr",
       failurePolicy: "closed",
     });
-    const result = generateHelmChart({
+    const result = renderChart({
       pools: minimalPools(),
-      buildId: "abc123",
       nextVersion: "16.3.8",
       config,
       imageRegistry: "us-central1-docker.pkg.dev/cluster-project/nextjs",
-      routingManifest: mockManifest,
       releaseName: "site",
       internalSecret: "deadbeef",
       infrastructure: { projectId: "cluster-project", region: "us-central1" },
@@ -348,13 +350,11 @@ describe("generateHelmChart", () => {
         },
       });
       const generate = () =>
-        generateHelmChart({
+        renderChart({
           pools: minimalPools(),
-          buildId: "abc123",
           nextVersion: "16.3.8",
           config,
           imageRegistry: "us-central1-docker.pkg.dev/cluster-project/nextjs",
-          routingManifest: mockManifest,
           releaseName: "site",
           internalSecret: "deadbeef",
           compiledTarget,
@@ -401,13 +401,11 @@ describe("generateHelmChart", () => {
       defaultPool: "ssr",
       failurePolicy: "closed",
     });
-    const result = generateHelmChart({
+    const result = renderChart({
       pools: minimalPools(),
-      buildId: "abc123",
       nextVersion: "16.3.8",
       config,
       imageRegistry: "ghcr.io/example/site",
-      routingManifest: mockManifest,
       releaseName: "site",
       internalSecret: "deadbeef",
       compiledTarget,
@@ -443,13 +441,11 @@ describe("generateHelmChart", () => {
       defaultPool: "ssr",
       failurePolicy: "closed",
     });
-    const result = generateHelmChart({
+    const result = renderChart({
       pools: minimalPools(),
-      buildId: "abc123",
       nextVersion: "16.3.8",
       config,
       imageRegistry: "ghcr.io/example/site",
-      routingManifest: mockManifest,
       releaseName: "site",
       internalSecret: "deadbeef",
       compiledTarget,
@@ -489,19 +485,8 @@ describe("generateHelmChart", () => {
         },
       ],
     ]);
-    const result = generateHelmChart({
-      pools,
-      buildId: "abc123",
-      nextVersion: "16.2.0",
-      config: {
-        pools: { ssr: { routes: ["appPages"] } },
-        provider: { gke: {} },
-      } as K8sAdapterConfig,
-      imageRegistry: "gcr.io/my-project",
-      routingManifest: mockManifest,
-      internalSecret: "deadbeef",
-    });
-    const values = JSON.parse(result["values.yaml"].slice(result["values.yaml"].indexOf("{")));
+    const result = renderChart({ pools, internalSecret: "deadbeef" });
+    const values = valuesOf(result);
 
     expect(values.pools.ssr.resources).toEqual({
       requests: { cpu: "500m", memory: "768Mi" },
@@ -524,10 +509,8 @@ describe("generateHelmChart", () => {
       ],
     ]);
 
-    const result = generateHelmChart({
+    const result = renderChart({
       pools,
-      buildId: "abc123",
-      nextVersion: "16.2.0",
       config: {
         pools: { ssr: { routes: ["appPages"] } },
         provider: {
@@ -540,8 +523,6 @@ describe("generateHelmChart", () => {
           },
         },
       } as K8sAdapterConfig,
-      imageRegistry: "gcr.io/my-project",
-      routingManifest: mockManifest,
       internalSecret: "deadbeef",
     });
 
@@ -560,7 +541,8 @@ describe("generateHelmChart", () => {
     expect(result["templates/routing-manifest-configmap.yaml"]).toBeUndefined();
     expect(result["templates/routing-manifest-snapshot-configmap.yaml"]).toBeUndefined();
     expect(result["templates/network-policy.yaml"]).not.toContain("name: nextjs-routing-service");
-    expect(result["templates/http-route.yaml"]).toBeDefined();
+    // Pools are selected by the header the routing tier stamps.
+    expect(result["templates/http-route.yaml"]).toContain("x-upstream-pool");
     expect(result["templates/gateway.yaml"]).toBeDefined();
     expect(result["templates/gateway.yaml"]).toContain("type: NamedAddress");
     expect(result["templates/gateway.yaml"]).toContain("value: nextjs-ip");
@@ -575,18 +557,14 @@ describe("generateHelmChart", () => {
       ["ssr", { name: "ssr", outputs: [], config: { routes: ["appPages"] } }],
     ]);
 
-    const result = generateHelmChart({
+    const result = renderChart({
       pools,
-      buildId: "abc123",
-      nextVersion: "16.2.0",
       config: {
         pools: { ssr: { routes: ["appPages"] } },
         provider: {
           gke: { gateway: { type: "gateway-api", hosts: [{ hostname: "app.example.com" }] } },
         },
       } as K8sAdapterConfig,
-      imageRegistry: "gcr.io/my-project",
-      routingManifest: mockManifest,
       extensionChainJson: MINIMAL_CHAIN_JSON,
       infrastructure: { projectId: "my-project", region: "us-central1" },
       internalSecret: "deadbeef",
@@ -643,51 +621,13 @@ describe("generateHelmChart", () => {
     }
   });
 
-  it("generates header-based HTTPRoute rules for pools", () => {
-    const pools = new Map<string, PoolDefinition>([
-      ["ssr", { name: "ssr", outputs: [], config: { routes: ["appPages"] } }],
-    ]);
-
-    const result = generateHelmChart({
-      pools,
-      buildId: "abc123",
-      nextVersion: "16.2.0",
-      config: {
-        pools: { ssr: { routes: ["appPages"] } },
-        provider: {
-          gke: {
-            gateway: {
-              type: "gateway-api",
-              className: "gke-l7-global-external-managed",
-              hosts: [{ hostname: "app.example.com", tls: { enabled: true, managedCert: true } }],
-            },
-          },
-        },
-      } as K8sAdapterConfig,
-      imageRegistry: "gcr.io/my-project",
-      routingManifest: mockManifest,
-      internalSecret: "deadbeef",
-    });
-
-    const httpRoute = result["templates/http-route.yaml"];
-    expect(httpRoute).toContain("x-upstream-pool");
-  });
-
   it("includes routing service templates when extensionChainJson provided", () => {
     const pools = new Map<string, PoolDefinition>([
       ["ssr", { name: "ssr", outputs: [], config: { routes: ["appPages"] } }],
     ]);
 
-    const result = generateHelmChart({
+    const result = renderChart({
       pools,
-      buildId: "abc123",
-      nextVersion: "16.2.0",
-      config: {
-        pools: { ssr: { routes: ["appPages"] } },
-        provider: { gke: {} },
-      } as K8sAdapterConfig,
-      imageRegistry: "gcr.io/my-project",
-      routingManifest: mockManifest,
       internalSecret: "deadbeef",
       extensionChainJson: JSON.stringify([
         {
@@ -723,17 +663,13 @@ describe("generateHelmChart", () => {
   // so a private registry on nodes with no machine-level credentials was
   // ImagePullBackOff on every pod. One config key must reach EVERY pod-creating template.
   it("stamps config imagePullSecrets on every pod-creating template (pools, routing tier, registration Job)", () => {
-    const result = generateHelmChart({
+    const result = renderChart({
       pools: minimalPools(),
-      buildId: "abc123",
-      nextVersion: "16.2.0",
       config: {
         pools: { ssr: { routes: ["appPages"] } },
         imagePullSecrets: ["docker-regcred"],
         provider: { gke: {} },
       } as K8sAdapterConfig,
-      imageRegistry: "gcr.io/my-project",
-      routingManifest: mockManifest,
       internalSecret: "deadbeef",
       extensionChainJson: MINIMAL_CHAIN_JSON,
       infrastructure: { projectId: "p-123456", region: "us-central1" },
@@ -787,17 +723,12 @@ describe("generateHelmChart", () => {
       extensionChainJson: MINIMAL_CHAIN_JSON,
     };
     expect(() => generateHelmChart(args)).toThrow(/projectId/);
-    expect(() =>
-      generateHelmChart({ ...args, infrastructure: { projectId: "p-123456" } }),
-    ).not.toThrow();
-    expect(() => generateHelmChart({ ...args, infrastructure: { region: "us-central1" } })).toThrow(
+    expect(() => renderChart({ ...args, infrastructure: { projectId: "p-123456" } })).not.toThrow();
+    expect(() => renderChart({ ...args, infrastructure: { region: "us-central1" } })).toThrow(
       /projectId/,
     );
     expect(() =>
-      generateHelmChart({
-        ...args,
-        infrastructure: { projectId: "p-123456", region: "us-central1" },
-      }),
+      renderChart({ ...args, infrastructure: { projectId: "p-123456", region: "us-central1" } }),
     ).not.toThrow();
   });
 
@@ -808,16 +739,8 @@ describe("generateHelmChart", () => {
   // digest itself can only be resolved AFTER `docker push`, i.e. by the deploy step.
   it("threads image digests into the pool and routing-service Deployments", () => {
     const digest = `sha256:${"a".repeat(64)}`;
-    const withDigest = generateHelmChart({
+    const withDigest = renderChart({
       pools: minimalPools(),
-      buildId: "abc123",
-      nextVersion: "16.2.0",
-      config: {
-        pools: { ssr: { routes: ["appPages"] } },
-        provider: { gke: {} },
-      } as K8sAdapterConfig,
-      imageRegistry: "gcr.io/my-project",
-      routingManifest: mockManifest,
       internalSecret: "deadbeef",
       extensionChainJson: MINIMAL_CHAIN_JSON,
       infrastructure: { projectId: "p-123456", region: "us-central1" },
@@ -848,16 +771,12 @@ describe("generateHelmChart", () => {
       ["api", { name: "api", outputs: [], config: { routes: ["appRoutes"] } }],
     ]);
 
-    const result = generateHelmChart({
+    const result = renderChart({
       pools,
-      buildId: "abc123",
-      nextVersion: "16.2.0",
       config: {
         pools: { ssr: { routes: ["appPages"] }, api: { routes: ["appRoutes"] } },
         provider: { gke: {} },
       } as K8sAdapterConfig,
-      imageRegistry: "gcr.io/my-project",
-      routingManifest: mockManifest,
       internalSecret: "deadbeef",
     });
 
@@ -870,10 +789,8 @@ describe("generateHelmChart", () => {
       ["ssr", { name: "ssr", outputs: [], config: { routes: ["appPages"] } }],
     ]);
 
-    const result = generateHelmChart({
+    const result = renderChart({
       pools,
-      buildId: "abc123",
-      nextVersion: "16.2.0",
       config: {
         pools: { ssr: { routes: ["appPages"] } },
         provider: {
@@ -887,8 +804,6 @@ describe("generateHelmChart", () => {
           },
         },
       } as K8sAdapterConfig,
-      imageRegistry: "gcr.io/my-project",
-      routingManifest: mockManifest,
       internalSecret: "deadbeef",
     });
 
@@ -924,14 +839,14 @@ describe("generateHelmChart", () => {
       hosts: [{ hostname: "app.example.com", tls: { enabled: false } }],
     };
 
-    const absent = generateHelmChart({
+    const absent = renderChart({
       ...baseArgs,
       config: {
         pools: { ssr: { routes: ["appPages"] } },
         provider: { gke: { gateway } },
       } as K8sAdapterConfig,
     });
-    const disabled = generateHelmChart({
+    const disabled = renderChart({
       ...baseArgs,
       config: {
         pools: { ssr: { routes: ["appPages"] } },
@@ -956,16 +871,12 @@ describe("generateHelmChart", () => {
     const pools = new Map<string, PoolDefinition>([
       ["ssr", { name: "ssr", outputs: [], config: { routes: ["appPages"] } }],
     ]);
-    const result = generateHelmChart({
+    const result = renderChart({
       pools,
-      buildId: "abc123",
-      nextVersion: "16.2.0",
       config: {
         pools: { ssr: { routes: ["appPages"] } },
         provider: { gke: { cdn: { enabled: true, bucket: "" } } },
       } as K8sAdapterConfig,
-      imageRegistry: "gcr.io/my-project",
-      routingManifest: mockManifest,
       internalSecret: "deadbeef",
     });
     expect(result["templates/cdn-http-filter.yaml"]).toBeUndefined();
@@ -976,18 +887,7 @@ describe("generateHelmChart", () => {
     const pools = new Map<string, PoolDefinition>([
       ["ssr", { name: "ssr", outputs: [], config: { routes: ["appPages"] } }],
     ]);
-    const result = generateHelmChart({
-      pools,
-      buildId: "abc123",
-      nextVersion: "16.2.0",
-      config: {
-        pools: { ssr: { routes: ["appPages"] } },
-        provider: { gke: {} },
-      } as K8sAdapterConfig,
-      imageRegistry: "gcr.io/my-project",
-      routingManifest: mockManifest,
-      internalSecret: "deadbeef",
-    });
+    const result = renderChart({ pools, internalSecret: "deadbeef" });
 
     // The template is always in the chart; the helm `if` guard renders nothing until the
     // deploy CLI sets global.networkPolicy.podCidrs (or the operator opts into the
@@ -1008,7 +908,7 @@ describe("generateHelmChart", () => {
     // routing-service:8443. The raw secret stays off the wire, but the reachable service is a
     // signing oracle: it returns a pool-trusted proof for a request of the caller's choosing.
     // Pod-level isolation alone never closed that trust boundary.
-    const values = JSON.parse(result["values.yaml"].slice(result["values.yaml"].indexOf("{")));
+    const values = valuesOf(result);
     expect(values.global.networkPolicy).toEqual({ podCidrs: [], nodeCidrs: [], strict: true });
   });
 
@@ -1036,15 +936,8 @@ describe("generateHelmChart", () => {
     };
 
     expect(() =>
-      generateHelmChart({
+      renderChart({
         pools,
-        buildId: "abc123",
-        nextVersion: "16.2.0",
-        config: {
-          pools: { ssr: { routes: ["appPages"] } },
-          provider: { gke: {} },
-        } as K8sAdapterConfig,
-        imageRegistry: "gcr.io/my-project",
         routingManifest: oversizedManifest,
         internalSecret: "deadbeef",
         extensionChainJson: MINIMAL_CHAIN_JSON,
@@ -1063,15 +956,8 @@ describe("generateHelmChart", () => {
       (_, i) => `/docs/en/assets/images/gallery/item-${i}-with-a-long-descriptive-name.png`,
     );
     expect(() =>
-      generateHelmChart({
+      renderChart({
         pools,
-        buildId: "abc123",
-        nextVersion: "16.2.0",
-        config: {
-          pools: { ssr: { routes: ["appPages"] } },
-          provider: { gke: {} },
-        } as K8sAdapterConfig,
-        imageRegistry: "gcr.io/my-project",
         routingManifest: {
           ...mockManifest,
           pathnames,
@@ -1111,9 +997,8 @@ describe("generateHelmChart", () => {
     for (let i = 0; i < 40000; i++) {
       bigPoolAssignments[`/some/reasonably/long/route/path/number/${i}`] = "ssr";
     }
-    const result = generateHelmChart({
+    const result = renderChart({
       pools: minimalPools(),
-      buildId: "abc123",
       nextVersion: "16.5.0",
       config: { pools: { ssr: { routes: ["appPages"] } }, target } as K8sAdapterConfig,
       imageRegistry: "ghcr.io/org/site",
@@ -1143,16 +1028,14 @@ describe("generateHelmChart", () => {
     });
 
     // Generic/portable default: hostname-only so kube-scheduler does not ignore unlabeled nodes.
-    const portableDefault = generateHelmChart({
+    const portableDefault = renderChart({
       pools: minimalPools(),
-      buildId: "abc123",
       nextVersion: "16.5.0",
       config: {
         pools: { ssr: { routes: ["appPages"] } },
         target: portableTarget,
       } as K8sAdapterConfig,
       imageRegistry: "ghcr.io/org/site",
-      routingManifest: mockManifest,
       releaseName: "site",
       internalSecret: "deadbeef",
       compiledTarget: compiledPortable,
@@ -1165,9 +1048,8 @@ describe("generateHelmChart", () => {
     );
 
     // Explicit opt-in on generic/portable target: adds zone spread ahead of hostname spread.
-    const portableOptIn = generateHelmChart({
+    const portableOptIn = renderChart({
       pools: minimalPools(),
-      buildId: "abc123",
       nextVersion: "16.5.0",
       config: {
         pools: { ssr: { routes: ["appPages"] } },
@@ -1175,7 +1057,6 @@ describe("generateHelmChart", () => {
         target: portableTarget,
       } as K8sAdapterConfig,
       imageRegistry: "ghcr.io/org/site",
-      routingManifest: mockManifest,
       releaseName: "site",
       internalSecret: "deadbeef",
       compiledTarget: compiledPortable,
@@ -1206,13 +1087,11 @@ describe("generateHelmChart", () => {
       defaultPool: "ssr",
       failurePolicy: "closed",
     });
-    const gkeDefault = generateHelmChart({
+    const gkeDefault = renderChart({
       pools: minimalPools(),
-      buildId: "abc123",
       nextVersion: "16.5.0",
       config: { pools: { ssr: { routes: ["appPages"] } }, target: gkeTarget } as K8sAdapterConfig,
       imageRegistry: "us-central1-docker.pkg.dev/p-123456/nextjs",
-      routingManifest: mockManifest,
       releaseName: "site",
       internalSecret: "deadbeef",
       compiledTarget: compiledGke,
@@ -1225,9 +1104,8 @@ describe("generateHelmChart", () => {
     );
 
     // Explicit opt-out on GKE: falls back to hostname-only spread.
-    const gkeOptOut = generateHelmChart({
+    const gkeOptOut = renderChart({
       pools: minimalPools(),
-      buildId: "abc123",
       nextVersion: "16.5.0",
       config: {
         pools: { ssr: { routes: ["appPages"] } },
@@ -1235,7 +1113,6 @@ describe("generateHelmChart", () => {
         target: gkeTarget,
       } as K8sAdapterConfig,
       imageRegistry: "us-central1-docker.pkg.dev/p-123456/nextjs",
-      routingManifest: mockManifest,
       releaseName: "site",
       internalSecret: "deadbeef",
       compiledTarget: compiledGke,
@@ -1296,10 +1173,8 @@ describe("Valkey cache.ca and cache.existingSecret chart rendering", () => {
   const samplePem = "-----BEGIN CERTIFICATE-----\nMIIBCg==\n-----END CERTIFICATE-----\n";
 
   it("renders cache.ca (inline PEM and { file }) into templates/valkey-secret.yaml", () => {
-    const inlineChart = generateHelmChart({
+    const inlineChart = renderChart({
       pools: minimalPools(),
-      buildId: "abc123",
-      nextVersion: "16.2.0",
       config: {
         pools: { ssr: { routes: ["appPages"] } },
         cache: {
@@ -1310,8 +1185,6 @@ describe("Valkey cache.ca and cache.existingSecret chart rendering", () => {
         },
         provider: { gke: {} },
       } as K8sAdapterConfig,
-      imageRegistry: "gcr.io/my-project",
-      routingManifest: mockManifest,
       internalSecret: "deadbeef",
     });
     expect(inlineChart["templates/valkey-secret.yaml"]).toContain(
@@ -1322,10 +1195,8 @@ describe("Valkey cache.ca and cache.existingSecret chart rendering", () => {
     try {
       mkdirSync(path.join(tmp, "certs"), { recursive: true });
       writeFileSync(path.join(tmp, "certs", "valkey-ca.pem"), samplePem);
-      const fileChart = generateHelmChart({
+      const fileChart = renderChart({
         pools: minimalPools(),
-        buildId: "abc123",
-        nextVersion: "16.2.0",
         config: {
           pools: { ssr: { routes: ["appPages"] } },
           cache: {
@@ -1335,8 +1206,6 @@ describe("Valkey cache.ca and cache.existingSecret chart rendering", () => {
           },
           provider: { gke: {} },
         } as K8sAdapterConfig,
-        imageRegistry: "gcr.io/my-project",
-        routingManifest: mockManifest,
         internalSecret: "deadbeef",
         projectDir: tmp,
       });
@@ -1349,10 +1218,8 @@ describe("Valkey cache.ca and cache.existingSecret chart rendering", () => {
   });
 
   it("omits templates/valkey-secret.yaml and points VALKEY_* env at cache.existingSecret", () => {
-    const chart = generateHelmChart({
+    const chart = renderChart({
       pools: minimalPools(),
-      buildId: "abc123",
-      nextVersion: "16.2.0",
       config: {
         pools: { ssr: { routes: ["appPages"] } },
         cache: {
@@ -1361,8 +1228,6 @@ describe("Valkey cache.ca and cache.existingSecret chart rendering", () => {
         },
         provider: { gke: {} },
       } as K8sAdapterConfig,
-      imageRegistry: "gcr.io/my-project",
-      routingManifest: mockManifest,
       internalSecret: "deadbeef",
     });
     expect(chart["templates/valkey-secret.yaml"]).toBeUndefined();

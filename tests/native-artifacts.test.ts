@@ -28,8 +28,14 @@ function write(root: string, relative: string, bytes: Buffer, mode = 0o644): voi
 function elf(machine: 0x3e | 0xb7): Buffer {
   const header = Buffer.alloc(64);
   header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]); // ELF64, little endian, version 1
+  header.writeUInt16LE(2, 16); // ET_EXEC
   header.writeUInt16LE(machine, 18);
-  return header;
+  header.writeBigUInt64LE(64n, 32); // e_phoff
+  header.writeUInt16LE(56, 54); // e_phentsize
+  header.writeUInt16LE(1, 56); // e_phnum
+  const load = Buffer.alloc(56);
+  load.writeUInt32LE(1, 0); // PT_LOAD
+  return Buffer.concat([header, load]);
 }
 
 afterEach(() => {
@@ -221,7 +227,10 @@ describe("Go route executable target contract", () => {
 
   /** ELF64 LE with one PT_INTERP program header naming `interpreter`. */
   function dynamicElf(machine: 0x3e | 0xb7, interpreter: string): Buffer {
-    const header = elf(machine);
+    const header = Buffer.alloc(64);
+    header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]); // ELF64, little endian, version 1
+    header.writeUInt16LE(2, 16); // ET_EXEC
+    header.writeUInt16LE(machine, 18);
     header.writeBigUInt64LE(64n, 32); // e_phoff
     header.writeUInt16LE(56, 54); // e_phentsize
     header.writeUInt16LE(2, 56); // e_phnum
@@ -244,13 +253,22 @@ describe("Go route executable target contract", () => {
     ).resolves.toBeUndefined();
   });
 
-  it("accepts a glibc-linked Linux ELF of the target architecture", async () => {
+  it("rejects a dynamically linked glibc Linux ELF (distroless static carries no libc)", async () => {
     await expect(
       assertGoRoutesExecutableTargetPlatform(
         executable(dynamicElf(0x3e, "/lib64/ld-linux-x86-64.so.2")),
         "linux/amd64",
       ),
-    ).resolves.toBeUndefined();
+    ).rejects.toThrow(/dynamically linked \(\/lib64\/ld-linux-x86-64\.so\.2\).*CGO_ENABLED=0/s);
+  });
+
+  it("labels proxy.go errors clearly when kind is 'proxy'", async () => {
+    const file = executable(Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]));
+    await expect(
+      assertGoRoutesExecutableTargetPlatform(file, "linux/amd64", "proxy"),
+    ).rejects.toThrow(
+      /Go proxy executable .* cannot run in the linux\/amd64 routing-service\/pool image: it is a Mach-O executable.*proxy\.go middleware/s,
+    );
   });
 
   it("rejects a Mach-O executable and explains that Next.js does not cross-compile", async () => {
@@ -262,7 +280,7 @@ describe("Go route executable target contract", () => {
     expect(error?.message).toContain(`The Go route executable ${file} cannot run`);
     expect(error?.message).toMatch(/it is a Mach-O executable \(macOS\)/);
     expect(error?.message).toMatch(
-      /Next\.js 16\.5\.1 does not cross-compile Go routes.*GOOS=GOHOSTOS.*Run `next build` on a Linux amd64 host or container/s,
+      /Next\.js 16\.5\.1 does not cross-compile Go executables.*GOOS=GOHOSTOS.*Run `next build` on a Linux amd64 host or container/s,
     );
     // Retargeting cannot make a macOS binary deployable, so it is not offered.
     expect(error?.message).not.toMatch(/ADAPTER_K8S_TARGET_PLATFORM/);
@@ -307,15 +325,13 @@ describe("Go route executable target contract", () => {
     ).rejects.toThrow(/non-Linux operating system \(EI_OSABI 9\)/);
   });
 
-  it("rejects a musl-linked ELF: the runtime image is glibc", async () => {
+  it("rejects a musl-linked ELF as dynamically linked", async () => {
     await expect(
       assertGoRoutesExecutableTargetPlatform(
         executable(dynamicElf(0x3e, "/lib/ld-musl-x86_64.so.1")),
         "linux/amd64",
       ),
-    ).rejects.toThrow(
-      /dynamically linked against musl \(\/lib\/ld-musl-x86_64\.so\.1\).*Debian\/glibc linux\/amd64 container/s,
-    );
+    ).rejects.toThrow(/dynamically linked \(\/lib\/ld-musl-x86_64\.so\.1\).*CGO_ENABLED=0/s);
   });
 
   it("rejects a file that is not an executable at all, and a missing one", async () => {
@@ -325,6 +341,48 @@ describe("Go route executable target contract", () => {
     await expect(
       assertGoRoutesExecutableTargetPlatform(path.join(context(), "absent"), "linux/amd64"),
     ).rejects.toThrow(/the file does not exist/);
+  });
+
+  it("fails closed on malformed, truncated, or non-executable ELF headers", async () => {
+    // Truncated header (<64 bytes)
+    const truncated = elf(0x3e).subarray(0, 32);
+    await expect(
+      assertGoRoutesExecutableTargetPlatform(executable(truncated), "linux/amd64"),
+    ).rejects.toThrow(/truncated ELF64 header/);
+
+    // Relocatable object (ET_REL = 1) instead of executable
+    const relocatable = elf(0x3e);
+    relocatable.writeUInt16LE(1, 16);
+    await expect(
+      assertGoRoutesExecutableTargetPlatform(executable(relocatable), "linux/amd64"),
+    ).rejects.toThrow(/e_type 1 is not an executable/);
+
+    // Zero program headers
+    const noPhdr = elf(0x3e);
+    noPhdr.writeUInt16LE(0, 56);
+    await expect(
+      assertGoRoutesExecutableTargetPlatform(executable(noPhdr), "linux/amd64"),
+    ).rejects.toThrow(/no program headers/);
+
+    // Excessive program header count (>128)
+    const tooManyPhdrs = elf(0x3e);
+    tooManyPhdrs.writeUInt16LE(200, 56);
+    await expect(
+      assertGoRoutesExecutableTargetPlatform(executable(tooManyPhdrs), "linux/amd64"),
+    ).rejects.toThrow(/exceeds inspection limit/);
+
+    // Truncated program header table
+    const shortTable = elf(0x3e).subarray(0, 80);
+    await expect(
+      assertGoRoutesExecutableTargetPlatform(executable(shortTable), "linux/amd64"),
+    ).rejects.toThrow(/truncated ELF program header table/);
+
+    // PIE executable (ET_DYN = 3) with valid static PT_LOAD is accepted
+    const pie = elf(0x3e);
+    pie.writeUInt16LE(3, 16);
+    await expect(
+      assertGoRoutesExecutableTargetPlatform(executable(pie), "linux/amd64"),
+    ).resolves.toBeUndefined();
   });
 
   // The synthetic headers above pin each branch; this pins the whole check against what the Go

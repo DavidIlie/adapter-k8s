@@ -156,26 +156,23 @@ interface ClusterOverrides {
 
 /** A scripted cluster for one release serving `buildm`, with `buildn` landing. */
 function cluster(overrides: ClusterOverrides = {}) {
-  const ok = (stdout = "") => ({ exitCode: 0, stdout, stderr: "" });
   return vi.fn(async (_cmd: string, args: string[]) => {
     const j = args.join(" ");
     if (args[0] === "rollout") {
       const target = args.find((a) => a.startsWith("deployment/"))!;
       events.push(`rollout:${target}`);
       if (overrides.rolloutFailsFor && target.endsWith(overrides.rolloutFailsFor)) {
-        return { exitCode: 1, stdout: "", stderr: "error: exceeded its progress deadline" };
+        return fail("error: exceeded its progress deadline");
       }
       return ok();
     }
     if (args[0] === "wait") {
       events.push(`wait:${args.find((a) => a.startsWith("job/"))}`);
-      return overrides.routeExtJobFails
-        ? { exitCode: 1, stdout: "", stderr: "timed out waiting for the condition" }
-        : ok();
+      return overrides.routeExtJobFails ? fail("timed out waiting for the condition") : ok();
     }
     if (args[1] === "envoyextensionpolicy") {
       events.push("policy-read");
-      if (overrides.policyReadFails) return { exitCode: 1, stdout: "", stderr: "forbidden" };
+      if (overrides.policyReadFails) return fail("forbidden");
       return ok(JSON.stringify(overrides.policy ?? ACCEPTED_CURRENT));
     }
     if (args[0] === "get" && args[1] === "crd") {
@@ -208,7 +205,7 @@ function cluster(overrides: ClusterOverrides = {}) {
     // (checked before the D6 probe below — they share a jsonpath shape).
     if (args[0] === "get" && args[1] === "deployment" && args[2] === `${RELEASE}-routing-service`) {
       if (overrides.routingDeploymentReadFails) {
-        return { exitCode: 1, stdout: "", stderr: "forbidden by RBAC" };
+        return fail("forbidden by RBAC");
       }
       if (overrides.routingDeploymentMissing) return ok("");
       const replicas = overrides.routingReplicas === undefined ? 2 : overrides.routingReplicas;
@@ -221,7 +218,7 @@ function cluster(overrides: ClusterOverrides = {}) {
     if (args[1] === "pods" && j.includes("component=routing-service")) {
       events.push("list-routing-pod-graces");
       if (overrides.routingPodGraces === "fail") {
-        return { exitCode: 1, stdout: "", stderr: "forbidden" };
+        return fail("forbidden");
       }
       if (overrides.routingPodGraces === undefined) return ok("not-a-number\n");
       return ok(overrides.routingPodGraces.map((grace) => `${grace}\n`).join(""));
@@ -274,7 +271,7 @@ function cluster(overrides: ClusterOverrides = {}) {
     if (args[0] === "patch" && args[1] === "service") {
       events.push(`patch:${args[2]}`);
       if (overrides.servicePatchFailsFor === args[2]) {
-        return { exitCode: 1, stdout: "", stderr: "denied by webhook" };
+        return fail("denied by webhook");
       }
       return ok();
     }
@@ -417,6 +414,21 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+const ok = (stdout = "") => ({ exitCode: 0, stdout, stderr: "" });
+const fail = (stderr = "") => ({ exitCode: 1, stdout: "", stderr });
+const useCluster = (overrides?: ClusterOverrides): void => {
+  vi.mocked(execCapture).mockImplementation(cluster(overrides) as never);
+};
+/** Runs a cutover whose readiness/capacity gate never passes, through the whole poll budget. */
+async function expectGateToExpire(cutoverInputs: CutoverInputs = inputs()): Promise<void> {
+  vi.useFakeTimers();
+  const assertion = expect(runCutover(cutoverInputs, deps)).rejects.toBeInstanceOf(
+    CutoverExitError,
+  );
+  for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
+  await assertion;
+}
+
 function printedErrors(): string {
   return vi
     .mocked(console.error)
@@ -426,7 +438,7 @@ function printedErrors(): string {
 
 describe("runCutover — the happy path's ordering", () => {
   it("can commit a gated cutover without parking or deleting any retained resources", async () => {
-    vi.mocked(execCapture).mockImplementation(cluster() as never);
+    useCluster();
     await runCutover(inputs({ skipCleanup: true }), deps);
     expect(events).toContain("patch:rel-ssr");
     expect(vi.mocked(writeState).mock.calls[0]?.[1]).toMatchObject({
@@ -444,7 +456,7 @@ describe("runCutover — the happy path's ordering", () => {
   });
 
   it("gates, then patches selectors, then commits state, then parks the previous build", async () => {
-    vi.mocked(execCapture).mockImplementation(cluster() as never);
+    useCluster();
 
     await runCutover(inputs(), deps);
 
@@ -470,7 +482,7 @@ describe("runCutover — the happy path's ordering", () => {
   });
 
   it("routes the E2 commit to the store the caller chose (the Job runs cluster-CM-only)", async () => {
-    vi.mocked(execCapture).mockImplementation(cluster() as never);
+    useCluster();
 
     await runCutover(inputs({ stateStore: "cluster-only" }), deps);
     expect(vi.mocked(writeState).mock.calls[0]![4]).toEqual({ clusterOnly: true });
@@ -481,7 +493,7 @@ describe("runCutover — the happy path's ordering", () => {
   });
 
   it("revalidates committed state at the last read-only point before selector cutover", async () => {
-    vi.mocked(execCapture).mockImplementation(cluster() as never);
+    useCluster();
     vi.mocked(readState).mockResolvedValue({
       buildId: "another-build",
       previousBuildId: PREV,
@@ -493,7 +505,7 @@ describe("runCutover — the happy path's ordering", () => {
     );
 
     expect(events).not.toContain("patch:rel-ssr");
-    expect(vi.mocked(writeState)).not.toHaveBeenCalled();
+    expect(writeState).not.toHaveBeenCalled();
     expect(deps.restoreEdgeToPreviousBuild).toHaveBeenCalledOnce();
   });
 
@@ -504,9 +516,7 @@ describe("runCutover — the happy path's ordering", () => {
     const current = emitMetadataConfigMapName(RELEASE, BUILD);
     const previous = emitMetadataConfigMapName(RELEASE, PREV);
     const stale = emitMetadataConfigMapName(RELEASE, "buildk");
-    vi.mocked(execCapture).mockImplementation(
-      cluster({ emitMetaConfigMaps: [current, previous, stale] }) as never,
-    );
+    useCluster({ emitMetaConfigMaps: [current, previous, stale] });
 
     await runCutover(inputs(), deps);
 
@@ -530,13 +540,11 @@ describe("runCutover — D1: the EXACT-version rollout wait (the 12-char-prefix 
     const newBuild = "build-prefix-new";
     const oldBuild = "build-prefix-old";
     expect(newBuild.slice(0, 12)).toBe(oldBuild.slice(0, 12));
-    vi.mocked(execCapture).mockImplementation(
-      cluster({
-        versionedDeployments: [`${RELEASE}-ssr-${newBuild}`],
-        readyPerPool: { ssr: 2 },
-        serviceVersion: oldBuild,
-      }) as never,
-    );
+    useCluster({
+      versionedDeployments: [`${RELEASE}-ssr-${newBuild}`],
+      readyPerPool: { ssr: 2 },
+      serviceVersion: oldBuild,
+    });
 
     await runCutover(
       inputs({ buildId: newBuild, previousBuildId: oldBuild, previousPools: ["ssr"] }),
@@ -583,16 +591,14 @@ describe("runCutover — D1: the EXACT-version rollout wait (the 12-char-prefix 
 
   it("excludes the routing tier by EXACT name — a pool named routing-service-extra still waits", async () => {
     // A substring filter would silently skip that pool's rollout wait entirely.
-    vi.mocked(execCapture).mockImplementation(
-      cluster({
-        versionedDeployments: [
-          `${RELEASE}-ssr-${BUILD}`,
-          `${RELEASE}-routing-service-extra-${BUILD}`,
-          `${RELEASE}-routing-service`,
-        ],
-        readyPerPool: { ssr: 2, "routing-service-extra": 2 },
-      }) as never,
-    );
+    useCluster({
+      versionedDeployments: [
+        `${RELEASE}-ssr-${BUILD}`,
+        `${RELEASE}-routing-service-extra-${BUILD}`,
+        `${RELEASE}-routing-service`,
+      ],
+      readyPerPool: { ssr: 2, "routing-service-extra": 2 },
+    });
 
     await runCutover(
       inputs({
@@ -616,13 +622,11 @@ describe("runCutover — D1: the EXACT-version rollout wait (the 12-char-prefix 
   });
 
   it("a stuck rollout aborts BEFORE any selector patch, restoring the edge (N25)", async () => {
-    vi.mocked(execCapture).mockImplementation(
-      cluster({ rolloutFailsFor: `${RELEASE}-ssr-${BUILD}` }) as never,
-    );
+    useCluster({ rolloutFailsFor: `${RELEASE}-ssr-${BUILD}` });
 
     await expect(runCutover(inputs(), deps)).rejects.toThrow(/did not finish rolling out/);
     expect(events.some((e) => e.startsWith("patch:"))).toBe(false);
-    expect(vi.mocked(writeState)).not.toHaveBeenCalled();
+    expect(writeState).not.toHaveBeenCalled();
     // The edge has been on the new build since the sync overwrote the stable manifest CM.
     expect(deps.restoreEdgeToPreviousBuild).toHaveBeenCalled();
   });
@@ -646,9 +650,7 @@ describe("runCutover — A2: the two rollout gates budget the shapes they actual
     // tier is single-threaded at 500m with a 70% CPU target. A2 shipped handing BOTH gates
     // max(previousReplicasByPool) = 2, i.e. the 600s floor, against ~1140s of real serial
     // routing cost; D2 then aborted a cutover whose rollout was still progressing.
-    vi.mocked(execCapture).mockImplementation(
-      cluster({ readyPerPool: { ssr: 2 }, routingReplicas: 4 }) as never,
-    );
+    useCluster({ readyPerPool: { ssr: 2 }, routingReplicas: 4 });
 
     await runCutover(inputs({ previousReplicasByPool: new Map([["ssr", 2]]) }), deps);
 
@@ -675,7 +677,7 @@ describe("runCutover — A2: the two rollout gates budget the shapes they actual
     ] as const) {
       vi.clearAllMocks();
       vi.mocked(writeState).mockResolvedValue(undefined);
-      vi.mocked(execCapture).mockImplementation(cluster({ routingReplicas }) as never);
+      useCluster({ routingReplicas });
 
       await runCutover(inputs(), deps);
 
@@ -690,7 +692,7 @@ describe("runCutover — A2: the two rollout gates budget the shapes they actual
     // The routing template omits `.spec.replicas` (its HPA owns the field), so a tier the HPA
     // has not adopted yet reads back empty. A short wait is the dangerous direction: it aborts
     // a healthy cutover and reverts the edge.
-    vi.mocked(execCapture).mockImplementation(cluster({ routingReplicas: null }) as never);
+    useCluster({ routingReplicas: null });
 
     await runCutover(inputs(), deps);
 
@@ -703,13 +705,11 @@ describe("runCutover — A2: the two rollout gates budget the shapes they actual
     // The Envoy Gateway profile: minReadySeconds 10, grace 105. One surge step is then
     // 15 + 30 + 10 + 105 = 160s, not the GKE profile's 285s — and with every pod already on
     // that grace, 6 replicas budget 960s where the hardcoded arithmetic said 1710s.
-    vi.mocked(execCapture).mockImplementation(
-      cluster({
-        routingReplicas: 6,
-        routingProfile: { minReadySeconds: 10, graceSeconds: 105 },
-        routingPodGraces: [105, 105, 105, 105, 105, 105],
-      }) as never,
-    );
+    useCluster({
+      routingReplicas: 6,
+      routingProfile: { minReadySeconds: 10, graceSeconds: 105 },
+      routingPodGraces: [105, 105, 105, 105, 105, 105],
+    });
 
     await runCutover(inputs(), deps);
 
@@ -724,13 +724,11 @@ describe("runCutover — A2: the two rollout gates budget the shapes they actual
     // Helm has already patched the Deployment to the short profile, but the pods that have to
     // vacate were created from the previous render and still hold 210s. Budgeting the new
     // template's 105s would under-wait exactly once, on the deploy that adopts the new profile.
-    vi.mocked(execCapture).mockImplementation(
-      cluster({
-        routingReplicas: 6,
-        routingProfile: { minReadySeconds: 10, graceSeconds: 105 },
-        routingPodGraces: [210, 210, 210, 210, 210, 210, 105],
-      }) as never,
-    );
+    useCluster({
+      routingReplicas: 6,
+      routingProfile: { minReadySeconds: 10, graceSeconds: 105 },
+      routingPodGraces: [210, 210, 210, 210, 210, 210, 105],
+    });
 
     await runCutover(inputs(), deps);
 
@@ -755,9 +753,7 @@ describe("runCutover — A2: the two rollout gates budget the shapes they actual
     ]) {
       vi.clearAllMocks();
       vi.mocked(writeState).mockResolvedValue(undefined);
-      vi.mocked(execCapture).mockImplementation(
-        cluster({ routingReplicas: 6, ...overrides }) as never,
-      );
+      useCluster({ routingReplicas: 6, ...overrides });
 
       await runCutover(inputs(), deps);
 
@@ -768,13 +764,11 @@ describe("runCutover — A2: the two rollout gates budget the shapes they actual
     // And a garbage minReadySeconds falls back to the GKE default too (30s): 6 x 285 = 1710.
     vi.clearAllMocks();
     vi.mocked(writeState).mockResolvedValue(undefined);
-    vi.mocked(execCapture).mockImplementation(
-      cluster({
-        routingReplicas: 6,
-        routingProfile: { minReadySeconds: "-5", graceSeconds: 210 },
-        routingPodGraces: [210],
-      }) as never,
-    );
+    useCluster({
+      routingReplicas: 6,
+      routingProfile: { minReadySeconds: "-5", graceSeconds: 210 },
+      routingPodGraces: [210],
+    });
     await runCutover(inputs(), deps);
     expect(rolloutTimeoutsByDeployment()[`${RELEASE}-routing-service`]).toBe("--timeout=1710s");
   });
@@ -814,9 +808,9 @@ describe("runCutover — A2: the two rollout gates budget the shapes they actual
       async () => {
         throw new Error("spawn kubectl ENOENT");
       },
-      async () => ({ exitCode: 1, stdout: "", stderr: "forbidden" }),
-      async () => ({ exitCode: 0, stdout: "", stderr: "" }),
-      async () => ({ exitCode: 0, stdout: "garbage", stderr: "" }),
+      async () => fail("forbidden"),
+      async () => ok(),
+      async () => ok("garbage"),
     ]) {
       vi.mocked(execCapture).mockImplementation(mock as never);
       const budget = await deriveRoutingRolloutWaitBudget(RELEASE, NS);
@@ -825,9 +819,7 @@ describe("runCutover — A2: the two rollout gates budget the shapes they actual
     }
     // And with everything readable it is the same derivation D2 uses.
     vi.mocked(execCapture).mockImplementation((async (_cmd: string, args: string[]) =>
-      args[1] === "pods"
-        ? { exitCode: 0, stdout: "105\n105\n", stderr: "" }
-        : { exitCode: 0, stdout: "8|10|105", stderr: "" }) as never);
+      args[1] === "pods" ? ok("105\n105\n") : ok("8|10|105")) as never);
     expect((await deriveRoutingRolloutWaitBudget(RELEASE, NS)).seconds).toBe(8 * 160);
   });
 
@@ -841,7 +833,7 @@ describe("runCutover — A2: the two rollout gates budget the shapes they actual
   });
 
   it("fails when the build declares a routing tier but its Deployment is absent", async () => {
-    vi.mocked(execCapture).mockImplementation(cluster({ routingDeploymentMissing: true }) as never);
+    useCluster({ routingDeploymentMissing: true });
 
     await expect(runCutover(inputs({ hasRoutingTier: true }), deps)).rejects.toThrow(
       /expected routing service.*is absent/i,
@@ -851,9 +843,7 @@ describe("runCutover — A2: the two rollout gates budget the shapes they actual
   });
 
   it("fails when the expected routing Deployment cannot be read", async () => {
-    vi.mocked(execCapture).mockImplementation(
-      cluster({ routingDeploymentReadFails: true }) as never,
-    );
+    useCluster({ routingDeploymentReadFails: true });
 
     await expect(runCutover(inputs({ hasRoutingTier: true }), deps)).rejects.toThrow(
       /could not read expected routing service[^]*forbidden by RBAC/i,
@@ -863,7 +853,7 @@ describe("runCutover — A2: the two rollout gates budget the shapes they actual
   });
 
   it("skips the routing Deployment probe when the build declares pool-local routing", async () => {
-    vi.mocked(execCapture).mockImplementation(cluster({ routingDeploymentMissing: true }) as never);
+    useCluster({ routingDeploymentMissing: true });
 
     await runCutover(inputs({ hasRoutingTier: false }), deps);
 
@@ -880,9 +870,7 @@ describe("runCutover — A2: the two rollout gates budget the shapes they actual
   it("quotes the budget it actually used when the ROUTING rollout fails", async () => {
     // The abort message quoted a stale "120s" for two revisions; A2 then made it quote the
     // POOL gate's number on a routing failure. It must quote the wait this gate performed.
-    vi.mocked(execCapture).mockImplementation(
-      cluster({ routingReplicas: 4, rolloutFailsFor: `${RELEASE}-routing-service` }) as never,
-    );
+    useCluster({ routingReplicas: 4, rolloutFailsFor: `${RELEASE}-routing-service` });
 
     await expect(runCutover(inputs(), deps)).rejects.toThrow(
       /Routing service \(.*\) did not become healthy within 1140s/,
@@ -956,16 +944,10 @@ describe("runCutover — diagnostics name the app container", () => {
   it("D7's failure diagnostics exec and read logs with -c pool-server", async () => {
     // A pool pod also runs the compression proxy (and optionally the middle cache). Neither
     // has `node`, and their logs are not what explains a pod that is not Ready.
-    vi.mocked(execCapture).mockImplementation(
-      cluster({ podsReady: false, readyPerPool: { ssr: 1 } }) as never,
-    );
+    useCluster({ podsReady: false, readyPerPool: { ssr: 1 } });
     vi.spyOn(console, "error").mockImplementation(() => {});
 
-    vi.useFakeTimers();
-    const run = runCutover(inputs(), deps);
-    const assertion = expect(run).rejects.toBeInstanceOf(CutoverExitError);
-    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
-    await assertion;
+    await expectGateToExpire();
 
     const calls = vi.mocked(execCapture).mock.calls.map(([, args]) => args);
     const execs = calls.filter((args) => args[0] === "exec");
@@ -985,42 +967,28 @@ describe("runCutover — the capacity gate never accepts less than the new build
   // resetting it against the HPA), so a fresh Deployment starts at the API default of 1 and
   // the HPA lifts it to minReplicas a moment later. D1's rollout wait can return in that gap.
   it("a first deploy waits for minReplicas, not for one ready pod", async () => {
-    vi.mocked(execCapture).mockImplementation(
-      cluster({ newBuildHpa: { min: 3, max: 6 }, readyPerPool: { ssr: 1 } }) as never,
-    );
+    useCluster({ newBuildHpa: { min: 3, max: 6 }, readyPerPool: { ssr: 1 } });
 
-    vi.useFakeTimers();
-    const run = runCutover(inputs({ previousBuildId: null }), deps);
-    const assertion = expect(run).rejects.toBeInstanceOf(CutoverExitError);
-    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
-    await assertion;
+    await expectGateToExpire(inputs({ previousBuildId: null }));
 
     expect(events.some((e) => e.startsWith("patch:"))).toBe(false);
-    expect(vi.mocked(writeState)).not.toHaveBeenCalled();
+    expect(writeState).not.toHaveBeenCalled();
   });
 
   it("cuts over once the floor is ready, and an outgoing count above the floor still wins", async () => {
-    vi.mocked(execCapture).mockImplementation(
-      cluster({ newBuildHpa: { min: 3, max: 6 }, readyPerPool: { ssr: 3 } }) as never,
-    );
+    useCluster({ newBuildHpa: { min: 3, max: 6 }, readyPerPool: { ssr: 3 } });
     await runCutover(inputs({ previousBuildId: null }), deps);
     expect(events.some((e) => e.startsWith("patch:"))).toBe(true);
 
     vi.clearAllMocks();
     events.length = 0;
     vi.mocked(writeState).mockResolvedValue(undefined);
-    vi.mocked(execCapture).mockImplementation(
-      cluster({
-        newBuildHpa: { min: 3, max: 6 },
-        newBuildReplicas: 3,
-        readyPerPool: { ssr: 3 },
-      }) as never,
-    );
-    vi.useFakeTimers();
-    const run = runCutover(inputs({ previousReplicasByPool: new Map([["ssr", 5]]) }), deps);
-    const assertion = expect(run).rejects.toBeInstanceOf(CutoverExitError);
-    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
-    await assertion;
+    useCluster({
+      newBuildHpa: { min: 3, max: 6 },
+      newBuildReplicas: 3,
+      readyPerPool: { ssr: 3 },
+    });
+    await expectGateToExpire(inputs({ previousReplicasByPool: new Map([["ssr", 5]]) }));
     expect(events.some((e) => e.startsWith("patch:"))).toBe(false);
   });
 });
@@ -1030,13 +998,11 @@ describe("runCutover — N64: the capacity gate requires the outgoing build's li
     // The chart renders a new build at its HPA floor, and with no traffic yet nothing would
     // ever scale it up — so the capacity is requested explicitly, under temporarily lifted
     // HPA bounds (N67) that are restored on every exit path.
-    vi.mocked(execCapture).mockImplementation(
-      cluster({
-        newBuildReplicas: 1,
-        newBuildHpa: { min: 1, max: 3 },
-        readyPerPool: { ssr: 6 },
-      }) as never,
-    );
+    useCluster({
+      newBuildReplicas: 1,
+      newBuildHpa: { min: 1, max: 3 },
+      readyPerPool: { ssr: 6 },
+    });
 
     await runCutover(inputs({ previousReplicasByPool: new Map([["ssr", 6]]) }), deps);
 
@@ -1055,18 +1021,12 @@ describe("runCutover — N64: the capacity gate requires the outgoing build's li
   it("does NOT cut over while fewer pods are ready than the outgoing build runs", async () => {
     // The old gate passed on `checkedCount > 0` — ONE ready pod — so a previous build
     // serving 6 cut over to a single pod with the HPA climbing from behind.
-    vi.mocked(execCapture).mockImplementation(
-      cluster({ readyPerPool: { ssr: 1 }, newBuildReplicas: 6 }) as never,
-    );
+    useCluster({ readyPerPool: { ssr: 1 }, newBuildReplicas: 6 });
 
-    vi.useFakeTimers();
-    const run = runCutover(inputs({ previousReplicasByPool: new Map([["ssr", 6]]) }), deps);
-    const assertion = expect(run).rejects.toBeInstanceOf(CutoverExitError);
-    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
-    await assertion;
+    await expectGateToExpire(inputs({ previousReplicasByPool: new Map([["ssr", 6]]) }));
 
     expect(events.some((e) => e.startsWith("patch:"))).toBe(false);
-    expect(vi.mocked(writeState)).not.toHaveBeenCalled();
+    expect(writeState).not.toHaveBeenCalled();
     // The message says WHICH pool fell short and by how much.
     expect(printedErrors()).toContain("Capacity gate");
     expect(printedErrors()).toContain("ssr: 1/6 ready");
@@ -1076,12 +1036,9 @@ describe("runCutover — N64: the capacity gate requires the outgoing build's li
   });
 
   it("gates PER POOL: one pool at full capacity cannot cover another that is short", async () => {
-    vi.mocked(execCapture).mockImplementation(
-      cluster({ readyPerPool: { ssr: 5, api: 1 } }) as never,
-    );
+    useCluster({ readyPerPool: { ssr: 5, api: 1 } });
 
-    vi.useFakeTimers();
-    const run = runCutover(
+    await expectGateToExpire(
       inputs({
         pools: ["ssr", "api"],
         previousPools: ["ssr", "api"],
@@ -1090,11 +1047,7 @@ describe("runCutover — N64: the capacity gate requires the outgoing build's li
           ["api", 3],
         ]),
       }),
-      deps,
     );
-    const assertion = expect(run).rejects.toBeInstanceOf(CutoverExitError);
-    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
-    await assertion;
 
     expect(printedErrors()).toContain("api: 1/3 ready");
     expect(events.some((e) => e.startsWith("patch:"))).toBe(false);
@@ -1105,39 +1058,25 @@ describe("runCutover — N64: the capacity gate requires the outgoing build's li
     // pools once contributed no expectation at all: a sibling's ready pods satisfied the
     // gate and cutover then patched EVERY active Service — leaving the new pool's Service
     // with zero endpoints.
-    vi.mocked(execCapture).mockImplementation(
-      cluster({ readyPerPool: { ssr: 2, api: 0 } }) as never,
-    );
+    useCluster({ readyPerPool: { ssr: 2, api: 0 } });
 
-    vi.useFakeTimers();
-    const run = runCutover(
+    await expectGateToExpire(
       inputs({ pools: ["ssr", "api"], previousReplicasByPool: new Map([["ssr", 2]]) }),
-      deps,
     );
-    const assertion = expect(run).rejects.toBeInstanceOf(CutoverExitError);
-    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
-    await assertion;
 
     expect(printedErrors()).toContain("api: 0/1 ready");
     expect(events.some((e) => e.startsWith("patch:"))).toBe(false);
   });
 
-  it("N32: the failure diagnostic probes /readyz and prints its reason, not /healthz", async () => {
-    vi.mocked(execCapture).mockImplementation(cluster({ readyPerPool: { ssr: 0 } }) as never);
+  it("a build with no pods at all never passes the gate", async () => {
+    // The pods listing is empty (not merely unready): nothing to count, nothing to probe.
+    useCluster({ readyPerPool: { ssr: 0 } });
 
-    vi.useFakeTimers();
-    const run = runCutover(inputs(), deps);
-    const assertion = expect(run).rejects.toBeInstanceOf(CutoverExitError);
-    for (let i = 0; i < READY_POLL_ATTEMPTS + 6; i++) await vi.advanceTimersByTimeAsync(5000);
-    await assertion;
+    await expectGateToExpire();
 
-    const probes = vi.mocked(execCapture).mock.calls.filter(([, a]) => a[0] === "exec");
-    // /healthz is a hardcoded 200 emitted before any routing or handler load — it cannot
-    // fail, so asking it here told the operator nothing.
-    for (const [, a] of probes) {
-      expect(a.join(" ")).toContain("/readyz");
-      expect(a.join(" ")).not.toContain("/healthz");
-    }
+    expect(printedErrors()).toContain("ssr: 0/2 ready");
+    expect(events.some((e) => e.startsWith("patch:"))).toBe(false);
+    expect(writeState).not.toHaveBeenCalled();
   });
 });
 
@@ -1147,21 +1086,19 @@ describe("runCutover — D4/D5: the generation-guarded Accepted poll (stale Acce
     // up — the dangerous direction, because it green-lights a cutover whose edge may not
     // be wired. observedGeneration vs metadata.generation is what distinguishes "accepted"
     // from "accepted, previously".
-    vi.mocked(execCapture).mockImplementation(
-      cluster({
-        policy: {
-          metadata: { generation: 9 },
-          status: {
-            ancestors: [
-              {
-                controllerName: "gateway.envoyproxy.io/gatewayclass-controller",
-                conditions: [{ type: "Accepted", status: "True", observedGeneration: 8 }],
-              },
-            ],
-          },
+    useCluster({
+      policy: {
+        metadata: { generation: 9 },
+        status: {
+          ancestors: [
+            {
+              controllerName: "gateway.envoyproxy.io/gatewayclass-controller",
+              conditions: [{ type: "Accepted", status: "True", observedGeneration: 8 }],
+            },
+          ],
         },
-      }) as never,
-    );
+      },
+    });
 
     vi.useFakeTimers();
     const run = runCutover(inputs({ hasEnvoyExtensionPolicy: true }), deps);
@@ -1176,7 +1113,7 @@ describe("runCutover — D4/D5: the generation-guarded Accepted poll (stale Acce
   });
 
   it("ACCEPTS when the condition is current for the generation", async () => {
-    vi.mocked(execCapture).mockImplementation(cluster({ policy: ACCEPTED_CURRENT }) as never);
+    useCluster({ policy: ACCEPTED_CURRENT });
     await runCutover(inputs({ hasEnvoyExtensionPolicy: true }), deps);
     expect(events.filter((e) => e === "policy-read")).toHaveLength(1);
     expect(events).toContain("patch:rel-ssr");
@@ -1185,31 +1122,29 @@ describe("runCutover — D4/D5: the generation-guarded Accepted poll (stale Acce
   it("selects the ancestor by the Envoy Gateway CONTROLLER, not ancestors[0]", async () => {
     // Ancestors are a map-like list, not an ordered one, so [0] is not necessarily this
     // release's Gateway/route.
-    vi.mocked(execCapture).mockImplementation(
-      cluster({
-        policy: {
-          metadata: { generation: 3 },
-          status: {
-            ancestors: [
-              {
-                controllerName: "example.com/some-other-controller",
-                conditions: [{ type: "Accepted", status: "False", observedGeneration: 3 }],
-              },
-              {
-                controllerName: "gateway.envoyproxy.io/gatewayclass-controller",
-                conditions: [{ type: "Accepted", status: "True", observedGeneration: 3 }],
-              },
-            ],
-          },
+    useCluster({
+      policy: {
+        metadata: { generation: 3 },
+        status: {
+          ancestors: [
+            {
+              controllerName: "example.com/some-other-controller",
+              conditions: [{ type: "Accepted", status: "False", observedGeneration: 3 }],
+            },
+            {
+              controllerName: "gateway.envoyproxy.io/gatewayclass-controller",
+              conditions: [{ type: "Accepted", status: "True", observedGeneration: 3 }],
+            },
+          ],
         },
-      }) as never,
-    );
+      },
+    });
     await runCutover(inputs({ hasEnvoyExtensionPolicy: true }), deps);
     expect(events).toContain("patch:rel-ssr");
   });
 
   it("D3: an incomplete ext_proc registration Job refuses the cutover (middleware boundary)", async () => {
-    vi.mocked(execCapture).mockImplementation(cluster({ routeExtJobFails: true }) as never);
+    useCluster({ routeExtJobFails: true });
 
     await expect(runCutover(inputs({ hasRouteExtJob: true }), deps)).rejects.toThrow(
       /registration job .* did not complete/,
@@ -1224,24 +1159,22 @@ describe("runCutover — E6: superseded deployment ownership", () => {
   it("deletes a superseded adapter pool but leaves a same-label foreign workload untouched", async () => {
     const oldAdapterName = `${RELEASE}-ssr-buildl`;
     const foreignName = `${RELEASE}-foreign-buildl`;
-    vi.mocked(execCapture).mockImplementation(
-      cluster({
-        healthCheckPolicyCrd: true,
-        gcDeployments: [
-          poolDeployment(oldAdapterName, "ssr", "buildl"),
-          poolDeployment(foreignName, "foreign", "buildl", false),
-        ],
-        gcCompanions: {
-          [`service/${oldAdapterName}`]: poolService(oldAdapterName, "ssr", "buildl"),
-          [`healthcheckpolicy/${oldAdapterName}-hcp`]: poolHealthCheckPolicy(
-            `${oldAdapterName}-hcp`,
-            oldAdapterName,
-            "ssr",
-            "buildl",
-          ),
-        },
-      }) as never,
-    );
+    useCluster({
+      healthCheckPolicyCrd: true,
+      gcDeployments: [
+        poolDeployment(oldAdapterName, "ssr", "buildl"),
+        poolDeployment(foreignName, "foreign", "buildl", false),
+      ],
+      gcCompanions: {
+        [`service/${oldAdapterName}`]: poolService(oldAdapterName, "ssr", "buildl"),
+        [`healthcheckpolicy/${oldAdapterName}-hcp`]: poolHealthCheckPolicy(
+          `${oldAdapterName}-hcp`,
+          oldAdapterName,
+          "ssr",
+          "buildl",
+        ),
+      },
+    });
 
     await runCutover(inputs(), deps);
 
@@ -1262,14 +1195,12 @@ describe("runCutover — E6: superseded deployment ownership", () => {
 
   it("does not probe a GKE companion when the bundle declares no HealthCheckPolicy", async () => {
     const oldAdapterName = `${RELEASE}-ssr-buildl`;
-    vi.mocked(execCapture).mockImplementation(
-      cluster({
-        gcDeployments: [poolDeployment(oldAdapterName, "ssr", "buildl")],
-        gcCompanions: {
-          [`service/${oldAdapterName}`]: poolService(oldAdapterName, "ssr", "buildl"),
-        },
-      }) as never,
-    );
+    useCluster({
+      gcDeployments: [poolDeployment(oldAdapterName, "ssr", "buildl")],
+      gcCompanions: {
+        [`service/${oldAdapterName}`]: poolService(oldAdapterName, "ssr", "buildl"),
+      },
+    });
 
     await runCutover(inputs({ hasHealthCheckPolicy: false }), deps);
 
@@ -1281,14 +1212,12 @@ describe("runCutover — E6: superseded deployment ownership", () => {
 
   it("independently retains a foreign same-named Service beside an owned old Deployment", async () => {
     const oldAdapterName = `${RELEASE}-ssr-buildl`;
-    vi.mocked(execCapture).mockImplementation(
-      cluster({
-        gcDeployments: [poolDeployment(oldAdapterName, "ssr", "buildl")],
-        gcCompanions: {
-          [`service/${oldAdapterName}`]: poolService(oldAdapterName, "ssr", "buildl", false),
-        },
-      }) as never,
-    );
+    useCluster({
+      gcDeployments: [poolDeployment(oldAdapterName, "ssr", "buildl")],
+      gcCompanions: {
+        [`service/${oldAdapterName}`]: poolService(oldAdapterName, "ssr", "buildl", false),
+      },
+    });
 
     await runCutover(inputs(), deps);
 
@@ -1304,9 +1233,7 @@ describe("runCutover — E6: superseded deployment ownership", () => {
 
   it("keeps an owned-looking deployment whose template identity disagrees with its name", async () => {
     const mismatchedName = `${RELEASE}-api-buildl`;
-    vi.mocked(execCapture).mockImplementation(
-      cluster({ gcDeployments: [poolDeployment(mismatchedName, "ssr", "buildl")] }) as never,
-    );
+    useCluster({ gcDeployments: [poolDeployment(mismatchedName, "ssr", "buildl")] });
 
     await runCutover(inputs(), deps);
 
@@ -1322,9 +1249,7 @@ describe("runCutover — E6: superseded deployment ownership", () => {
 
 describe("runCutover — E1: a failed selector patch never records the new build as serving", () => {
   it("restores the patched selectors, the edge, and the HPA bounds, and writes no state", async () => {
-    vi.mocked(execCapture).mockImplementation(
-      cluster({ servicePatchFailsFor: "rel-api", readyPerPool: { ssr: 2, api: 2 } }) as never,
-    );
+    useCluster({ servicePatchFailsFor: "rel-api", readyPerPool: { ssr: 2, api: 2 } });
 
     await expect(
       runCutover(
@@ -1341,7 +1266,7 @@ describe("runCutover — E1: a failed selector patch never records the new build
     ).rejects.toBeInstanceOf(CutoverExitError);
 
     // Recording the new build as current would strand the real rollback target.
-    expect(vi.mocked(writeState)).not.toHaveBeenCalled();
+    expect(writeState).not.toHaveBeenCalled();
     expect(events).not.toContain("park:deployment/rel-ssr-buildm");
     expect(deps.restoreEdgeToPreviousBuild).toHaveBeenCalled();
     // The pool that DID flip is put back to its exact prior selector (a partial flip would
@@ -1436,16 +1361,14 @@ describe("jobMain — the poison pill", () => {
     const live = cluster({ gcDeployments: [] });
     vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
       if (args[0] === "get" && args[1] === "externalsecrets.external-secrets.io") {
-        return {
-          exitCode: 0,
-          stderr: "",
-          stdout: JSON.stringify({
+        return ok(
+          JSON.stringify({
             items: names.map((name) => ({
               metadata: { name },
               spec: { target: { name, creationPolicy: "Owner" } },
             })),
           }),
-        };
+        );
       }
       return live(cmd, args);
     });
@@ -1466,7 +1389,7 @@ describe("jobMain — the poison pill", () => {
     let lists = 0;
     vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
       if (args[1] === "deployments" && args.some((arg) => arg.includes("version="))) {
-        if (++lists === 1) return { exitCode: 0, stdout: "", stderr: "" };
+        if (++lists === 1) return ok();
       }
       return live(cmd, args);
     });
@@ -1481,21 +1404,19 @@ describe("jobMain — the poison pill", () => {
   });
 
   it("leaves a serving build eligible to commit state after an E2 write failure", async () => {
-    vi.mocked(execCapture).mockImplementation(cluster() as never);
+    useCluster();
     vi.mocked(writeState).mockRejectedValueOnce(new Error("write failed"));
     expect(await jobMain(env())).toBe(1);
-    expect(vi.mocked(writeState)).toHaveBeenCalledTimes(1);
+    expect(writeState).toHaveBeenCalledTimes(1);
     expect(vi.mocked(writeState).mock.calls[0]![1].buildId).toBe(BUILD);
 
-    vi.mocked(execCapture).mockImplementation(cluster({ serviceVersion: BUILD }) as never);
+    useCluster({ serviceVersion: BUILD });
     expect(await jobMain(env())).toBe(0);
     expect(vi.mocked(writeState).mock.calls[1]![1].buildId).toBe(BUILD);
   });
 
   it("records the FAILED promotion in the state ConfigMap and exits nonzero", async () => {
-    vi.mocked(execCapture).mockImplementation(
-      cluster({ rolloutFailsFor: `${RELEASE}-ssr-${BUILD}` }) as never,
-    );
+    useCluster({ rolloutFailsFor: `${RELEASE}-ssr-${BUILD}` });
 
     expect(await jobMain(env())).not.toBe(0);
 
@@ -1516,7 +1437,7 @@ describe("jobMain — the poison pill", () => {
 
   it("REFUSES to re-promote a poisoned build — cheaply, before any HPA warm-up", async () => {
     vi.mocked(readState).mockResolvedValue({ ...STATE, failedPromotions: [BUILD] });
-    vi.mocked(execCapture).mockImplementation(cluster() as never);
+    useCluster();
 
     expect(await jobMain(env())).toBe(3);
 
@@ -1524,12 +1445,12 @@ describe("jobMain — the poison pill", () => {
     expect(events.some((e) => e.startsWith("hpa-bounds:"))).toBe(false);
     expect(events.some((e) => e.startsWith("rollout:"))).toBe(false);
     expect(events.some((e) => e.startsWith("patch:"))).toBe(false);
-    expect(vi.mocked(writeState)).not.toHaveBeenCalled();
+    expect(writeState).not.toHaveBeenCalled();
   });
 
   it("FORCE_PROMOTION overrides the pill deliberately (and only deliberately)", async () => {
     vi.mocked(readState).mockResolvedValue({ ...STATE, failedPromotions: [BUILD] });
-    vi.mocked(execCapture).mockImplementation(cluster() as never);
+    useCluster();
 
     expect(await jobMain(env({ FORCE_PROMOTION: "true" }))).toBe(0);
     expect(events).toContain("patch:rel-ssr");
@@ -1544,42 +1465,42 @@ describe("jobMain — the poison pill", () => {
     // and exit 0: re-running the gate battery on a Tuesday config tweak is noise, and
     // re-running the warm-up is a capacity wobble.
     vi.mocked(readState).mockResolvedValue({ ...STATE, buildId: BUILD });
-    vi.mocked(execCapture).mockResolvedValue({
-      exitCode: 0,
-      stdout: JSON.stringify({
-        kind: "Service",
-        spec: {
-          selector: {
-            "app.kubernetes.io/name": RELEASE,
-            "app.kubernetes.io/component": "ssr",
-            "app.kubernetes.io/version": BUILD,
+    vi.mocked(execCapture).mockResolvedValue(
+      ok(
+        JSON.stringify({
+          kind: "Service",
+          spec: {
+            selector: {
+              "app.kubernetes.io/name": RELEASE,
+              "app.kubernetes.io/component": "ssr",
+              "app.kubernetes.io/version": BUILD,
+            },
           },
-        },
-      }),
-      stderr: "",
-    } as never);
+        }),
+      ) as never,
+    );
 
     expect(await jobMain(env())).toBe(0);
-    expect(vi.mocked(writeState)).not.toHaveBeenCalled();
+    expect(writeState).not.toHaveBeenCalled();
     const verbs = vi.mocked(execCapture).mock.calls.map(([, a]) => (a as string[])[0]);
     expect(new Set(verbs)).toEqual(new Set(["get"]));
   });
 
   it("refuses a CROSS-WIRED bundle before touching anything", async () => {
-    vi.mocked(execCapture).mockImplementation(cluster() as never);
+    useCluster();
     await expect(jobMain(env({ RELEASE_NAME: "other-release" }))).rejects.toThrow(
       /does not match the mounted emit-metadata/,
     );
     await expect(jobMain(env({ NAMESPACE: "other-ns" }))).rejects.toThrow(
       /Refusing to promote a cross-wired bundle/,
     );
-    expect(vi.mocked(execCapture)).not.toHaveBeenCalled();
+    expect(execCapture).not.toHaveBeenCalled();
   });
 
   it("REFUSES to promote a composed-target bundle whose composition plan ConfigMap is missing", async () => {
     writeMetadata({ hasPortableOrigin: true });
     vi.mocked(loadDeployedCompositionPlan).mockResolvedValue(null);
-    vi.mocked(execCapture).mockImplementation(cluster() as never);
+    useCluster();
     await expect(jobMain(env())).rejects.toThrow(/Composition plan ConfigMap is missing/);
     expect(events.some((e) => e.startsWith("patch:"))).toBe(false);
   });
@@ -1588,9 +1509,9 @@ describe("jobMain — the poison pill", () => {
     // helm.ts renders composition-plan.yaml only for compiledTarget bundles — an
     // unconditional refusal here would brick job mode for every provider-ingress release.
     vi.mocked(loadDeployedCompositionPlan).mockResolvedValue(null);
-    vi.mocked(execCapture).mockImplementation(cluster() as never);
+    useCluster();
     expect(await jobMain(env())).toBe(0);
-    expect(vi.mocked(loadDeployedCompositionPlan)).not.toHaveBeenCalled();
+    expect(loadDeployedCompositionPlan).not.toHaveBeenCalled();
   });
 
   // The cutover marker lifecycle: the bundle stamps the stable Services
@@ -1609,7 +1530,7 @@ describe("jobMain — the poison pill", () => {
   }
 
   it("CLEARS the stable Services' pending marker AFTER the promotion commits", async () => {
-    vi.mocked(execCapture).mockImplementation(cluster() as never);
+    useCluster();
 
     expect(await jobMain(env())).toBe(0);
 
@@ -1632,7 +1553,7 @@ describe("jobMain — the poison pill", () => {
     const base = cluster();
     vi.mocked(execCapture).mockImplementation(((cmd: string, args: string[], opts: unknown) => {
       if (args[0] === "annotate") {
-        return Promise.resolve({ exitCode: 1, stdout: "", stderr: "denied" });
+        return Promise.resolve(fail("denied"));
       }
       return base(cmd, args, opts as never);
     }) as never);
@@ -1647,9 +1568,7 @@ describe("jobMain — the poison pill", () => {
   });
 
   it("a FAILED promotion never touches the marker (pending stays truthful)", async () => {
-    vi.mocked(execCapture).mockImplementation(
-      cluster({ rolloutFailsFor: `${RELEASE}-ssr-${BUILD}` }) as never,
-    );
+    useCluster({ rolloutFailsFor: `${RELEASE}-ssr-${BUILD}` });
 
     expect(await jobMain(env())).not.toBe(0);
     expect(annotateCalls()).toEqual([]);
@@ -1695,16 +1614,16 @@ describe("retained build promotion", () => {
       index.metadata.resourceVersion = String(Number(index.metadata.resourceVersion) + 1);
       publications.push(JSON.parse(index.data["index.json"]));
       events.push("retention-publish");
-      return { exitCode: 0, stdout: "", stderr: "" };
+      return ok();
     });
     vi.mocked(execCapture).mockImplementation(async (command, args) => {
-      const ok = (object: unknown) => ({ exitCode: 0, stdout: JSON.stringify(object), stderr: "" });
+      const okJson = (object: unknown) => ok(JSON.stringify(object));
       if (args[0] === "get" && args[1] === "configmap") {
-        if (args[2] === retentionName(RELEASE)) return ok(index);
+        if (args[2] === retentionName(RELEASE)) return okJson(index);
         for (const build of [BUILD, PREV]) {
           if (args[2] === retentionName(RELEASE, build)) {
             const payload = JSON.stringify(inventory(build));
-            return ok({
+            return okJson({
               metadata: { name: args[2], labels: { "app.kubernetes.io/name": RELEASE } },
               data: {
                 "inventory.json": payload,
@@ -1717,14 +1636,14 @@ describe("retained build promotion", () => {
       if (args[0] === "get" && args[1] === "secret") {
         for (const build of [BUILD, PREV])
           if (args[2] === internalSecretName(RELEASE, build))
-            return ok({ data: { secret: Buffer.from(`secret-${build}`).toString("base64") } });
+            return okJson({ data: { secret: Buffer.from(`secret-${build}`).toString("base64") } });
       }
       if (
         args[0] === "get" &&
         args[1] === "pods" &&
         args[args.indexOf("-l") + 1] === `app.kubernetes.io/name=${RELEASE}`
       ) {
-        return ok({
+        return okJson({
           items: [BUILD, PREV].map((build) => ({
             metadata: {
               name: `rel-ssr-${build}-pod`,
@@ -1737,7 +1656,7 @@ describe("retained build promotion", () => {
       }
       if (args[0] === "exec" && args.includes("-e")) {
         events.push("retention-probe");
-        return { exitCode: 0, stdout: "", stderr: "" };
+        return ok();
       }
       if (args[0] === "patch" && args[1] === "deployment" && args[2] === `rel-ssr-${PREV}`) {
         events.push("expiry-arm");
