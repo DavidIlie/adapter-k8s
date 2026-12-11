@@ -91,20 +91,22 @@ function proxyModule() {
   return { module: { handler, default: vi.fn() }, handler };
 }
 
-async function phase1(target: string, m = manifest(), headers: Record<string, string> = {}) {
-  const proxy = proxyModule();
-  const result = await createLocalResolver(m, proxy.module).resolve(
+/** Phase 1: the pool's local resolver, fed a request with an already-closed body. */
+const resolveLocal = (
+  args: Parameters<typeof createLocalResolver>,
+  target: string,
+  headers: Record<string, string> = {},
+) =>
+  createLocalResolver(...args).resolve(
     new URL(`${ORIGIN}${target}`),
     new Headers({ host: "app.example.com", ...headers }),
     "GET",
     new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
   );
-  return { result, proxy };
-}
 
-async function phase2(target: string, m = manifest(), headers: Record<string, string> = {}) {
-  const proxy = proxyModule();
-  const requestHeaders = [
+/** Phase 2: the ext_proc request header block Envoy would hand the edge. */
+const edgeHeaders = (target: string, headers: Record<string, string> = {}) =>
+  [
     { key: ":path", value: target },
     { key: ":method", value: "GET" },
     { key: ":scheme", value: "http" },
@@ -112,7 +114,20 @@ async function phase2(target: string, m = manifest(), headers: Record<string, st
     { key: "host", value: "app.example.com" },
     ...Object.entries(headers).map(([key, value]) => ({ key, value })),
   ] as HeaderValue[];
-  const response = await createRequestHandler(m, proxy.module)(requestHeaders);
+
+/** The `x-invoke-query` the edge stamps, parsed. */
+const invokeQuery = (set: { header?: { key?: string; value?: string } }[]) =>
+  JSON.parse(set.find((h) => h.header?.key === "x-invoke-query")?.header?.value ?? "{}");
+
+async function phase1(target: string, m = manifest(), headers: Record<string, string> = {}) {
+  const proxy = proxyModule();
+  const result = await resolveLocal([m, proxy.module], target, headers);
+  return { result, proxy };
+}
+
+async function phase2(target: string, m = manifest(), headers: Record<string, string> = {}) {
+  const proxy = proxyModule();
+  const response = await createRequestHandler(m, proxy.module)(edgeHeaders(target, headers));
   const immediate = response.immediateResponse;
   const immediateHeader = (key: string) =>
     immediate?.headers?.setHeaders?.find((h) => h.header?.key.toLowerCase() === key)?.header?.value;
@@ -143,13 +158,6 @@ describe("config redirects finish the request before Proxy (both tiers)", () => 
     expect(p2.immediateHeader("x-contract-proxy")).toBeUndefined();
     expect(p2.proxy.handler).not.toHaveBeenCalled();
   });
-
-  it("still runs middleware for a request no redirect rule finishes", async () => {
-    const p1 = await phase1("/order/proxy");
-    expect(p1.proxy.handler).toHaveBeenCalledOnce();
-    const p2 = await phase2("/order/proxy");
-    expect(p2.proxy.handler).toHaveBeenCalledOnce();
-  });
 });
 
 describe("headers() reach a Proxy-authored response (both tiers)", () => {
@@ -157,6 +165,7 @@ describe("headers() reach a Proxy-authored response (both tiers)", () => {
     const p1 = await phase1("/order/proxy");
     expect(p1.result.kind).toBe("middleware-response");
     if (p1.result.kind !== "middleware-response") throw new Error("unreachable");
+    expect(p1.proxy.handler).toHaveBeenCalledOnce(); // no redirect rule finished the request
     expect(p1.result.response.status).toBe(202);
     expect(p1.result.resolvedHeaders?.get("x-contract-phase")).toBe("config-headers");
 
@@ -175,74 +184,37 @@ describe("headers() reach a Proxy-authored response (both tiers)", () => {
 });
 
 describe("a fallback rewrite's :path* capture is an array (both tiers)", () => {
+  // The single-segment shape (`/implicit/a+b` -> `{"path":["a+b"]}`, recorded on next start 16.5)
+  // is pinned by the measured table in "rewrite capture queries match next start" below.
   it("splits the capture into repeated query values, as next start's params do", async () => {
     const m = manifest({ middleware: null });
-    const p1 = await createLocalResolver(m).resolve(
-      new URL(`${ORIGIN}/order/unknown/deep`),
-      new Headers({ host: "app.example.com" }),
-      "GET",
-      new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
-    );
+    const p1 = await resolveLocal([m], "/order/unknown/deep");
     expect(p1.kind).toBe("route");
     if (p1.kind !== "route") throw new Error("unreachable");
     expect(p1.invocationQuery).toEqual({ stage: "fallback", path: ["unknown", "deep"] });
     expect(p1.invokePath).toBe("/api/echo?stage=fallback&path=unknown&path=deep");
 
-    const requestHeaders = [
-      { key: ":path", value: "/order/unknown/deep" },
-      { key: ":method", value: "GET" },
-      { key: ":scheme", value: "http" },
-      { key: ":authority", value: "app.example.com" },
-      { key: "host", value: "app.example.com" },
-    ] as HeaderValue[];
+    const requestHeaders = edgeHeaders("/order/unknown/deep");
     const p2 = await createRequestHandler(m, null)(requestHeaders);
     const set = p2.requestHeaders?.response?.headerMutation?.setHeaders ?? [];
-    const query = set.find((h) => h.header?.key === "x-invoke-query")?.header?.value;
-    expect(JSON.parse(query ?? "{}")).toEqual({ stage: "fallback", path: ["unknown", "deep"] });
-  });
-
-  // `next start` 16.5 answers `/implicit/a+b` with `{"path":["a+b"]}`: an appended repeat param
-  // stays an array even with one segment (the handler receives the query object).
-  it("keeps a single-segment capture an array", async () => {
-    const p1 = await createLocalResolver(manifest({ middleware: null })).resolve(
-      new URL(`${ORIGIN}/order/unknown`),
-      new Headers({ host: "app.example.com" }),
-      "GET",
-      new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
-    );
-    if (p1.kind !== "route") throw new Error(`expected a route, got ${p1.kind}`);
-    expect(p1.invocationQuery).toEqual({ stage: "fallback", path: ["unknown"] });
+    expect(invokeQuery(set)).toEqual({ stage: "fallback", path: ["unknown", "deep"] });
   });
 });
 
 describe("the Pages error documents answer with their own status (both tiers)", () => {
-  it.each([
-    ["/404", 404],
-    ["/500", 500],
-  ])("stamps %s with %i", async (target, status) => {
+  it("stamps /404 and /500 with their own status and leaves an ordinary page alone", async () => {
     const m = manifest({ middleware: null });
-    const p1 = await createLocalResolver(m).resolve(
-      new URL(`${ORIGIN}${target}`),
-      new Headers({ host: "app.example.com" }),
-      "GET",
-      new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
-    );
-    if (p1.kind !== "route") throw new Error(`expected a route, got ${p1.kind}`);
-    expect(p1.responseStatus).toBe(status);
-
-    const p2 = await phase2(target, m);
-    expect(p2.dispatch("x-mw-response-status")).toBe(String(status));
-  });
-
-  it("leaves an ordinary page at its own status", async () => {
-    const p1 = await createLocalResolver(manifest({ middleware: null })).resolve(
-      new URL(`${ORIGIN}/`),
-      new Headers({ host: "app.example.com" }),
-      "GET",
-      new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
-    );
-    if (p1.kind !== "route") throw new Error(`expected a route, got ${p1.kind}`);
-    expect(p1.responseStatus).toBeUndefined();
+    for (const [target, status] of [
+      ["/404", 404],
+      ["/500", 500],
+      ["/", undefined],
+    ] as const) {
+      const p1 = await resolveLocal([m], target);
+      if (p1.kind !== "route") throw new Error(`expected a route, got ${p1.kind}`);
+      expect(p1.responseStatus, target).toBe(status);
+      const p2 = await phase2(target, m);
+      expect(p2.dispatch("x-mw-response-status"), target).toBe(status && String(status));
+    }
   });
 });
 
@@ -376,28 +348,13 @@ describe("rewrite capture queries match next start (both tiers)", () => {
   });
 
   it.each(measured)("%s", async (target, expected) => {
-    const p1 = await createLocalResolver(m()).resolve(
-      new URL(`${ORIGIN}${target}`),
-      new Headers({ host: "app.example.com" }),
-      "GET",
-      new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
-    );
+    const p1 = await resolveLocal([m()], target);
     if (p1.kind !== "route") throw new Error(`expected a route, got ${p1.kind}`);
     expect(p1.invocationQuery ?? {}).toEqual(expected);
 
-    const p2 = await createRequestHandler(
-      m(),
-      null,
-    )([
-      { key: ":path", value: target },
-      { key: ":method", value: "GET" },
-      { key: ":scheme", value: "http" },
-      { key: ":authority", value: "app.example.com" },
-      { key: "host", value: "app.example.com" },
-    ] as HeaderValue[]);
+    const p2 = await createRequestHandler(m(), null)(edgeHeaders(target));
     const set = p2.requestHeaders?.response?.headerMutation?.setHeaders ?? [];
-    const query = set.find((h) => h.header?.key === "x-invoke-query")?.header?.value;
-    expect(JSON.parse(query ?? "{}")).toEqual(expected);
+    expect(invokeQuery(set)).toEqual(expected);
   });
 });
 
@@ -426,28 +383,14 @@ describe("config Set-Cookie on a Proxy-authored response (both tiers)", () => {
     return { handler, default: vi.fn() };
   }
   async function bothTiers(cookie: string | undefined) {
-    const p1 = await createLocalResolver(cookieManifest(), cookieProxy(cookie)).resolve(
-      new URL(`${ORIGIN}/x`),
-      new Headers({ host: "app.example.com" }),
-      "GET",
-      new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
-    );
+    const p1 = await resolveLocal([cookieManifest(), cookieProxy(cookie)], "/x");
     if (p1.kind !== "middleware-response") throw new Error(`expected a middleware response`);
     // dispatch.ts writes config headers under the middleware's own: a Proxy cookie replaces.
     const p1Cookies =
       p1.response.headers.getSetCookie().length > 0
         ? p1.response.headers.getSetCookie()
         : (p1.resolvedHeaders?.getSetCookie() ?? []);
-    const p2 = await createRequestHandler(
-      cookieManifest(),
-      cookieProxy(cookie),
-    )([
-      { key: ":path", value: "/x" },
-      { key: ":method", value: "GET" },
-      { key: ":scheme", value: "http" },
-      { key: ":authority", value: "app.example.com" },
-      { key: "host", value: "app.example.com" },
-    ] as HeaderValue[]);
+    const p2 = await createRequestHandler(cookieManifest(), cookieProxy(cookie))(edgeHeaders("/x"));
     const set = p2.immediateResponse?.headers?.setHeaders ?? [];
     return {
       p1Cookies,
@@ -457,19 +400,17 @@ describe("config Set-Cookie on a Proxy-authored response (both tiers)", () => {
     };
   }
 
-  it("keeps the configured cookie when Proxy sets none", async () => {
-    const r = await bothTiers(undefined);
-    expect(r.p1Cookies).toEqual(["config=1; Path=/"]);
-    expect(r.p2Status).toBe(202);
-    expect(r.p2Cookies).toEqual(["config=1; Path=/"]);
-    expect(r.p2Config).toBe("yes");
-  });
+  it("keeps the configured cookie when Proxy sets none, and lets a Proxy cookie replace it", async () => {
+    const none = await bothTiers(undefined);
+    expect(none.p1Cookies).toEqual(["config=1; Path=/"]);
+    expect(none.p2Status).toBe(202);
+    expect(none.p2Cookies).toEqual(["config=1; Path=/"]);
+    expect(none.p2Config).toBe("yes");
 
-  it("lets a Proxy cookie replace the configured ones", async () => {
-    const r = await bothTiers("mw=1; Path=/");
-    expect(r.p1Cookies).toEqual(["mw=1; Path=/"]);
-    expect(r.p2Cookies).toEqual(["mw=1; Path=/"]);
-    expect(r.p2Config).toBe("yes");
+    const own = await bothTiers("mw=1; Path=/");
+    expect(own.p1Cookies).toEqual(["mw=1; Path=/"]);
+    expect(own.p2Cookies).toEqual(["mw=1; Path=/"]);
+    expect(own.p2Config).toBe("yes");
   });
 });
 
@@ -549,40 +490,20 @@ describe("only applied rewrites shape the query, with next start's raw values (b
   ];
 
   it.each(measured)("%s", async (target, expected) => {
-    const p1 = await createLocalResolver(m()).resolve(
-      new URL(`${ORIGIN}${target}`),
-      new Headers({ host: "app.example.com" }),
-      "GET",
-      new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
-    );
+    const p1 = await resolveLocal([m()], target);
     if (p1.kind !== "route") throw new Error(`expected a route, got ${p1.kind}`);
     expect(p1.invocationQuery ?? {}).toEqual(expected);
     // The provenance markers never leave the adapter.
     expect(p1.invokePath ?? "").not.toContain(MARKER);
 
-    const p2 = await createRequestHandler(
-      m(),
-      null,
-    )([
-      { key: ":path", value: target },
-      { key: ":method", value: "GET" },
-      { key: ":scheme", value: "http" },
-      { key: ":authority", value: "app.example.com" },
-      { key: "host", value: "app.example.com" },
-    ] as HeaderValue[]);
+    const p2 = await createRequestHandler(m(), null)(edgeHeaders(target));
     const set = p2.requestHeaders?.response?.headerMutation?.setHeaders ?? [];
-    const query = set.find((h) => h.header?.key === "x-invoke-query")?.header?.value;
-    expect(JSON.parse(query ?? "{}")).toEqual(expected);
+    expect(invokeQuery(set)).toEqual(expected);
     for (const h of set) expect(h.header?.value ?? "").not.toContain(MARKER);
   });
 
   it("keeps the active conditional rule's raw capture when its condition holds", async () => {
-    const p1 = await createLocalResolver(m()).resolve(
-      new URL(`${ORIGIN}/inactive/a%2Fb`),
-      new Headers({ host: "app.example.com", "x-never": "yes" }),
-      "GET",
-      new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
-    );
+    const p1 = await resolveLocal([m()], "/inactive/a%2Fb", { "x-never": "yes" });
     if (p1.kind !== "route") throw new Error(`expected a route, got ${p1.kind}`);
     expect(p1.invocationQuery).toEqual({ slug: "a%2Fb" });
   });
@@ -621,40 +542,17 @@ describe("every configured cookie reaches the client (both tiers)", () => {
       poolAssignments: { "/two-rules": "default", "/order/proxy": "default" },
     });
   const edge = async (target: string, mw: Record<string, unknown> | null) =>
-    createRequestHandler(
-      separated(),
-      mw,
-    )([
-      { key: ":path", value: target },
-      { key: ":method", value: "GET" },
-      { key: ":scheme", value: "http" },
-      { key: ":authority", value: "app.example.com" },
-      { key: "host", value: "app.example.com" },
-    ] as HeaderValue[]);
+    createRequestHandler(separated(), mw)(edgeHeaders(target));
 
   it("keeps both cookies on a routed page", async () => {
     const m = { ...separated(), middleware: null } as RoutingManifest;
-    const p1 = await createLocalResolver(m).resolve(
-      new URL(`${ORIGIN}/two-rules`),
-      new Headers({ host: "app.example.com" }),
-      "GET",
-      new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
-    );
+    const p1 = await resolveLocal([m], "/two-rules");
     if (p1.kind !== "route") throw new Error(`expected a route, got ${p1.kind}`);
     expect(p1.resolvedHeaders?.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
     expect(p1.resolvedHeaders?.get("x-config")).toBe("yes");
     expect([...(p1.resolvedHeaders?.keys() ?? [])].join()).not.toContain("x-adapter-k8s");
 
-    const p2 = await createRequestHandler(
-      m,
-      null,
-    )([
-      { key: ":path", value: "/two-rules" },
-      { key: ":method", value: "GET" },
-      { key: ":scheme", value: "http" },
-      { key: ":authority", value: "app.example.com" },
-      { key: "host", value: "app.example.com" },
-    ] as HeaderValue[]);
+    const p2 = await createRequestHandler(m, null)(edgeHeaders("/two-rules"));
     const set = p2.requestHeaders?.response?.headerMutation?.setHeaders ?? [];
     const resolved = JSON.parse(
       set.find((h) => h.header?.key === "x-resolved-headers")?.header?.value ?? "{}",
@@ -664,12 +562,7 @@ describe("every configured cookie reaches the client (both tiers)", () => {
   });
 
   it("keeps both cookies on a cookie-less Proxy body", async () => {
-    const p1 = await createLocalResolver(separated(), proxyModule().module).resolve(
-      new URL(`${ORIGIN}/order/proxy`),
-      new Headers({ host: "app.example.com" }),
-      "GET",
-      new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
-    );
+    const p1 = await resolveLocal([separated(), proxyModule().module], "/order/proxy");
     if (p1.kind !== "middleware-response") throw new Error("expected a middleware response");
     expect(p1.resolvedHeaders?.getSetCookie()).toEqual(["c=3; Path=/", "d=4; Path=/"]);
 
@@ -905,12 +798,7 @@ describe("an unresolved rewrite continues with its destination query (both tiers
 
   it.each(measured)("%s", async (target, expected) => {
     const mw = middleware();
-    const p1 = await createLocalResolver(m(), mw).resolve(
-      new URL(`${ORIGIN}${target}`),
-      new Headers({ host: "app.example.com" }),
-      "GET",
-      new ReadableStream<Uint8Array>({ start: (c) => c.close() }),
-    );
+    const p1 = await resolveLocal([m(), mw], target);
     if (p1.kind !== "route") throw new Error(`expected a route, got ${p1.kind}`);
     expect(p1.matchedPathname).toBe("/closed/hello world");
     expect(p1.invocationQuery ?? {}).toEqual(expected);
@@ -919,16 +807,7 @@ describe("an unresolved rewrite continues with its destination query (both tiers
     expect(mw.handler).toHaveBeenCalledTimes(1);
 
     const edge = middleware();
-    const p2 = await createRequestHandler(
-      m(),
-      edge,
-    )([
-      { key: ":path", value: target },
-      { key: ":method", value: "GET" },
-      { key: ":scheme", value: "http" },
-      { key: ":authority", value: "app.example.com" },
-      { key: "host", value: "app.example.com" },
-    ] as HeaderValue[]);
+    const p2 = await createRequestHandler(m(), edge)(edgeHeaders(target));
     const set = p2.requestHeaders?.response?.headerMutation?.setHeaders ?? [];
     const header = (key: string) => set.find((h) => h.header?.key === key)?.header?.value;
     expect(header("x-output-id")).toBe("/closed/hello world");

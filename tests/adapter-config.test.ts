@@ -38,14 +38,13 @@ const validConfig: K8sAdapterConfig = {
 };
 
 describe("createK8sAdapter config normalization", () => {
-  it.each([undefined, true, false])(
-    "disables Next compression when configured as %s",
-    async (compress) => {
+  it("disables Next compression whether it was unset, true or false", async () => {
+    for (const compress of [undefined, true, false]) {
       const adapter = createK8sAdapter(validConfig);
       const modified = await adapter.modifyConfig!({ compress } as any, {} as any);
-      expect(modified).toMatchObject({ compress: false });
-    },
-  );
+      expect(modified, String(compress)).toMatchObject({ compress: false });
+    }
+  });
 
   it("warns and continues building with an untested stable Next.js minor", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -271,23 +270,18 @@ describe("K8s-friendly build id generation (N50)", () => {
     return modified.generateBuildId();
   };
 
-  it("generates a lowercase-alnum id when the config carries Next's default `() => null`", async () => {
+  it("generates a K8s-safe id unless the user supplies a real one (sync or async), falling back when the generator declines", async () => {
+    // generates a lowercase-alnum id when the config carries Next's default `() => null`
     const id = await generatedId({ generateBuildId: () => null });
     expect(id).toMatch(/^b[0-9a-z]+$/);
     // Docker-tag safe (`[\w][\w.-]*`) — never a leading "-" or ".".
     expect(id).toMatch(/^[A-Za-z0-9_][A-Za-z0-9._-]*$/);
-  });
-
-  it("generates one when generateBuildId is absent entirely", async () => {
+    // generates one when generateBuildId is absent entirely
     expect(await generatedId({})).toMatch(/^b[0-9a-z]+$/);
-  });
-
-  it("honors a real user generateBuildId (sync and async)", async () => {
+    // honors a real user generateBuildId (sync and async)
     expect(await generatedId({ generateBuildId: () => "git-sha-abc" })).toBe("git-sha-abc");
     expect(await generatedId({ generateBuildId: async () => "async-id" })).toBe("async-id");
-  });
-
-  it("falls back when the user's generator declines (null/undefined/empty)", async () => {
+    // falls back when the user's generator declines (null/undefined/empty)
     for (const value of [null, undefined, ""]) {
       expect(await generatedId({ generateBuildId: () => value })).toMatch(/^b[0-9a-z]+$/);
     }
@@ -418,17 +412,11 @@ describe("the per-process memory cache is disabled when the shared cache is regi
 
 describe("buildId validation at build time (H2)", () => {
   // The finalized buildId flows into helm --set values, K8s names/labels, image tags and
-  // chart YAML — an unsafe one (e.g. a git branch from a custom generateBuildId) must
-  // fail the build at the source, before any artifact is emitted.
-  it.each([
-    ['feature/foo";rm', "YAML/shell breakout"],
-    ["foo,bar=baz", "helm --set metacharacters"],
-    ["foo\\bar", "helm --set escape char"],
-    ["line1\nline2", "newline"],
-  ])("rejects an unsafe buildId (%s)", async (buildId) => {
-    const adapter = createK8sAdapter(validConfig);
-    await expect(
-      adapter.onBuildComplete!({
+  // chart YAML — an unsafe one (e.g. a git branch from a custom generateBuildId) must fail the
+  // build at the source, before any artifact is emitted.
+  const rejectBuildId = (buildId: string) =>
+    expect(
+      createK8sAdapter(validConfig).onBuildComplete!({
         buildId,
         routing: {},
         outputs: {},
@@ -436,41 +424,27 @@ describe("buildId validation at build time (H2)", () => {
         config: {},
         nextVersion: "16.3.8",
       } as any),
-    ).rejects.toThrow(/Invalid buildId/);
+    ).rejects;
+
+  it("rejects an unsafe buildId, naming the generateBuildId contract", async () => {
+    for (const buildId of [
+      'feature/foo";rm', // YAML/shell breakout
+      "foo,bar=baz", // helm --set metacharacters
+      "foo\\bar", // helm --set escape char
+      "line1\nline2",
+    ]) {
+      await rejectBuildId(buildId).toThrow(/Invalid buildId/);
+    }
+    await rejectBuildId("bad,id").toThrow(/generateBuildId/);
   });
 
-  // N50 (review #22): BUILD_ID_RE permits a leading "." or "-", which `docker build -t`
-  // rejects with "invalid reference format" — after the whole build. Assert the tighter
-  // Docker-tag charset at the same place the build id is validated.
-  it.each(["-leading-hyphen", ".leading-dot"])(
-    "rejects a build id that is not a valid Docker tag (%s)",
-    async (buildId) => {
-      const adapter = createK8sAdapter(validConfig);
-      await expect(
-        adapter.onBuildComplete!({
-          buildId,
-          routing: {},
-          outputs: {},
-          projectDir: "/nonexistent",
-          config: {},
-          nextVersion: "16.3.8",
-        } as any),
-      ).rejects.toThrow(/cannot be used as a Docker image tag/);
-    },
-  );
-
-  it("mentions the generateBuildId contract in the error", async () => {
-    const adapter = createK8sAdapter(validConfig);
-    await expect(
-      adapter.onBuildComplete!({
-        buildId: "bad,id",
-        routing: {},
-        outputs: {},
-        projectDir: "/nonexistent",
-        config: {},
-        nextVersion: "16.3.8",
-      } as any),
-    ).rejects.toThrow(/generateBuildId/);
+  // N50 (review #22): BUILD_ID_RE permits a leading "." or "-", which `docker build -t` rejects
+  // with "invalid reference format" — after the whole build. Assert the tighter Docker-tag
+  // charset at the same place the build id is validated.
+  it("rejects a build id that is not a valid Docker tag", async () => {
+    for (const buildId of ["-leading-hyphen", ".leading-dot"]) {
+      await rejectBuildId(buildId).toThrow(/cannot be used as a Docker image tag/);
+    }
   });
 });
 
@@ -1023,20 +997,22 @@ describe("adapter.config.* loading fails closed when a config file exists", () =
     );
   });
 
-  it.each([
-    ["null", "export default null;\n"],
-    ["number", "export default 42;\n"],
-    ["string", 'export default "pools";\n'],
-    ["function", 'export default () => ({ pools: { app: { routes: ["appPages"] } } });\n'],
-    ["array", "export default [];\n"],
-    ["object with non-object config property", 'export default { config: "bad" };\n'],
-  ])("throws on wrong default export type (%s)", async (_label, source) => {
-    const dir = makeProject({ "adapter.config.mjs": source });
-    process.chdir(dir);
-    const adapter = createK8sAdapter();
-    await expect(adapter.modifyConfig!({} as any, {} as any)).rejects.toThrow(
-      /adapter\.config\.mjs.*(no usable default export|unusable "config" property)/,
-    );
+  it("throws on a wrong default export type", async () => {
+    for (const [label, source] of [
+      ["null", "export default null;\n"],
+      ["number", "export default 42;\n"],
+      ["string", 'export default "pools";\n'],
+      ["function", 'export default () => ({ pools: { app: { routes: ["appPages"] } } });\n'],
+      ["array", "export default [];\n"],
+      ["object with non-object config property", 'export default { config: "bad" };\n'],
+    ] as const) {
+      const dir = makeProject({ "adapter.config.mjs": source });
+      process.chdir(dir);
+      const adapter = createK8sAdapter();
+      await expect(adapter.modifyConfig!({} as any, {} as any), label).rejects.toThrow(
+        /adapter\.config\.mjs.*(no usable default export|unusable "config" property)/,
+      );
+    }
   });
 
   it("throws when a requested variant file is broken instead of falling back to adapter.config.mjs", async () => {
@@ -1054,21 +1030,20 @@ describe("adapter.config.* loading fails closed when a config file exists", () =
     );
   });
 
-  it.each(["adapter.config.mts", "adapter.config.cjs", "adapter.config.cts"])(
-    "refuses unsupported config extension %s instead of falling back to defaults",
-    async (filename) => {
+  it("refuses unsupported config extensions instead of falling back to defaults", async () => {
+    for (const filename of ["adapter.config.mts", "adapter.config.cjs", "adapter.config.cts"]) {
       const dir = makeProject({
         [filename]: 'export default { pools: { app: { routes: ["appPages"] } } };\n',
       });
       process.chdir(dir);
       const adapter = createK8sAdapter();
-      await expect(adapter.modifyConfig!({} as any, {} as any)).rejects.toThrow(
+      await expect(adapter.modifyConfig!({} as any, {} as any), filename).rejects.toThrow(
         new RegExp(
           `Unsupported adapter config extension.*${filename.replaceAll(".", "\\.")}.*\\.mjs, \\.ts, and \\.js`,
         ),
       );
-    },
-  );
+    }
+  });
 
   it("refuses a requested variant with an unsupported extension instead of falling back to adapter.config.mjs", async () => {
     const dir = makeProject({

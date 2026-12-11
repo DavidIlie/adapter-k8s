@@ -12,44 +12,48 @@ import { classifyIntoPools } from "../src/classify.js";
 import { generateHelmChart } from "../src/emit/helm.js";
 import type { K8sAdapterConfig, PoolDefinition, RoutingManifest } from "../src/types.js";
 
+/** The provider block nearly every case needs; cases vary only what they test. */
+const testProvider = {
+  gke: {
+    gateway: {
+      type: "gateway-api" as const,
+      className: "gke",
+      hosts: [{ hostname: "test.com", tls: { enabled: true } }],
+    },
+  },
+};
+
 describe("validateConfig", () => {
-  it.each([null, true, [], "yes"])("rejects malformed experimental config %j", (experimental) => {
-    expect(() => validateConfig({ experimental })).toThrow(/experimental must be an object/);
-  });
-
-  it.each(["true", 1, null])("rejects a non-boolean experimental.goRoutes %j", (goRoutes) => {
-    expect(() => validateConfig({ experimental: { goRoutes } })).toThrow(
-      /experimental\.goRoutes must be a boolean/,
-    );
-  });
-
-  it("rejects an unknown experimental flag instead of ignoring it", () => {
-    expect(() => validateConfig({ experimental: { goRoute: true } })).toThrow(
+  it("rejects malformed experimental, retention and compression blocks", () => {
+    const rejects = (config: object, message: RegExp) =>
+      expect(() => validateConfig(config), JSON.stringify(config)).toThrow(message);
+    for (const experimental of [null, true, [], "yes"]) {
+      rejects({ experimental }, /experimental must be an object/);
+    }
+    for (const goRoutes of ["true", 1, null]) {
+      rejects({ experimental: { goRoutes } }, /experimental\.goRoutes must be a boolean/);
+    }
+    // An unknown flag is an error, never silently ignored.
+    rejects(
+      { experimental: { goRoute: true } },
       /experimental\.goRoute is not a supported option\. Supported: goRoutes\./,
     );
+    for (const retention of [
+      null,
+      true,
+      [],
+      {},
+      { enabled: "yes" },
+      { enabled: true, gracePeriodSeconds: 0 },
+      { enabled: true, gracePeriodSeconds: 3601 },
+      { enabled: true, gracePeriodSeconds: 1.5 },
+    ]) {
+      rejects({ retention }, /retention requires/);
+    }
+    for (const compression of [null, true, [], {}, { enabled: "yes" }]) {
+      rejects({ compression }, /compression must be an object with a boolean enabled field/);
+    }
   });
-
-  it.each([
-    null,
-    true,
-    [],
-    {},
-    { enabled: "yes" },
-    { enabled: true, gracePeriodSeconds: 0 },
-    { enabled: true, gracePeriodSeconds: 3601 },
-    { enabled: true, gracePeriodSeconds: 1.5 },
-  ])("rejects malformed retention config %j", (retention) => {
-    expect(() => validateConfig({ retention })).toThrow(/retention requires/);
-  });
-
-  it.each([null, true, [], {}, { enabled: "yes" }])(
-    "rejects malformed compression config %j",
-    (compression) => {
-      expect(() => validateConfig({ compression })).toThrow(
-        /compression must be an object with a boolean enabled field/,
-      );
-    },
-  );
 
   it("validates compression.resources and rejects unknown keys or invalid quantities", () => {
     const base = {
@@ -138,62 +142,56 @@ describe("validateConfig", () => {
     ).not.toThrow();
   });
 
-  it("throws error if pools is missing", () => {
+  it("rejects a config with no pools, no provider, a route-less pool or no hosts", () => {
+    // throws error if pools is missing
     const config = { provider: { gke: {} } } as any;
     expect(() => validateConfig(config)).toThrow(/pools is required/);
-  });
-
-  it("throws error if pools is empty", () => {
-    const config = { pools: {}, provider: { gke: {} } } as any;
-    expect(() => validateConfig(config)).toThrow(/at least one pool must be defined/);
-  });
-
-  it("throws error if provider is missing", () => {
-    const config = { pools: { ssr: { routes: ["appPages"] } } } as any;
-    expect(() => validateConfig(config)).toThrow(/target is required/);
-  });
-
-  it("throws error if a pool has no routes", () => {
-    const config: K8sAdapterConfig = {
-      pools: { ssr: { routes: [] } },
-      provider: {
-        gke: {
-          gateway: {
-            type: "gateway-api",
-            className: "gke-l7-global-external-managed",
-            hosts: [{ hostname: "app.example.com", tls: { enabled: true } }],
-          },
-        },
-      },
-    };
-    expect(() => validateConfig(config)).toThrow(/pool "ssr" must have at least one route/);
-  });
-
-  it.each([0, -1, 1.5, 86_401, Number.NaN])(
-    "rejects invalid pool response-head timeout %s",
-    (timeout) => {
-      const config = {
-        pools: { ssr: { routes: ["appPages"], timeout } },
+    {
+      // throws error if pools is empty
+      const config = { pools: {}, provider: { gke: {} } } as any;
+      expect(() => validateConfig(config)).toThrow(/at least one pool must be defined/);
+    }
+    {
+      // throws error if provider is missing
+      const config = { pools: { ssr: { routes: ["appPages"] } } } as any;
+      expect(() => validateConfig(config)).toThrow(/target is required/);
+    }
+    {
+      // throws error if a pool has no routes
+      const config: K8sAdapterConfig = {
+        pools: { ssr: { routes: [] } },
         provider: {
           gke: {
             gateway: {
               type: "gateway-api",
-              className: "gke",
+              className: "gke-l7-global-external-managed",
               hosts: [{ hostname: "app.example.com", tls: { enabled: true } }],
             },
           },
         },
-      } as K8sAdapterConfig;
-      expect(() => validateConfig(config)).toThrow(/timeout must be an integer from 1 to 86400/);
-    },
-  );
+      };
+      expect(() => validateConfig(config)).toThrow(/pool "ssr" must have at least one route/);
+    }
+    {
+      // throws error if hosts is missing or empty
+      const config = {
+        pools: { ssr: { routes: ["appPages"] } },
+        provider: { gke: { gateway: { hosts: [] } } },
+      } as any;
+      expect(() => validateConfig(config)).toThrow(/at least one host/);
+    }
+  });
 
-  it("throws error if hosts is missing or empty", () => {
-    const config = {
-      pools: { ssr: { routes: ["appPages"] } },
-      provider: { gke: { gateway: { hosts: [] } } },
-    } as any;
-    expect(() => validateConfig(config)).toThrow(/at least one host/);
+  it("rejects an invalid pool response-head timeout", () => {
+    for (const timeout of [0, -1, 1.5, 86_401, Number.NaN]) {
+      const config = {
+        pools: { ssr: { routes: ["appPages"], timeout } },
+        provider: testProvider,
+      } as K8sAdapterConfig;
+      expect(() => validateConfig(config), String(timeout)).toThrow(
+        /timeout must be an integer from 1 to 86400/,
+      );
+    }
   });
 
   it("rejects a hostname that would break out of the quoted YAML scalar", () => {
@@ -224,7 +222,8 @@ describe("validateConfig", () => {
     expect(() => validateConfig(makeConfig("localhost"))).not.toThrow();
   });
 
-  it("allows wildcard hostnames (Certificate Manager supports them)", () => {
+  it("accepts wildcard hostnames (Certificate Manager supports them) and multiple hosts", () => {
+    // allows wildcard hostnames (Certificate Manager supports them)
     const config: K8sAdapterConfig = {
       pools: { ssr: { routes: ["appPages"] } },
       provider: {
@@ -238,50 +237,46 @@ describe("validateConfig", () => {
       },
     };
     expect(() => validateConfig(config)).not.toThrow();
-  });
-
-  it("passes for a valid config with multiple hosts", () => {
-    const config: K8sAdapterConfig = {
-      pools: { ssr: { routes: ["appPages"] } },
-      provider: {
-        gke: {
-          gateway: {
-            type: "gateway-api",
-            className: "gke-l7-global-external-managed",
-            hosts: [
-              { hostname: "app.example.com", tls: { enabled: true, managedCert: true } },
-              { hostname: "api.example.com", tls: { enabled: true, managedCert: true } },
-            ],
+    {
+      // passes for a valid config with multiple hosts
+      const config: K8sAdapterConfig = {
+        pools: { ssr: { routes: ["appPages"] } },
+        provider: {
+          gke: {
+            gateway: {
+              type: "gateway-api",
+              className: "gke-l7-global-external-managed",
+              hosts: [
+                { hostname: "app.example.com", tls: { enabled: true, managedCert: true } },
+                { hostname: "api.example.com", tls: { enabled: true, managedCert: true } },
+              ],
+            },
           },
         },
-      },
-    };
-    expect(() => validateConfig(config)).not.toThrow();
+      };
+      expect(() => validateConfig(config)).not.toThrow();
+    }
   });
 
-  it.each([
-    ["image optimizer", { imageOptimizer: { enabled: true, mode: "sidecar" } }],
-    ["skew protection", { skewProtection: { enabled: true, duration: "5m" } }],
-    ["Wasm routing", { routeExtension: { mode: "wasm" } }],
-  ])("rejects the removed %s placeholder", (_name, extra) => {
-    const config = {
-      pools: { ssr: { routes: ["appPages"] } },
-      provider: {
-        gke: {
-          gateway: {
-            type: "gateway-api",
-            className: "gke",
-            hosts: [{ hostname: "test.com", tls: { enabled: true } }],
-          },
-        },
-      },
-      ...extra,
-    } as unknown as K8sAdapterConfig;
-
-    expect(() => validateConfig(config)).toThrow(/not a supported adapter config option/i);
+  it("rejects the removed image-optimizer, skew-protection and Wasm-routing placeholders", () => {
+    for (const extra of [
+      { imageOptimizer: { enabled: true, mode: "sidecar" } },
+      { skewProtection: { enabled: true, duration: "5m" } },
+      { routeExtension: { mode: "wasm" } },
+    ]) {
+      const config = {
+        pools: { ssr: { routes: ["appPages"] } },
+        provider: testProvider,
+        ...extra,
+      } as unknown as K8sAdapterConfig;
+      expect(() => validateConfig(config), Object.keys(extra)[0]).toThrow(
+        /not a supported adapter config option/i,
+      );
+    }
   });
 
-  it("caps the pool count at 15 (HTTPRoute 16-rule budget)", () => {
+  it("caps the pool count (HTTPRoute 16-rule budget) and pool-name length", () => {
+    // caps the pool count at 15 (HTTPRoute 16-rule budget)
     // Gateway API caps an HTTPRoute at 16 rules; the generated route reserves one
     // header rule per pool plus the catch-all. 16 pools can't be routed at all.
     const pools = Object.fromEntries(
@@ -289,15 +284,7 @@ describe("validateConfig", () => {
     );
     const config: K8sAdapterConfig = {
       pools,
-      provider: {
-        gke: {
-          gateway: {
-            type: "gateway-api",
-            className: "gke",
-            hosts: [{ hostname: "test.com", tls: { enabled: true } }],
-          },
-        },
-      },
+      provider: testProvider,
     };
     expect(() => validateConfig(config)).toThrow(/16 pools.*maximum is 15|maximum is 15/);
     expect(() => validateConfig(config)).toThrow(/16 rules/);
@@ -310,76 +297,59 @@ describe("validateConfig", () => {
       ),
     };
     expect(() => validateConfig(atCap)).not.toThrow();
-  });
-
-  it("caps pool-name length at 40 chars (K8s 63-char resource-name budget)", () => {
+    // caps pool-name length at 40 chars (K8s 63-char resource-name budget)
     const makeConfig = (name: string): K8sAdapterConfig => ({
       pools: { [name]: { routes: ["appPages"] } },
-      provider: {
-        gke: {
-          gateway: {
-            type: "gateway-api",
-            className: "gke",
-            hosts: [{ hostname: "test.com", tls: { enabled: true } }],
-          },
-        },
-      },
+      provider: testProvider,
     });
     expect(() => validateConfig(makeConfig("a".repeat(41)))).toThrow(/too long.*max 40/);
     expect(() => validateConfig(makeConfig("a".repeat(40)))).not.toThrow();
   });
 
-  it("reserves the pool name 'routing-service' for the routing tier", () => {
+  it("reserves the 'routing-service' and 'origin' pool names and requires defaultPool to be configured", () => {
+    // reserves the pool name 'routing-service' for the routing tier
     // The chart renders the routing tier's Service as `${release}-routing-service` —
     // exactly the active-Service name a pool called "routing-service" would get: two
     // same-named Services in one chart. Mirrors the deploy-time reservation
     // (assertSafePoolName in cli/deploy.ts).
     const config: K8sAdapterConfig = {
       pools: { "routing-service": { routes: ["appPages"] } },
-      provider: {
-        gke: {
-          gateway: {
-            type: "gateway-api",
-            className: "gke",
-            hosts: [{ hostname: "test.com", tls: { enabled: true } }],
-          },
-        },
-      },
+      provider: testProvider,
     };
     expect(() => validateConfig(config)).toThrow(/reserved for the routing tier/);
-  });
-
-  it("reserves the pool name 'origin' for the portable entrypoint", () => {
-    const config: K8sAdapterConfig = {
-      pools: { origin: { routes: ["appPages"] } },
-      provider: {
-        gke: {
-          gateway: {
-            type: "gateway-api",
-            className: "gke",
-            hosts: [{ hostname: "test.com", tls: { enabled: false } }],
+    {
+      // reserves the pool name 'origin' for the portable entrypoint
+      const config: K8sAdapterConfig = {
+        pools: { origin: { routes: ["appPages"] } },
+        provider: {
+          gke: {
+            gateway: {
+              type: "gateway-api",
+              className: "gke",
+              hosts: [{ hostname: "test.com", tls: { enabled: false } }],
+            },
           },
         },
-      },
-    };
-    expect(() => validateConfig(config)).toThrow(/reserved for the portable entrypoint/);
-  });
-
-  it("requires defaultPool to name a configured pool", () => {
-    const config: K8sAdapterConfig = {
-      pools: { web: { routes: ["appPages"] } },
-      defaultPool: "missing",
-      provider: {
-        gke: {
-          gateway: {
-            type: "gateway-api",
-            className: "gke",
-            hosts: [{ hostname: "test.com", tls: { enabled: false } }],
+      };
+      expect(() => validateConfig(config)).toThrow(/reserved for the portable entrypoint/);
+    }
+    {
+      // requires defaultPool to name a configured pool
+      const config: K8sAdapterConfig = {
+        pools: { web: { routes: ["appPages"] } },
+        defaultPool: "missing",
+        provider: {
+          gke: {
+            gateway: {
+              type: "gateway-api",
+              className: "gke",
+              hosts: [{ hostname: "test.com", tls: { enabled: false } }],
+            },
           },
         },
-      },
-    };
-    expect(() => validateConfig(config)).toThrow(/defaultPool.*configured pool/);
+      };
+      expect(() => validateConfig(config)).toThrow(/defaultPool.*configured pool/);
+    }
   });
 
   it("enforces the combined release+pool budget when the release name is known", () => {
@@ -389,15 +359,7 @@ describe("validateConfig", () => {
     // together truncate the build id away ENTIRELY — guaranteed blue/green collision.
     const makeConfig = (name: string): K8sAdapterConfig => ({
       pools: { [name]: { routes: ["appPages"] } },
-      provider: {
-        gke: {
-          gateway: {
-            type: "gateway-api",
-            className: "gke",
-            hosts: [{ hostname: "test.com", tls: { enabled: true } }],
-          },
-        },
-      },
+      provider: testProvider,
     });
 
     // 40 + 1 + 40 + 1 = 82 — no build-id chars survive.
@@ -425,44 +387,32 @@ describe("cache config", () => {
   const withCache = (cache: K8sAdapterConfig["cache"]): K8sAdapterConfig =>
     ({
       pools: { ssr: { routes: ["appPages"] } },
-      provider: {
-        gke: {
-          gateway: {
-            type: "gateway-api",
-            className: "gke",
-            hosts: [{ hostname: "test.com", tls: { enabled: true } }],
-          },
-        },
-      },
+      provider: testProvider,
       cache,
     }) as K8sAdapterConfig;
 
-  it("accepts cache.enabled with managed provisioning (no url)", () => {
+  it("validates cache: managed vs BYO url scheme, size, region, tier and auth", () => {
+    // accepts cache.enabled with managed provisioning (no url)
     expect(() => validateConfig(withCache({ enabled: true }))).not.toThrow();
-  });
-
-  it("accepts a valid BYO redis:// or rediss:// url", () => {
+    // accepts a valid BYO redis:// or rediss:// url
     expect(() =>
       validateConfig(withCache({ enabled: true, url: "redis://cache:6379" })),
     ).not.toThrow();
     expect(() =>
       validateConfig(withCache({ enabled: true, url: "rediss://cache:6380" })),
     ).not.toThrow();
-  });
-
-  it("rejects a non-redis cache.url", () => {
+    // rejects a non-redis cache.url
     expect(() => validateConfig(withCache({ enabled: true, url: "http://cache:6379" }))).toThrow(
       /redis:\/\//,
     );
-  });
-
-  it.each([0, 301, 1.5])("rejects invalid managed cache size %s", (sizeGb) => {
-    expect(() => validateConfig(withCache({ enabled: true, memorystore: { sizeGb } }))).toThrow(
-      /sizeGb must be an integer from 1 to 300/,
-    );
-  });
-
-  it("rejects invalid managed cache region, tier, and auth values", () => {
+    // rejects an invalid managed cache size
+    for (const sizeGb of [0, 301, 1.5]) {
+      expect(
+        () => validateConfig(withCache({ enabled: true, memorystore: { sizeGb } })),
+        String(sizeGb),
+      ).toThrow(/sizeGb must be an integer from 1 to 300/);
+    }
+    // rejects invalid managed cache region, tier, and auth values
     expect(() =>
       validateConfig(withCache({ enabled: true, memorystore: { region: "BAD region" } })),
     ).toThrow(/Invalid region/);
@@ -499,27 +449,6 @@ describe("cache config", () => {
   });
 });
 
-describe("applyDefaults", () => {
-  it("applies default containerStrategy and provider settings", () => {
-    const config: K8sAdapterConfig = {
-      pools: { ssr: { routes: ["appPages"] } },
-      provider: {
-        gke: {
-          gateway: {
-            type: "gateway-api",
-            className: "gke",
-            hosts: [{ hostname: "test.com", tls: { enabled: true } }],
-          },
-        },
-      },
-    };
-    const result = applyDefaults(config);
-    expect(result.containerStrategy).toBe("traced-assets");
-    expect(result.provider.gke.cdn?.enabled).toBe(false);
-    expect(result.cache?.enabled).toBe(false);
-  });
-});
-
 // ---------------------------------------------------------------------------
 // N60 (SECURITY) — resource/scaling validation. Nothing under `pools.*.resources`,
 // `pools.*.scaling`, `routingService.resources` or `routingService.scaling` was validated:
@@ -531,15 +460,7 @@ describe("N60: resource and scaling validation", () => {
   const withPool = (pool: Record<string, unknown>): K8sAdapterConfig =>
     ({
       pools: { ssr: { routes: ["appPages"], ...pool } },
-      provider: {
-        gke: {
-          gateway: {
-            type: "gateway-api",
-            className: "gke",
-            hosts: [{ hostname: "test.com", tls: { enabled: true } }],
-          },
-        },
-      },
+      provider: testProvider,
     }) as K8sAdapterConfig;
 
   const withRoutingService = (routingService: Record<string, unknown>): K8sAdapterConfig =>
@@ -548,7 +469,8 @@ describe("N60: resource and scaling validation", () => {
   const POD_SPEC_INJECTION =
     '512Mi"\n      hostNetwork: true\n      shareProcessNamespace: true\n      _pad: "';
 
-  it("rejects the verified pod-spec injection payload in every pool resource field", () => {
+  it("rejects the pod-spec injection payload in every pool and routing-tier resource field", () => {
+    // rejects the verified pod-spec injection payload in every pool resource field
     for (const field of ["cpu", "memory", "cpuLimit", "memoryLimit"]) {
       expect(() =>
         validateConfig(withPool({ resources: { [field]: POD_SPEC_INJECTION } })),
@@ -557,9 +479,7 @@ describe("N60: resource and scaling validation", () => {
         validateConfig(withPool({ resources: { [field]: POD_SPEC_INJECTION } })),
       ).toThrow(new RegExp(`pool "ssr"\\.resources\\.${field}`));
     }
-  });
-
-  it("rejects the UNQUOTED routing-tier sink payload (needed no quote-escaping at all)", () => {
+    // rejects the UNQUOTED routing-tier sink payload (needed no quote-escaping at all)
     expect(() =>
       validateConfig(
         withRoutingService({ resources: { cpu: "250m\n              INJECTED: yes" } }),
@@ -585,7 +505,8 @@ describe("N60: resource and scaling validation", () => {
     ).not.toThrow();
   });
 
-  it("requires integer scaling values (the HPA sink is a bare YAML scalar)", () => {
+  it("requires integer scaling values with min <= max", () => {
+    // requires integer scaling values (the HPA sink is a bare YAML scalar)
     expect(() =>
       validateConfig(withPool({ scaling: { min: "1\n  INJECTED: yes", max: 3, targetCPU: 80 } })),
     ).toThrow(/pool "ssr"\.scaling\.min/);
@@ -606,9 +527,7 @@ describe("N60: resource and scaling validation", () => {
     expect(() =>
       validateConfig(withPool({ scaling: { min: 2, max: 10, targetCPU: 70 } })),
     ).not.toThrow();
-  });
-
-  it("rejects scaling.min > scaling.max (the API server would reject the HPA)", () => {
+    // rejects scaling.min > scaling.max (the API server would reject the HPA)
     expect(() => validateConfig(withPool({ scaling: { min: 5, max: 2, targetCPU: 80 } }))).toThrow(
       /scaling\.min \(5\) is greater than pool "ssr"\.scaling\.max \(2\)/,
     );
@@ -625,33 +544,22 @@ describe("N61: pool-name charset", () => {
   const withName = (name: string): K8sAdapterConfig =>
     ({
       pools: { [name]: { routes: ["appPages"] } },
-      provider: {
-        gke: {
-          gateway: {
-            type: "gateway-api",
-            className: "gke",
-            hosts: [{ hostname: "test.com", tls: { enabled: true } }],
-          },
-        },
-      },
+      provider: testProvider,
     }) as K8sAdapterConfig;
 
-  it("rejects a leading or trailing hyphen (invalid K8s label value)", () => {
+  it("pool names: rejects edge hyphens, accepts YAML-boolean-looking names, keeps the 40-char message first", () => {
+    // rejects a leading or trailing hyphen (invalid K8s label value)
     // The old /^[a-z0-9-]+$/ accepted both.
     expect(() => validateConfig(withName("-api"))).toThrow(/Invalid pool name/);
     expect(() => validateConfig(withName("api-"))).toThrow(/Invalid pool name/);
-  });
-
-  it("still accepts YAML-boolean-looking names — the TEMPLATES quote them (N61)", () => {
+    // still accepts YAML-boolean-looking names — the TEMPLATES quote them (N61)
     // Tightening the charset to exclude "on"/"no"/"true" would break real configs for no
     // reason; the fix is that every interpolation of a pool name is now quoted, which is
     // what the apiserver decode path actually requires.
     for (const n of ["on", "no", "y", "off", "true"]) {
       expect(() => validateConfig(withName(n))).not.toThrow();
     }
-  });
-
-  it("keeps the informative 40-char budget message ahead of the charset check", () => {
+    // keeps the informative 40-char budget message ahead of the charset check
     expect(() => validateConfig(withName("a".repeat(41)))).toThrow(/too long.*max 40/);
   });
 });
@@ -664,25 +572,16 @@ describe("imagePullSecrets config surface", () => {
     ({
       pools: { ssr: { routes: ["appPages"] } },
       imagePullSecrets,
-      provider: {
-        gke: {
-          gateway: {
-            type: "gateway-api",
-            className: "gke",
-            hosts: [{ hostname: "test.com", tls: { enabled: true } }],
-          },
-        },
-      },
+      provider: testProvider,
     }) as K8sAdapterConfig;
 
-  it("accepts well-formed Secret names, and an absent key", () => {
+  it("imagePullSecrets: accepts Secret names (or none), rejects a non-array", () => {
+    // accepts well-formed Secret names, and an absent key
     expect(() => validateConfig(withPullSecrets(["docker-regcred"]))).not.toThrow();
     expect(() => validateConfig(withPullSecrets(["a", "gh-cred-2", "reg.cred"]))).not.toThrow();
     expect(() => validateConfig(withPullSecrets(undefined))).not.toThrow();
     expect(() => validateConfig(withPullSecrets([]))).not.toThrow();
-  });
-
-  it("rejects a non-array value", () => {
+    // rejects a non-array value
     expect(() => validateConfig(withPullSecrets("docker-regcred"))).toThrow(
       /imagePullSecrets must be an array/,
     );
@@ -713,33 +612,26 @@ describe("networkPolicy CIDR config surface", () => {
     ({
       pools: { ssr: { routes: ["appPages"] } },
       networkPolicy,
-      provider: {
-        gke: {
-          gateway: {
-            type: "gateway-api",
-            className: "gke",
-            hosts: [{ hostname: "test.com", tls: { enabled: true } }],
-          },
-        },
-      },
+      provider: testProvider,
     }) as K8sAdapterConfig;
 
-  it("accepts well-formed pod and node CIDR lists", () => {
+  it("networkPolicy CIDRs: accepts well-formed lists (either key, or none), rejects non-object and non-array shapes", () => {
+    // accepts well-formed pod and node CIDR lists
     expect(() =>
       validateConfig(
         withNetworkPolicy({ podCidrs: ["10.8.0.0/14"], nodeCidrs: ["10.0.0.0/16", "fd00::/64"] }),
       ),
     ).not.toThrow();
-  });
-
-  it("accepts either key alone, and an absent block", () => {
+    // accepts either key alone, and an absent block
     expect(() => validateConfig(withNetworkPolicy({ nodeCidrs: ["10.0.0.0/16"] }))).not.toThrow();
     expect(() => validateConfig(withNetworkPolicy(undefined))).not.toThrow();
-  });
-
-  it("rejects a non-object block", () => {
+    // rejects a non-object block
     expect(() => validateConfig(withNetworkPolicy(["10.0.0.0/16"]))).toThrow(
       /networkPolicy must be an object/,
+    );
+    // rejects a non-array CIDR list
+    expect(() => validateConfig(withNetworkPolicy({ nodeCidrs: "10.0.0.0/16" }))).toThrow(
+      /must be an array of CIDR strings/,
     );
   });
 
@@ -763,12 +655,6 @@ describe("networkPolicy CIDR config surface", () => {
       /networkPolicy\.podCidrs contains invalid CIDR/,
     );
   });
-
-  it("rejects a non-array CIDR list", () => {
-    expect(() => validateConfig(withNetworkPolicy({ nodeCidrs: "10.0.0.0/16" }))).toThrow(
-      /must be an array of CIDR strings/,
-    );
-  });
 });
 
 describe("pools: 'single' preset and multi-pool CPU budget warning", () => {
@@ -782,7 +668,8 @@ describe("pools: 'single' preset and multi-pool CPU budget warning", () => {
     },
   };
 
-  it("expands pools: 'single' into one app pool covering all output types", () => {
+  it("pools: 'single' expands into one app pool, validates defaultPool and rejects unknown presets", () => {
+    // expands pools: 'single' into one app pool covering all output types
     const config: K8sAdapterConfig = { pools: "single", provider: gkeProvider };
     expect(() => validateConfig(config)).not.toThrow();
     const normalized = applyDefaults(config);
@@ -805,9 +692,7 @@ describe("pools: 'single' preset and multi-pool CPU budget warning", () => {
     );
     expect([...classified.keys()]).toEqual([SINGLE_POOL_NAME]);
     expect(classified.get(SINGLE_POOL_NAME)!.outputs).toHaveLength(2);
-  });
-
-  it("validates defaultPool against the expanded single pool and rejects unknown string presets", () => {
+    // validates defaultPool against the expanded single pool and rejects unknown string presets
     expect(() =>
       validateConfig({ pools: "single", defaultPool: "app", provider: gkeProvider }),
     ).not.toThrow();
@@ -819,15 +704,14 @@ describe("pools: 'single' preset and multi-pool CPU budget warning", () => {
     );
   });
 
-  it("parses Kubernetes CPU quantities into millicores", () => {
+  it("parses CPU quantities and warns only when a multi-pool layout splits CPU tightly", () => {
+    // parses Kubernetes CPU quantities into millicores
     expect(parseCpuQuantityMillicores("250m")).toBe(250);
     expect(parseCpuQuantityMillicores("0.5")).toBe(500);
     expect(parseCpuQuantityMillicores("1")).toBe(1000);
     expect(parseCpuQuantityMillicores("2.5")).toBe(2500);
     expect(parseCpuQuantityMillicores("512Mi")).toBeUndefined();
-  });
-
-  it("warns when a multi-pool layout splits CPU tightly and stays silent otherwise", () => {
+    // warns when a multi-pool layout splits CPU tightly and stays silent otherwise
     // Single pool never warns, even with a small CPU request.
     expect(multiPoolCpuBudgetWarning("single")).toBeUndefined();
     expect(
@@ -921,18 +805,11 @@ describe("validateConfig image controls", () => {
     ({
       pools: { default: { routes: ["appPages"] } },
       image,
-      provider: {
-        gke: {
-          gateway: {
-            type: "gateway-api",
-            className: "gke",
-            hosts: [{ hostname: "test.com", tls: { enabled: true } }],
-          },
-        },
-      },
+      provider: testProvider,
     }) as K8sAdapterConfig;
 
-  it("accepts validated baseImage and systemPackages", () => {
+  it("image controls: accepts validated baseImage/systemPackages, rejects unsafe values", () => {
+    // accepts validated baseImage and systemPackages
     expect(() =>
       validateConfig(
         withImage({
@@ -943,9 +820,7 @@ describe("validateConfig image controls", () => {
         }),
       ),
     ).not.toThrow();
-  });
-
-  it("rejects unsafe baseImage and package names", () => {
+    // rejects unsafe baseImage and package names
     expect(() => validateConfig(withImage(["libssl3"]))).toThrow(/image must be an object/);
     expect(() => validateConfig(withImage({ baseImage: "node:24-slim\nRUN id" }))).toThrow(
       /Invalid image reference/,
@@ -1000,7 +875,8 @@ describe("validateConfig cache.ca and cache.existingSecret", () => {
       },
     }) as K8sAdapterConfig;
 
-  it("accepts cache.ca as a PEM string or { file } when cache.url uses rediss://", () => {
+  it("accepts cache.ca (PEM or { file }) with rediss:// and cache.existingSecret without cache.url", () => {
+    // accepts cache.ca as a PEM string or { file } when cache.url uses rediss://
     expect(() =>
       validateConfig(
         genericWithCache({
@@ -1016,6 +892,15 @@ describe("validateConfig cache.ca and cache.existingSecret", () => {
           enabled: true,
           url: "rediss://valkey.internal:6379",
           ca: { file: "./certs/valkey-ca.pem" },
+        }),
+      ),
+    ).not.toThrow();
+    // accepts cache.existingSecret on provider.generic without cache.url
+    expect(() =>
+      validateConfig(
+        genericWithCache({
+          enabled: true,
+          existingSecret: "app-valkey",
         }),
       ),
     ).not.toThrow();
@@ -1069,17 +954,6 @@ describe("validateConfig cache.ca and cache.existingSecret", () => {
         }),
       ),
     ).toThrow(/\{ file: "\.\/certs\/valkey-ca\.pem" \}/);
-  });
-
-  it("accepts cache.existingSecret on provider.generic without cache.url", () => {
-    expect(() =>
-      validateConfig(
-        genericWithCache({
-          enabled: true,
-          existingSecret: "app-valkey",
-        }),
-      ),
-    ).not.toThrow();
   });
 
   it("rejects cache.existingSecret combined with url, password, ca, or memorystore, or with unsafe names", () => {

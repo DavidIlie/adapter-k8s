@@ -5,6 +5,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   applyMiddlewareRequestHeaders,
   createDispatcher,
+  type DispatcherOptions,
   installResolvedResponseHeaders,
   mergeResolvedHeadersIntoHeadersArg,
   mergeResponseHeaders,
@@ -14,6 +15,26 @@ import type { ResolveResult } from "../../src/pool-server/resolve.js";
 import { writeFileSync, mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
+
+function makeTestDispatcher(
+  options: Pick<DispatcherOptions, "handlerLoader"> & Partial<DispatcherOptions>,
+) {
+  return createDispatcher({ poolName: "ssr", buildId: "test123", staticAssets: [], ...options });
+}
+
+function routeResolution(
+  matchedPathname: string,
+  overrides: Partial<Extract<ResolveResult, { kind: "route" }>> = {},
+): Extract<ResolveResult, { kind: "route" }> {
+  return {
+    kind: "route",
+    pool: "ssr",
+    matchedPathname,
+    routeMatches: null,
+    resolvedHeaders: undefined,
+    ...overrides,
+  };
+}
 
 function mockReq(url: string, headers: Record<string, string> = {}): IncomingMessage {
   return {
@@ -58,29 +79,22 @@ function mockRes(): ServerResponse & {
   return res as unknown as ServerResponse & typeof res;
 }
 
-function noopHandlerLoader(has: (p: string) => boolean = () => false) {
+function noopHandlerLoader(has: (p: string) => boolean = () => false, type?: "PAGES") {
   return {
     load: vi.fn().mockResolvedValue(vi.fn()),
     has: vi.fn(has),
-    get: vi.fn().mockReturnValue({ runtime: "nodejs" }),
+    get: vi.fn().mockReturnValue({ runtime: "nodejs", type }),
   } as any;
 }
 
 describe("locale-prefixed strict-dynamic 404 (fallback:false)", () => {
-  const strictResolution: ResolveResult = {
-    kind: "route",
-    pool: "ssr",
-    matchedPathname: "/blog/[slug]",
+  const strictResolution: ResolveResult = routeResolution("/blog/[slug]", {
     routeMatches: { slug: "not-generated" },
-    resolvedHeaders: undefined,
-  };
+  });
 
   function makeDispatcher(localHandlerInvoker: ReturnType<typeof vi.fn>) {
-    return createDispatcher({
+    return makeTestDispatcher({
       handlerLoader: noopHandlerLoader((p) => p === "/blog/[slug]"),
-      poolName: "ssr",
-      buildId: "test123",
-      staticAssets: [],
       localHandlerInvoker,
       strictDynamicRoutes: [{ pageRegex: /^\/blog\/([^/]+?)(?:\/)?$/ }],
       prerenderedPaths: new Set(["/blog/generated"]),
@@ -94,11 +108,7 @@ describe("locale-prefixed strict-dynamic 404 (fallback:false)", () => {
     const dispatcher = makeDispatcher(localHandlerInvoker);
 
     const res = mockRes();
-    await dispatcher.dispatch(
-      mockReq("/en/blog/not-generated"),
-      res as unknown as ServerResponse,
-      strictResolution,
-    );
+    await dispatcher.dispatch(mockReq("/en/blog/not-generated"), res, strictResolution);
 
     expect(res._status).toBe(404);
     expect(localHandlerInvoker).not.toHaveBeenCalled();
@@ -111,7 +121,7 @@ describe("locale-prefixed strict-dynamic 404 (fallback:false)", () => {
     const res = mockRes();
     await dispatcher.dispatch(
       mockReq("/_next/data/test123/en/blog/not-generated.json"),
-      res as unknown as ServerResponse,
+      res,
       strictResolution,
     );
 
@@ -124,7 +134,7 @@ describe("locale-prefixed strict-dynamic 404 (fallback:false)", () => {
     const dispatcher = makeDispatcher(localHandlerInvoker);
 
     const res = mockRes();
-    await dispatcher.dispatch(mockReq("/en/blog/generated"), res as unknown as ServerResponse, {
+    await dispatcher.dispatch(mockReq("/en/blog/generated"), res, {
       ...strictResolution,
       routeMatches: { slug: "generated" },
     });
@@ -140,11 +150,7 @@ describe("locale-prefixed strict-dynamic 404 (fallback:false)", () => {
     // /de/... is not a configured locale → path stays prefixed → the unprefixed
     // strict regex can't match → NOT a strict 404 (same as an unknown route).
     const res = mockRes();
-    await dispatcher.dispatch(
-      mockReq("/de/blog/not-generated"),
-      res as unknown as ServerResponse,
-      strictResolution,
-    );
+    await dispatcher.dispatch(mockReq("/de/blog/not-generated"), res, strictResolution);
 
     expect(res._status).not.toBe(404);
     expect(localHandlerInvoker).toHaveBeenCalledOnce();
@@ -168,10 +174,8 @@ describe("ISR seed freshness anchored to build time", () => {
   });
 
   function makeSeedDispatcher(localHandlerInvoker: ReturnType<typeof vi.fn>, builtAt?: string) {
-    return createDispatcher({
+    return makeTestDispatcher({
       handlerLoader: noopHandlerLoader((p) => p === "/blog/[slug]"),
-      poolName: "ssr",
-      buildId: "test123",
       outputIds: ["/blog/[slug]"],
       staticAssets: [
         {
@@ -187,25 +191,8 @@ describe("ISR seed freshness anchored to build time", () => {
     });
   }
 
-  const seedResolution: ResolveResult = {
-    kind: "route",
-    pool: "ssr",
-    matchedPathname: "/blog/first",
+  const seedResolution: ResolveResult = routeResolution("/blog/first", {
     routeMatches: { slug: "first" },
-    resolvedHeaders: undefined,
-  };
-
-  it("serves the seed when the build is still within its revalidate window", async () => {
-    const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
-    const dispatcher = makeSeedDispatcher(localHandlerInvoker, new Date().toISOString());
-
-    const res = mockRes();
-    await dispatcher.dispatch(mockReq("/blog/first"), res as unknown as ServerResponse, {
-      ...seedResolution,
-    });
-
-    expect(res._body).toContain("seed");
-    expect(localHandlerInvoker).not.toHaveBeenCalled();
   });
 
   it("regenerates when the BUILD (not the pod) is older than the revalidate window", async () => {
@@ -218,7 +205,7 @@ describe("ISR seed freshness anchored to build time", () => {
     );
 
     const res = mockRes();
-    await dispatcher.dispatch(mockReq("/blog/first"), res as unknown as ServerResponse, {
+    await dispatcher.dispatch(mockReq("/blog/first"), res, {
       ...seedResolution,
     });
 
@@ -231,7 +218,7 @@ describe("ISR seed freshness anchored to build time", () => {
     const dispatcher = makeSeedDispatcher(localHandlerInvoker);
 
     const res = mockRes();
-    await dispatcher.dispatch(mockReq("/blog/first"), res as unknown as ServerResponse, {
+    await dispatcher.dispatch(mockReq("/blog/first"), res, {
       ...seedResolution,
     });
 
@@ -257,10 +244,8 @@ describe("static-serve header hygiene", () => {
   });
 
   it("deletes cache-tag / x-next-cache-tags from manifest headers case-insensitively", async () => {
-    const dispatcher = createDispatcher({
+    const dispatcher = makeTestDispatcher({
       handlerLoader: noopHandlerLoader(),
-      poolName: "ssr",
-      buildId: "test123",
       staticAssets: [
         {
           pathname: "/page",
@@ -277,13 +262,7 @@ describe("static-serve header hygiene", () => {
     });
 
     const res = mockRes();
-    await dispatcher.dispatch(mockReq("/page"), res as unknown as ServerResponse, {
-      kind: "route",
-      pool: "ssr",
-      matchedPathname: "/page",
-      routeMatches: null,
-      resolvedHeaders: undefined,
-    });
+    await dispatcher.dispatch(mockReq("/page"), res, routeResolution("/page"));
 
     expect(res._status).toBe(200);
     for (const key of Object.keys(res._headers)) {
@@ -296,10 +275,8 @@ describe("static-serve header hygiene", () => {
   // metadata-streaming-cache-components (default bots) — and removes it only from RSC
   // responses (app-page-runtime.ts; build-complete.ts already drops it from RSC variants).
   it("keeps the prelude-metadata marker on an HTML prerender", async () => {
-    const dispatcher = createDispatcher({
+    const dispatcher = makeTestDispatcher({
       handlerLoader: noopHandlerLoader(),
-      poolName: "ssr",
-      buildId: "test123",
       staticAssets: [
         {
           pathname: "/page",
@@ -311,22 +288,14 @@ describe("static-serve header hygiene", () => {
       ],
     });
     const res = mockRes();
-    await dispatcher.dispatch(mockReq("/page"), res as unknown as ServerResponse, {
-      kind: "route",
-      pool: "ssr",
-      matchedPathname: "/page",
-      routeMatches: null,
-      resolvedHeaders: undefined,
-    });
+    await dispatcher.dispatch(mockReq("/page"), res, routeResolution("/page"));
     expect(res._status).toBe(200);
     expect(res._headers["x-next-prelude-metadata"]).toBe("0");
   });
 
   it("augments Vary using the CONFIGURED rsc header name", async () => {
-    const dispatcher = createDispatcher({
+    const dispatcher = makeTestDispatcher({
       handlerLoader: noopHandlerLoader(),
-      poolName: "ssr",
-      buildId: "test123",
       rscConfig: { header: "x-custom-rsc", suffix: ".rsc" },
       staticAssets: [
         {
@@ -340,14 +309,8 @@ describe("static-serve header hygiene", () => {
     const res = mockRes();
     await dispatcher.dispatch(
       mockReq("/page", { "x-custom-rsc": "1" }),
-      res as unknown as ServerResponse,
-      {
-        kind: "route",
-        pool: "ssr",
-        matchedPathname: "/page",
-        routeMatches: null,
-        resolvedHeaders: undefined,
-      },
+      res,
+      routeResolution("/page"),
     );
 
     expect(res._status).toBe(200);
@@ -594,10 +557,8 @@ describe("servedFallbackShells bound", () => {
     { timeout: 60_000 },
     async () => {
       const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
-      const dispatcher = createDispatcher({
+      const dispatcher = makeTestDispatcher({
         handlerLoader: noopHandlerLoader((p) => p === "/blog/[slug]"),
-        poolName: "ssr",
-        buildId: "test123",
         staticAssets: [
           {
             pathname: "/blog/[slug]",
@@ -611,13 +572,11 @@ describe("servedFallbackShells bound", () => {
       });
 
       const dispatchUrl = (slug: string) =>
-        dispatcher.dispatch(mockReq(`/blog/${slug}`), mockRes() as unknown as ServerResponse, {
-          kind: "route",
-          pool: "ssr",
-          matchedPathname: "/blog/[slug]",
-          routeMatches: { slug },
-          resolvedHeaders: undefined,
-        });
+        dispatcher.dispatch(
+          mockReq(`/blog/${slug}`),
+          mockRes() as unknown as ServerResponse,
+          routeResolution("/blog/[slug]", { routeMatches: { slug } }),
+        );
 
       // 10k distinct URLs fill the cap; one more evicts the oldest entry.
       for (let i = 0; i < 10_001; i++) {
@@ -659,10 +618,8 @@ describe("manifest static serve reports Content-Length", () => {
   });
 
   function assetDispatcher() {
-    return createDispatcher({
+    return makeTestDispatcher({
       handlerLoader: noopHandlerLoader(),
-      poolName: "ssr",
-      buildId: "test123",
       staticAssets: [
         {
           pathname: "/asset.txt",
@@ -673,13 +630,7 @@ describe("manifest static serve reports Content-Length", () => {
     });
   }
 
-  const assetResolution: ResolveResult = {
-    kind: "route",
-    pool: "ssr",
-    matchedPathname: "/asset.txt",
-    routeMatches: null,
-    resolvedHeaders: undefined,
-  };
+  const assetResolution: ResolveResult = routeResolution("/asset.txt");
 
   it("stamps content-length on a GET", async () => {
     const res = mockRes();
@@ -702,7 +653,7 @@ describe("manifest static serve reports Content-Length", () => {
   ) {
     const req = mockReq("/asset.txt");
     (req as { method: string }).method = method;
-    await dispatcher.dispatch(req, res as unknown as ServerResponse, assetResolution);
+    await dispatcher.dispatch(req, res, assetResolution);
     expect(res._status).toBe(200);
   }
 });
@@ -735,10 +686,8 @@ describe("prerender seed bypass requires a VERIFIED preview credential", () => {
   });
 
   function makeDispatcher(localHandlerInvoker: ReturnType<typeof vi.fn>) {
-    return createDispatcher({
-      handlerLoader: noopHandlerLoader((p) => p === "/blog/[slug]"),
-      poolName: "ssr",
-      buildId: "test123",
+    return makeTestDispatcher({
+      handlerLoader: noopHandlerLoader((p) => p === "/blog/[slug]", "PAGES"),
       outputIds: ["/blog/[slug]"],
       staticAssets: [
         {
@@ -754,20 +703,16 @@ describe("prerender seed bypass requires a VERIFIED preview credential", () => {
     });
   }
 
-  const seedResolution: ResolveResult = {
-    kind: "route",
-    pool: "ssr",
-    matchedPathname: "/blog/first",
+  const seedResolution: ResolveResult = routeResolution("/blog/first", {
     routeMatches: { slug: "first" },
-    resolvedHeaders: undefined,
-  };
+  });
 
   async function dispatchWithCookie(cookie: string | undefined) {
     const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);
     const res = mockRes();
     await makeDispatcher(localHandlerInvoker).dispatch(
       mockReq("/blog/first", cookie ? { cookie } : {}),
-      res as unknown as ServerResponse,
+      res,
       seedResolution,
     );
     return { res, localHandlerInvoker };
@@ -817,52 +762,38 @@ describe("prerender seed bypass requires a VERIFIED preview credential", () => {
 // render404/renderError, and the middleware-response case — passed it straight through.
 describe("x-next-cache-tags never reaches a client on the web-Response boundaries", () => {
   it("strips it from a middleware-authored Response", async () => {
-    const dispatcher = createDispatcher({
+    const dispatcher = makeTestDispatcher({
       handlerLoader: noopHandlerLoader(),
-      poolName: "ssr",
-      buildId: "test123",
-      staticAssets: [],
     });
     const res = mockRes();
-    await dispatcher.dispatch(
-      mockReq("/anything"),
-      res as unknown as ServerResponse,
-      {
-        kind: "middleware-response",
-        response: new Response("mw body", {
-          status: 200,
-          headers: {
-            "x-next-cache-tags": "_N_T_/blog/secret,_N_T_/internal",
-            "x-keep-me": "1",
-          },
-        }),
-      } as unknown as ResolveResult,
-    );
+    await dispatcher.dispatch(mockReq("/anything"), res, {
+      kind: "middleware-response",
+      response: new Response("mw body", {
+        status: 200,
+        headers: {
+          "x-next-cache-tags": "_N_T_/blog/secret,_N_T_/internal",
+          "x-keep-me": "1",
+        },
+      }),
+    } as unknown as ResolveResult);
     expect(res._headers["x-next-cache-tags"]).toBeUndefined();
     expect(res._headers["x-keep-me"]).toBe("1");
   });
 
   it("strips it from a redirect's resolved headers", async () => {
-    const dispatcher = createDispatcher({
+    const dispatcher = makeTestDispatcher({
       handlerLoader: noopHandlerLoader(),
-      poolName: "ssr",
-      buildId: "test123",
-      staticAssets: [],
     });
     const res = mockRes();
-    await dispatcher.dispatch(
-      mockReq("/go"),
-      res as unknown as ServerResponse,
-      {
-        kind: "redirect",
-        status: 307,
-        url: new URL("http://localhost/dest"),
-        resolvedHeaders: new Headers({
-          location: "/dest",
-          "x-next-cache-tags": "_N_T_/secret",
-        }),
-      } as unknown as ResolveResult,
-    );
+    await dispatcher.dispatch(mockReq("/go"), res, {
+      kind: "redirect",
+      status: 307,
+      url: new URL("http://localhost/dest"),
+      resolvedHeaders: new Headers({
+        location: "/dest",
+        "x-next-cache-tags": "_N_T_/secret",
+      }),
+    } as unknown as ResolveResult);
     expect(res._status).toBe(307);
     expect(res._headers["x-next-cache-tags"]).toBeUndefined();
   });
@@ -888,24 +819,15 @@ describe("PPR document detection uses the configured RSC header", () => {
   });
 
   function makeDispatcher(localHandlerInvoker: ReturnType<typeof vi.fn>) {
-    return createDispatcher({
+    return makeTestDispatcher({
       handlerLoader: noopHandlerLoader((p) => p === "/ppr"),
-      poolName: "ssr",
-      buildId: "test123",
-      staticAssets: [],
       rscConfig: { header: "x-custom-rsc", suffix: ".rsc" },
       pprRoutes: { "/ppr": { postponedState: "state", fallbackFilePath: "shell.html" } },
       localHandlerInvoker,
     });
   }
 
-  const pprResolution: ResolveResult = {
-    kind: "route",
-    pool: "ssr",
-    matchedPathname: "/ppr",
-    routeMatches: null,
-    resolvedHeaders: undefined,
-  };
+  const pprResolution: ResolveResult = routeResolution("/ppr");
 
   it("does NOT prepend the shell to a flight request that uses the custom header", async () => {
     const localHandlerInvoker = vi.fn().mockResolvedValue(undefined);

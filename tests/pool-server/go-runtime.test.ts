@@ -122,12 +122,34 @@ describe("goChildEnv", () => {
 });
 
 describe("buildGoRequestHeaders", () => {
-  it("sets x-matched-path from the routing decision only", () => {
+  it("sets x-matched-path from the routing decision only and keeps application headers", () => {
+    // sets x-matched-path from the routing decision only
     const headers = buildGoRequestHeaders(
       { "x-matched-path": "/api/admin", accept: "*/*" },
       "/api/public",
     );
     expect(headers).toEqual({ accept: "*/*", "x-matched-path": "/api/public" });
+    {
+      // keeps application headers, including repeated values
+      const headers = buildGoRequestHeaders(
+        {
+          host: "app.example",
+          authorization: "Bearer t",
+          cookie: "a=1; b=2",
+          "x-forwarded-for": "203.0.113.9",
+          "x-custom": "v",
+        },
+        "/api/public",
+      );
+      expect(headers).toEqual({
+        host: "app.example",
+        authorization: "Bearer t",
+        cookie: "a=1; b=2",
+        "x-forwarded-for": "203.0.113.9",
+        "x-custom": "v",
+        "x-matched-path": "/api/public",
+      });
+    }
   });
 
   it("drops dispatch headers, credentials, and Next's private request controls", () => {
@@ -172,27 +194,6 @@ describe("buildGoRequestHeaders", () => {
     );
     expect(headers).toEqual({ "content-type": "text/plain", "x-matched-path": "/api/public" });
   });
-
-  it("keeps application headers, including repeated values", () => {
-    const headers = buildGoRequestHeaders(
-      {
-        host: "app.example",
-        authorization: "Bearer t",
-        cookie: "a=1; b=2",
-        "x-forwarded-for": "203.0.113.9",
-        "x-custom": "v",
-      },
-      "/api/public",
-    );
-    expect(headers).toEqual({
-      host: "app.example",
-      authorization: "Bearer t",
-      cookie: "a=1; b=2",
-      "x-forwarded-for": "203.0.113.9",
-      "x-custom": "v",
-      "x-matched-path": "/api/public",
-    });
-  });
 });
 
 describe("buildGoResponseHeaders", () => {
@@ -210,10 +211,15 @@ describe("buildGoResponseHeaders", () => {
   });
 });
 
-const fixtures: Array<{ kind: "go" | "node"; available: boolean }> = [
-  { kind: "node", available: true },
-  { kind: "go", available: goToolchainAvailable() },
-];
+// The real compiled Go route server is the stronger proof; the Node stand-in exists so hosts
+// WITHOUT a Go toolchain still exercise the manager's process/HTTP contract. When Go is present
+// the stand-in repeats identical assertions against a weaker fixture, so it only runs without it.
+const fixtures: Array<{ kind: "go" | "node"; available: boolean }> = goToolchainAvailable()
+  ? [{ kind: "go", available: true }]
+  : [
+      { kind: "node", available: true },
+      { kind: "go", available: false },
+    ];
 
 for (const { kind, available } of fixtures) {
   const title =
@@ -281,18 +287,19 @@ for (const { kind, available } of fixtures) {
       handle = (req, res) => void target.invoke(req, res, options(req));
     }
 
-    it("is not ready before start and ready once the child accepts connections", async () => {
+    it("is ready once the child accepts connections, never on a reserved port", async () => {
+      // is not ready before start and ready once the child accepts connections
       const m = manager();
       expect(m.isReady()).toBe(false);
       m.start();
       expect(await m.waitUntilReady(20_000)).toBe(true);
       expect(m.isReady()).toBe(true);
       expect(m.port()).toBeGreaterThan(0);
-    });
-
-    it("never hands the child a reserved port", async () => {
-      const m = await ready({ reservedPorts: [frontPort] });
-      expect(m.port()).not.toBe(frontPort);
+      {
+        // never hands the child a reserved port
+        const m = await ready({ reservedPorts: [frontPort] });
+        expect(m.port()).not.toBe(frontPort);
+      }
     });
 
     it("dispatches by the resolved output id and ignores a client x-matched-path", async () => {
@@ -404,7 +411,8 @@ for (const { kind, available } of fixtures) {
       expect(seen.headers["Content-Length"]).toEqual(["8"]);
     });
 
-    it("relays status, headers, and every Set-Cookie value", async () => {
+    it("relays status, headers and every Set-Cookie value, composing with the pool's writeHead wrappers", async () => {
+      // relays status, headers, and every Set-Cookie value
       const m = await ready();
       route(m, () => ({ outputId: "/api/cookies", destinationUrl: "/api/cookies" }));
       const reply = await send(frontPort, { path: "/api/cookies" });
@@ -417,19 +425,19 @@ for (const { kind, available } of fixtures) {
         (value, index) => index % 2 === 0 && value.toLowerCase() === "set-cookie",
       );
       expect(cookieLines).toHaveLength(2);
-    });
-
-    it("composes with a writeHead wrapper the way the pool's response wrappers hook in", async () => {
-      const m = await ready();
-      handle = (req, res) => {
-        const original = res.writeHead.bind(res);
-        res.writeHead = ((status: number, headers: Record<string, string | string[]>) =>
-          original(status, { ...headers, "cache-control": "no-cache" })) as typeof res.writeHead;
-        void m.invoke(req, res, { outputId: "/api/cookies", destinationUrl: "/api/cookies" });
-      };
-      const reply = await send(frontPort, { path: "/api/cookies" });
-      expect(reply.headers["cache-control"]).toBe("no-cache");
-      expect(reply.headers["set-cookie"]).toHaveLength(2);
+      {
+        // composes with a writeHead wrapper the way the pool's response wrappers hook in
+        const m = await ready();
+        handle = (req, res) => {
+          const original = res.writeHead.bind(res);
+          res.writeHead = ((status: number, headers: Record<string, string | string[]>) =>
+            original(status, { ...headers, "cache-control": "no-cache" })) as typeof res.writeHead;
+          void m.invoke(req, res, { outputId: "/api/cookies", destinationUrl: "/api/cookies" });
+        };
+        const reply = await send(frontPort, { path: "/api/cookies" });
+        expect(reply.headers["cache-control"]).toBe("no-cache");
+        expect(reply.headers["set-cookie"]).toHaveLength(2);
+      }
     });
 
     it("runs the child in the project directory without the adapter's credentials", async () => {
@@ -599,7 +607,8 @@ for (const { kind, available } of fixtures) {
       expect(JSON.parse(after.body).pid).toBe(m.pid());
     });
 
-    it("gives up after repeated failed starts and stays unready", async () => {
+    it("gives up (staying unready) after repeated failed starts, a never-listening child or an unspawnable executable", async () => {
+      // gives up after repeated failed starts and stays unready
       const reasons: string[] = [];
       const m = manager(
         { maxRapidCrashes: 2, onGiveUp: (reason) => reasons.push(reason) },
@@ -618,31 +627,31 @@ for (const { kind, available } of fixtures) {
       await new Promise((resolve) => setTimeout(resolve, 300));
       expect(reasons).toHaveLength(1);
       expect(m.pid()).toBeUndefined();
-    });
-
-    it("kills a child that never listens and counts it as a failed start", async () => {
-      const marker = path.join(root, `marker-nolisten-${kind}`);
-      const reasons: string[] = [];
-      const m = manager(
-        { startupTimeoutMs: 150, maxRapidCrashes: 1, onGiveUp: (reason) => reasons.push(reason) },
-        { FIXTURE_NEVER_LISTEN: "1", FIXTURE_MARKER: marker },
-      );
-      m.start();
-      expect(await m.waitUntilReady(20_000)).toBe(false);
-      expect(reasons[0]).toMatch(/was killed by SIGKILL; giving up after 2 consecutive/);
-      expect(m.isReady()).toBe(false);
-    });
-
-    it("gives up when the executable cannot be spawned", async () => {
-      const reasons: string[] = [];
-      const m = manager({
-        executablePath: path.join(root, "missing-executable"),
-        maxRapidCrashes: 1,
-        onGiveUp: (reason) => reasons.push(reason),
-      });
-      m.start();
-      expect(await m.waitUntilReady(20_000)).toBe(false);
-      expect(reasons[0]).toMatch(/could not be started/);
+      {
+        // kills a child that never listens and counts it as a failed start
+        const marker = path.join(root, `marker-nolisten-${kind}`);
+        const reasons: string[] = [];
+        const m = manager(
+          { startupTimeoutMs: 150, maxRapidCrashes: 1, onGiveUp: (reason) => reasons.push(reason) },
+          { FIXTURE_NEVER_LISTEN: "1", FIXTURE_MARKER: marker },
+        );
+        m.start();
+        expect(await m.waitUntilReady(20_000)).toBe(false);
+        expect(reasons[0]).toMatch(/was killed by SIGKILL; giving up after 2 consecutive/);
+        expect(m.isReady()).toBe(false);
+      }
+      {
+        // gives up when the executable cannot be spawned
+        const reasons: string[] = [];
+        const m = manager({
+          executablePath: path.join(root, "missing-executable"),
+          maxRapidCrashes: 1,
+          onGiveUp: (reason) => reasons.push(reason),
+        });
+        m.start();
+        expect(await m.waitUntilReady(20_000)).toBe(false);
+        expect(reasons[0]).toMatch(/could not be started/);
+      }
     });
 
     it("stops the child on close and refuses further invocations", async () => {

@@ -821,8 +821,8 @@ describe("Phase 1 / Phase 2 malformed-authority parity (N40)", () => {
   // same shared function. Both must REJECT an authority that is not a bare host — it feeds
   // detectDomainLocale, `has: { type: "host" }` matcher gating and the redirect same-origin
   // test, and the edge used to splice it in verbatim.
-  for (const authority of ["evil.com/foo", "evil.com/foo?x=1", "user@evil.com", "evil.com#f"]) {
-    it(`rejects :authority ${JSON.stringify(authority)} on both tiers`, async () => {
+  it("rejects a malformed :authority on both tiers", async () => {
+    for (const authority of ["evil.com/foo", "evil.com/foo?x=1", "user@evil.com", "evil.com#f"]) {
       expect(() => parseRequestUrl("/about", authority)).toThrow();
 
       vi.mocked(resolveRoutes).mockResolvedValue({
@@ -841,8 +841,8 @@ describe("Phase 1 / Phase 2 malformed-authority parity (N40)", () => {
       expect(p2.immediateResponse!.status!.code).toBe(400);
       // Never resolved — the malformed authority must not reach routing or middleware.
       expect(resolveRoutes).not.toHaveBeenCalled();
-    });
-  }
+    }
+  });
 
   it("keeps a legitimate host:port authority working (and keeps the https scheme)", async () => {
     vi.mocked(resolveRoutes).mockResolvedValue({
@@ -888,49 +888,53 @@ describe("Phase 1 / Phase 2 rewrite-invocation parity", () => {
     vi.clearAllMocks();
   });
 
-  it("restores repeated rewrite-destination query keys identically in both tiers", async () => {
-    const r = await bothTiers({
-      manifest: withRewrite(makeManifest(), "/api/hello?item=one&item=two"),
-      target: "/rewrite-source",
+  // Every scenario runs twice through BOTH real entry points: as a document request (the rewrite
+  // rides the invocation path/query) and as an RSC request (the same invocation target PLUS the
+  // client-facing `x-nextjs-rewritten-*` signal, N19). expectTiersAgree pins byte-identical results
+  // across tiers in both modes; the literals below pin the documented values.
+  type Scenario = {
+    name: string;
+    manifest: () => RoutingManifest;
+    target?: string;
+    resolution: Record<string, unknown>;
+    /** Document-mode invocation target (`undefined` path = "no rewrite derived"). */
+    invoke: { path: string | undefined; query?: Record<string, string | string[]> };
+    /** Client-facing signal in RSC mode; omit to only assert tier agreement. */
+    signal?: { path?: string | null; query?: string | null };
+  };
+  const scenarios: Scenario[] = [
+    {
+      name: "restores repeated rewrite-destination query keys",
+      manifest: () => withRewrite(makeManifest(), "/api/hello?item=one&item=two"),
       resolution: {
         resolvedPathname: "/api/hello",
         // Collapsed query — what @next/routing currently reports for the destination above.
         resolvedQuery: { ...RAN_FIRST_REWRITE, item: "two" },
         invocationTarget: { pathname: "/api/hello", query: { item: "two" } },
       },
-    });
-    expectTiersAgree(r);
-    expect(r.phase1.invokePath).toBe("/api/hello?item=one&item=two");
-    expect(r.phase1.invocationQuery).toEqual({ item: ["one", "two"] });
-  });
-
-  it("filters @next/routing internal capture params ($nxtP*, _rsc) identically", async () => {
-    const r = await bothTiers({
-      manifest: withRewrite(makeManifest(), "/api/hello?keep=1"),
-      target: "/rewrite-source",
+      invoke: { path: "/api/hello?item=one&item=two", query: { item: ["one", "two"] } },
+      // No leading "?" — upstream slices it off before setting the header.
+      signal: { path: "/api/hello", query: "item=one&item=two" },
+    },
+    {
+      name: "filters @next/routing internal capture params ($nxtP*, _rsc)",
+      manifest: () => withRewrite(makeManifest(), "/api/hello?keep=1"),
       resolution: {
         resolvedPathname: "/api/hello",
         resolvedQuery: {
-          // dropped: internal capture KEY
-          nxtPslug: "hello",
-          // dropped: unmatched optional catch-all SENTINEL VALUE
-          rest: "$nxtPrest",
-          // dropped: the RSC union query
-          _rsc: "abc12",
+          nxtPslug: "hello", // dropped: internal capture KEY
+          rest: "$nxtPrest", // dropped: unmatched optional catch-all SENTINEL VALUE
+          _rsc: "abc12", // dropped: the RSC union query
           keep: "1",
         },
         invocationTarget: { pathname: "/api/hello", query: { keep: "1" } },
       },
-    });
-    expectTiersAgree(r);
-    expect(r.phase1.invocationQuery).toEqual({ keep: "1" });
-    expect(r.phase1.invokePath).toBe("/api/hello?keep=1");
-  });
-
-  it("percent-encodes invocation query values identically (and keeps repeats)", async () => {
-    const r = await bothTiers({
-      manifest: withRewrite(makeManifest(), "/api/hello?q=caf%C3%A9&q=au%20lait"),
-      target: "/rewrite-source",
+      invoke: { path: "/api/hello?keep=1", query: { keep: "1" } },
+      signal: { query: "keep=1" },
+    },
+    {
+      name: "percent-encodes query values (and keeps repeats)",
+      manifest: () => withRewrite(makeManifest(), "/api/hello?q=caf%C3%A9&q=au%20lait"),
       resolution: {
         resolvedPathname: "/api/hello",
         resolvedQuery: {
@@ -942,103 +946,139 @@ describe("Phase 1 / Phase 2 rewrite-invocation parity", () => {
         },
         invocationTarget: { pathname: "/api/hello", query: { q: "au lait" } },
       },
-    });
-    expectTiersAgree(r);
-    // URLSearchParams form-encoding: space -> "+", "+" -> "%2B", "/" -> "%2F", "&" -> "%26".
-    expect(r.phase1.invokePath).toBe(
-      "/api/hello?q=caf%C3%A9&q=au+lait&plus=a%2Bb&slash=x%2Fy&amp=a%26b",
-    );
-    expect(r.phase1.invocationQuery).toEqual({
-      q: ["café", "au lait"],
-      plus: "a+b",
-      slash: "x/y",
-      amp: "a&b",
-    });
-  });
-
-  it("keeps a percent-encoded rewrite target pathname byte-identical in both tiers", async () => {
-    const manifest = withRewrite(
-      makeManifest({
-        pathnames: ["/", "/blog/[slug]"],
-        poolAssignments: { "/": "ssr", "/blog/[slug]": "ssr" },
-      }),
-      "/blog/caf%C3%A9",
-    );
-    const r = await bothTiers({
-      manifest,
-      target: "/rewrite-source",
+      // URLSearchParams form-encoding: space -> "+", "+" -> "%2B", "/" -> "%2F", "&" -> "%26".
+      invoke: {
+        path: "/api/hello?q=caf%C3%A9&q=au+lait&plus=a%2Bb&slash=x%2Fy&amp=a%26b",
+        query: { q: ["café", "au lait"], plus: "a+b", slash: "x/y", amp: "a&b" },
+      },
+      signal: { query: "q=caf%C3%A9&q=au+lait&plus=a%2Bb&slash=x%2Fy&amp=a%26b" },
+    },
+    {
+      name: "keeps a percent-encoded rewrite target pathname byte-identical",
+      manifest: () =>
+        withRewrite(
+          makeManifest({
+            pathnames: ["/", "/blog/[slug]"],
+            poolAssignments: { "/": "ssr", "/blog/[slug]": "ssr" },
+          }),
+          "/blog/caf%C3%A9",
+        ),
       resolution: {
         resolvedPathname: "/blog/[slug]",
         resolvedQuery: {},
         invocationTarget: { pathname: "/blog/caf%C3%A9", query: {} },
       },
-    });
-    expectTiersAgree(r);
-    expect(r.phase1.invokePath).toBe("/blog/caf%C3%A9");
-  });
-
-  it("emits an invokePath with NO query string when the invocation query is empty", async () => {
-    const r = await bothTiers({
-      manifest: withRewrite(makeManifest(), "/api/hello"),
-      target: "/rewrite-source",
+      invoke: { path: "/blog/caf%C3%A9" },
+      signal: { path: "/blog/caf%C3%A9", query: null },
+    },
+    {
+      name: "emits no bare '?' when the invocation query is empty",
+      manifest: () => withRewrite(makeManifest(), "/api/hello"),
       resolution: {
         resolvedPathname: "/api/hello",
         resolvedQuery: {},
         invocationTarget: { pathname: "/api/hello", query: {} },
       },
-    });
-    expectTiersAgree(r);
-    expect(r.phase1.invokePath).toBe("/api/hello");
-    // No "?" — an empty query must not produce a bare question mark on either tier.
-    expect(r.phase2.invokePath).not.toContain("?");
-  });
-
-  it("merges the request query with the destination query identically (destination wins)", async () => {
-    const r = await bothTiers({
-      manifest: withRewrite(makeManifest(), "/api/hello?item=one&item=two"),
+      invoke: { path: "/api/hello" },
+    },
+    {
+      name: "merges the request query with the destination query (destination wins)",
+      manifest: () => withRewrite(makeManifest(), "/api/hello?item=one&item=two"),
       target: "/rewrite-source?foo=1&item=client",
       resolution: {
         resolvedPathname: "/api/hello",
         resolvedQuery: { ...RAN_FIRST_REWRITE, foo: "1", item: "two" },
         invocationTarget: { pathname: "/api/hello", query: { foo: "1", item: "two" } },
       },
-    });
-    expectTiersAgree(r);
-    expect(r.phase1.invocationQuery).toEqual({ foo: "1", item: ["one", "two"] });
-    expect(r.phase1.invokePath).toBe("/api/hello?foo=1&item=one&item=two");
-  });
-
-  it("derives NO invocation target when routing did not rewrite (both tiers)", async () => {
-    const r = await bothTiers({
-      manifest: makeManifest(),
+      invoke: {
+        path: "/api/hello?foo=1&item=one&item=two",
+        query: { foo: "1", item: ["one", "two"] },
+      },
+    },
+    {
+      name: "derives nothing when routing did not rewrite",
+      manifest: () => makeManifest(),
       target: "/about?foo=1",
       resolution: {
         resolvedPathname: "/about",
         resolvedQuery: { foo: "1" },
         invocationTarget: { pathname: "/about", query: { foo: "1" } },
       },
-    });
-    expectTiersAgree(r);
-    expect(r.phase1.invokePath).toBeUndefined();
-    expect(r.phase2.invokePath).toBeUndefined();
-  });
-
-  it("derives invokePath identically for a rewritten RSC request (next start parity)", async () => {
-    const manifest = withRewrite(makeManifest(), "/api/hello?item=one&item=two");
-    const rscHeader = manifest.routeGraph.rsc?.header ?? "rsc";
-    const r = await bothTiers({
-      manifest,
-      target: "/rewrite-source?_rsc=abc12",
-      headers: { [rscHeader]: "1" },
+      invoke: { path: undefined },
+      signal: { path: null, query: null },
+    },
+    {
+      // Shape transcribed from tests/pool-server/resolve.test.ts ("does not expose unresolved
+      // optional catch-all sentinels"): the target arrives PERCENT-ENCODED ("/%24nxtPslug").
+      // It is a @next/routing sentinel, not a public URL — signalling it would hand the client
+      // router a pathname whose segment count does not match the route tree.
+      name: "treats an unresolved optional-catch-all sentinel as a non-target",
+      manifest: () =>
+        makeManifest({
+          pathnames: ["/[[...slug]]"],
+          poolAssignments: { "/[[...slug]]": "ssr" },
+        }),
+      target: "/",
       resolution: {
-        resolvedPathname: "/api/hello",
-        resolvedQuery: { ...RAN_FIRST_REWRITE, _rsc: "abc12", item: "two" },
-        invocationTarget: { pathname: "/api/hello", query: { _rsc: "abc12", item: "two" } },
+        resolvedPathname: "/[[...slug]]",
+        resolvedQuery: { nxtPslug: "$nxtPslug" },
+        invocationTarget: { pathname: "/%24nxtPslug", query: { nxtPslug: "$nxtPslug" } },
       },
+      invoke: { path: undefined },
+      signal: { path: null, query: null },
+    },
+    {
+      // prefixRequestLocale prefixed the internal URL, so routing reports locale-prefixed
+      // internals; the handler (and the CLIENT) must only ever see the UNPREFIXED path.
+      name: "strips an internally-added i18n locale",
+      manifest: () =>
+        withRewrite(
+          makeManifest({
+            i18n: { locales: ["en", "fr"], defaultLocale: "en" } as never,
+            pathnames: ["/", "/rewritten"],
+            poolAssignments: { "/": "ssr", "/rewritten": "ssr" },
+          }),
+          "/rewritten?item=one&item=two",
+          "^(?:\\/(?:en|fr))?\\/rewrite-source(?:\\/)?$",
+        ),
+      resolution: {
+        resolvedPathname: "/en/rewritten",
+        resolvedQuery: { ...RAN_FIRST_REWRITE, item: "two" },
+        invocationTarget: { pathname: "/en/rewritten", query: { item: "two" } },
+      },
+      invoke: { path: "/rewritten?item=one&item=two" },
+      signal: { path: "/rewritten" },
+    },
+  ];
+
+  it.each(scenarios)("$name identically on both tiers", async (s) => {
+    const target = s.target ?? "/rewrite-source";
+    const doc = await bothTiers({ manifest: s.manifest(), target, resolution: s.resolution });
+    expectTiersAgree(doc);
+    expect(doc.phase1.invokePath).toBe(s.invoke.path);
+    if (s.invoke.query) expect(doc.phase1.invocationQuery).toEqual(s.invoke.query);
+    // A document request is served through the invocation path, never the client signal.
+    expect(doc.phase1.rewrittenPath).toBeFalsy();
+    expect(doc.phase1.rewrittenQuery).toBeFalsy();
+
+    const manifest = s.manifest();
+    const rscHeader = manifest.routeGraph.rsc?.header ?? "rsc";
+    const rsc = await bothTiers({
+      manifest,
+      target,
+      headers: { [rscHeader]: "1" },
+      resolution: s.resolution,
     });
-    expectTiersAgree(r);
-    expect(r.phase1.invokePath).toBe("/api/hello?item=one&item=two");
-    expect(r.phase1.invocationQuery).toEqual({ item: ["one", "two"] });
+    expectTiersAgree(rsc);
+    expect(rsc.phase1.invokePath).toBe(s.invoke.path);
+    for (const [key, actual] of [
+      ["path", rsc.phase1.rewrittenPath],
+      ["query", rsc.phase1.rewrittenQuery],
+    ] as const) {
+      const want = s.signal?.[key];
+      if (want === null) expect(actual, key).toBeFalsy();
+      else if (want !== undefined) expect(actual, key).toBe(want);
+    }
   });
 
   it("derives NO invokePath for a non-rewritten RSC request carrying ?_rsc", async () => {
@@ -1076,53 +1116,6 @@ describe("Phase 1 / Phase 2 rewrite-invocation parity", () => {
     expectTiersAgree(r);
     expect(r.phase1.invokePath).toBeUndefined();
   });
-
-  it("treats an unresolved optional-catch-all sentinel as a non-target on both tiers", async () => {
-    // Shape transcribed from the empirically recorded one in
-    // tests/pool-server/resolve.test.ts ("does not expose unresolved optional catch-all
-    // sentinels"): the target arrives PERCENT-ENCODED ("/%24nxtPslug").
-    const manifest = makeManifest({
-      pathnames: ["/[[...slug]]"],
-      poolAssignments: { "/[[...slug]]": "ssr" },
-    });
-    const r = await bothTiers({
-      manifest,
-      target: "/",
-      resolution: {
-        resolvedPathname: "/[[...slug]]",
-        resolvedQuery: { nxtPslug: "$nxtPslug" },
-        invocationTarget: { pathname: "/%24nxtPslug", query: { nxtPslug: "$nxtPslug" } },
-      },
-    });
-    expectTiersAgree(r);
-    expect(r.phase1.invokePath).toBeUndefined();
-    expect(r.phase1.outputId).toBe("/[[...slug]]");
-  });
-
-  it("strips an internally-added i18n locale from the invocation path on both tiers", async () => {
-    const manifest = withRewrite(
-      makeManifest({
-        i18n: { locales: ["en", "fr"], defaultLocale: "en" } as never,
-        pathnames: ["/", "/rewritten"],
-        poolAssignments: { "/": "ssr", "/rewritten": "ssr" },
-      }),
-      "/rewritten?item=one&item=two",
-      "^(?:\\/(?:en|fr))?\\/rewrite-source(?:\\/)?$",
-    );
-    const r = await bothTiers({
-      manifest,
-      target: "/rewrite-source",
-      resolution: {
-        // prefixRequestLocale prefixed the internal URL, so routing reports locale-prefixed
-        // internals; the handler must be invoked with the UNPREFIXED path.
-        resolvedPathname: "/en/rewritten",
-        resolvedQuery: { ...RAN_FIRST_REWRITE, item: "two" },
-        invocationTarget: { pathname: "/en/rewritten", query: { item: "two" } },
-      },
-    });
-    expectTiersAgree(r);
-    expect(r.phase1.invokePath).toBe("/rewritten?item=one&item=two");
-  });
 });
 
 /**
@@ -1151,107 +1144,6 @@ describe("Phase 1 / Phase 2 client rewrite-signal parity", () => {
     const rscHeader = args.manifest.routeGraph.rsc?.header ?? "rsc";
     return bothTiers({ ...args, headers: { [rscHeader]: "1", ...args.headers } });
   };
-
-  it("emits the rewrite signal for a next.config rewrite on BOTH tiers (repeated query keys)", async () => {
-    const r = await rscTiers({
-      manifest: withRewrite(makeManifest(), "/api/hello?item=one&item=two"),
-      target: "/rewrite-source",
-      resolution: {
-        resolvedPathname: "/api/hello",
-        // Collapsed query — what @next/routing reports for the destination above.
-        resolvedQuery: { ...RAN_FIRST_REWRITE, item: "two" },
-        invocationTarget: { pathname: "/api/hello", query: { item: "two" } },
-      },
-    });
-    expectTiersAgree(r);
-    expect(r.phase1.rewrittenPath).toBe("/api/hello");
-    // No leading "?" — upstream slices it off before setting the header.
-    expect(r.phase1.rewrittenQuery).toBe("item=one&item=two");
-    expect(r.phase2.rewrittenPath).toBe("/api/hello");
-    expect(r.phase2.rewrittenQuery).toBe("item=one&item=two");
-  });
-
-  it("filters internal capture params ($nxtP*, _rsc) out of the signalled query on both tiers", async () => {
-    const r = await rscTiers({
-      manifest: withRewrite(makeManifest(), "/api/hello?keep=1"),
-      target: "/rewrite-source",
-      resolution: {
-        resolvedPathname: "/api/hello",
-        resolvedQuery: {
-          nxtPslug: "hello", // internal capture KEY
-          rest: "$nxtPrest", // unmatched optional catch-all SENTINEL VALUE
-          _rsc: "abc12", // the RSC union query
-          keep: "1",
-        },
-        invocationTarget: { pathname: "/api/hello", query: { keep: "1" } },
-      },
-    });
-    expectTiersAgree(r);
-    expect(r.phase1.rewrittenQuery).toBe("keep=1");
-  });
-
-  it("percent-encodes the signalled query identically on both tiers", async () => {
-    const r = await rscTiers({
-      manifest: withRewrite(makeManifest(), "/api/hello?q=caf%C3%A9&q=au%20lait"),
-      target: "/rewrite-source",
-      resolution: {
-        resolvedPathname: "/api/hello",
-        resolvedQuery: {
-          ...RAN_FIRST_REWRITE,
-          q: "au lait",
-          plus: "a+b",
-          slash: "x/y",
-          amp: "a&b",
-        },
-        invocationTarget: { pathname: "/api/hello", query: { q: "au lait" } },
-      },
-    });
-    expectTiersAgree(r);
-    expect(r.phase1.rewrittenQuery).toBe("q=caf%C3%A9&q=au+lait&plus=a%2Bb&slash=x%2Fy&amp=a%26b");
-  });
-
-  it("keeps a percent-encoded rewrite target pathname byte-identical in the signal", async () => {
-    const r = await rscTiers({
-      manifest: withRewrite(
-        makeManifest({
-          pathnames: ["/", "/blog/[slug]"],
-          poolAssignments: { "/": "ssr", "/blog/[slug]": "ssr" },
-        }),
-        "/blog/caf%C3%A9",
-      ),
-      target: "/rewrite-source",
-      resolution: {
-        resolvedPathname: "/blog/[slug]",
-        resolvedQuery: {},
-        invocationTarget: { pathname: "/blog/caf%C3%A9", query: {} },
-      },
-    });
-    expectTiersAgree(r);
-    expect(r.phase1.rewrittenPath).toBe("/blog/caf%C3%A9");
-    expect(r.phase1.rewrittenQuery).toBeFalsy();
-  });
-
-  it("strips the internally-added i18n locale from the signalled path on both tiers", async () => {
-    const r = await rscTiers({
-      manifest: withRewrite(
-        makeManifest({
-          i18n: { locales: ["en", "fr"], defaultLocale: "en" } as never,
-          pathnames: ["/", "/rewritten"],
-          poolAssignments: { "/": "ssr", "/rewritten": "ssr" },
-        }),
-        "/rewritten",
-      ),
-      target: "/rewrite-source",
-      resolution: {
-        // prefixRequestLocale prefixed the internal URL; the CLIENT must never see /en.
-        resolvedPathname: "/en/rewritten",
-        resolvedQuery: {},
-        invocationTarget: { pathname: "/en/rewritten", query: {} },
-      },
-    });
-    expectTiersAgree(r);
-    expect(r.phase1.rewrittenPath).toBe("/rewritten");
-  });
 
   it("signals a query-only rewrite (path unchanged ⇒ no path header) on both tiers", async () => {
     const manifest = makeManifest({
@@ -1289,42 +1181,6 @@ describe("Phase 1 / Phase 2 client rewrite-signal parity", () => {
     expect(r.phase1.rewrittenQuery).toBeFalsy();
     // A document request is instead served through the rewritten INVOCATION path.
     expect(r.phase1.invokePath).toBe("/api/hello?item=one&item=two");
-  });
-
-  it("emits NO signal when routing did not rewrite (both tiers)", async () => {
-    const r = await rscTiers({
-      manifest: makeManifest(),
-      target: "/about?foo=1",
-      resolution: {
-        resolvedPathname: "/about",
-        resolvedQuery: { foo: "1" },
-        invocationTarget: { pathname: "/about", query: { foo: "1" } },
-      },
-    });
-    expectTiersAgree(r);
-    expect(r.phase1.rewrittenPath).toBeFalsy();
-    expect(r.phase1.rewrittenQuery).toBeFalsy();
-  });
-
-  it("never signals an unresolved optional-catch-all sentinel to the client", async () => {
-    // `/%24nxtPslug` is a @next/routing sentinel, not a public URL. Sending it as
-    // x-nextjs-rewritten-path hands the client router a pathname whose segment count does not
-    // match the route tree — the exact failure upstream's client/route-params.ts documents.
-    const r = await rscTiers({
-      manifest: makeManifest({
-        pathnames: ["/[[...slug]]"],
-        poolAssignments: { "/[[...slug]]": "ssr" },
-      }),
-      target: "/",
-      resolution: {
-        resolvedPathname: "/[[...slug]]",
-        resolvedQuery: { nxtPslug: "$nxtPslug" },
-        invocationTarget: { pathname: "/%24nxtPslug", query: { nxtPslug: "$nxtPslug" } },
-      },
-    });
-    expectTiersAgree(r);
-    expect(r.phase1.rewrittenPath).toBeFalsy();
-    expect(r.phase1.rewrittenQuery).toBeFalsy();
   });
 });
 

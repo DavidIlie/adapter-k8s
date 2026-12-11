@@ -75,8 +75,6 @@ function createStage(
       type: "PAGES",
     },
   };
-  const poolAssignments: Record<string, string> = { "/hello": "main" };
-  const pathnames = ["/hello"];
   if (options.edgeOutput) {
     outputs["/edge-route"] = {
       id: "/edge-route",
@@ -85,8 +83,6 @@ function createStage(
       type: "APP_ROUTE",
       runtime: "edge",
     };
-    poolAssignments["/edge-route"] = "main";
-    pathnames.push("/edge-route");
   }
 
   writeFileSync(
@@ -110,12 +106,14 @@ function createStage(
         shouldNormalizeNextData: true,
         rsc: { header: "rsc", suffix: ".rsc" },
       },
-      pathnames,
+      pathnames: Object.keys(outputs),
       i18n: null,
       buildId: "lazybuild1",
       basePath: "",
       middleware: null,
-      poolAssignments,
+      poolAssignments: Object.fromEntries(
+        Object.keys(outputs).map((pathname) => [pathname, "main"]),
+      ),
       pprRoutes: {},
       nextVersion: "16.5.0",
     }),
@@ -129,12 +127,8 @@ describe("pool-server lazy runtime loading (P5)", () => {
 
   async function bootPool(stage: { dir: string; configDir: string }) {
     const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
-    const listenersBefore = {
-      uncaughtException: process.listeners("uncaughtException") as Function[],
-      unhandledRejection: process.listeners("unhandledRejection") as Function[],
-      SIGTERM: process.listeners("SIGTERM") as Function[],
-      SIGINT: process.listeners("SIGINT") as Function[],
-    };
+    const events = ["uncaughtException", "unhandledRejection", "SIGTERM", "SIGINT"] as const;
+    const listeners = events.map((event) => ({ event, before: process.listeners(event) }));
     process.env.POOL_NAME = "main";
     process.env.NEXT_BUILD_ID = "lazybuild1";
     process.env.PORT = "0";
@@ -150,11 +144,9 @@ describe("pool-server lazy runtime loading (P5)", () => {
         if (savedEnv[k] === undefined) delete process.env[k];
         else process.env[k] = savedEnv[k];
       }
-      for (const event of Object.keys(listenersBefore) as Array<keyof typeof listenersBefore>) {
-        for (const l of process.listeners(event)) {
-          if (!listenersBefore[event].includes(l as Function)) {
-            process.removeListener(event, l as never);
-          }
+      for (const { event, before } of listeners) {
+        for (const listener of process.listeners(event)) {
+          if (!before.includes(listener)) process.removeListener(event, listener);
         }
       }
     });

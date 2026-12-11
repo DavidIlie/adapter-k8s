@@ -1,9 +1,16 @@
 import { describe, expect, it } from "vitest";
-import NextRouting from "@next/routing";
 import { extractRouteParams } from "../../src/pool-server/dispatch.js";
-import { createLocalResolver as createLocalResolverImpl } from "../../src/pool-server/resolve.js";
-import { createRequestHandler as createRequestHandlerImpl } from "../../src/routing-service/handler.js";
+import { createLocalResolver } from "../../src/pool-server/resolve.js";
+import { createRequestHandler } from "../../src/routing-service/handler.js";
 import type { RoutingManifest } from "../../src/types.js";
+
+function resolveGet(
+  resolver: ReturnType<typeof createLocalResolver>,
+  pathname: string,
+  body = new ReadableStream<Uint8Array>(),
+) {
+  return resolver.resolve(new URL(pathname, "http://localhost"), new Headers(), "GET", body);
+}
 
 const rsc = {
   header: "rsc",
@@ -19,44 +26,47 @@ const rsc = {
   dynamicRSCPrerender: false,
 };
 
+function routingManifest({
+  routeGraph,
+  ...overrides
+}: Pick<RoutingManifest, "pathnames" | "poolAssignments"> &
+  Partial<Omit<RoutingManifest, "routeGraph">> & {
+    routeGraph?: Partial<RoutingManifest["routeGraph"]>;
+  }): RoutingManifest {
+  return {
+    routeGraph: {
+      caseSensitive: true,
+      beforeMiddleware: [],
+      beforeFiles: [],
+      afterFiles: [],
+      dynamicRoutes: [],
+      onMatch: [],
+      fallback: [],
+      shouldNormalizeNextData: false,
+      rsc,
+      ...routeGraph,
+    },
+    i18n: null,
+    buildId: "test",
+    basePath: "",
+    middleware: null,
+    pprRoutes: {},
+    nextVersion: "16.3.8",
+    ...overrides,
+  };
+}
+
 // Unlike resolve.test.ts, nothing here is mocked: both tiers resolve with real `@next/routing`.
 // It locks the compiled route shape emitted by Next for `rewrites: [{ source: "/", ... }]` with
 // i18n enabled; mocking this boundary previously hid the index-rewrite regression.
-const ENGINES = [["real @next/routing", NextRouting.resolveRoutes]] as const;
-
-describe.each(ENGINES)("with %s", (_engine, resolveRoutes) => {
-  const createLocalResolver = (
-    manifest: RoutingManifest,
-    middlewareModule?: Parameters<typeof createLocalResolverImpl>[1],
-  ) =>
-    createLocalResolverImpl(
-      manifest,
-      middlewareModule,
-      undefined,
-      undefined,
-      undefined,
-      resolveRoutes ? { resolveRoutes } : undefined,
-    );
-  const createRequestHandler = (
-    manifest: RoutingManifest,
-    middlewareModule: Parameters<typeof createRequestHandlerImpl>[1],
-  ) =>
-    createRequestHandlerImpl(
-      manifest,
-      middlewareModule,
-      resolveRoutes ? { resolveRoutes } : undefined,
-    );
-
+describe("with real @next/routing", () => {
   describe("createLocalResolver with a real routing engine", () => {
     it.each([
       ["/", "en"],
       ["/nl-NL", "nl-NL"],
     ])("resolves an i18n index rewrite for %s", async (pathname, locale) => {
-      const manifest: RoutingManifest = {
+      const manifest: RoutingManifest = routingManifest({
         routeGraph: {
-          caseSensitive: true,
-          beforeMiddleware: [],
-          beforeFiles: [],
           afterFiles: [
             {
               source: "/:nextInternalLocale(en|nl\\-NL)",
@@ -73,31 +83,18 @@ describe.each(ENGINES)("with %s", (_engine, resolveRoutes) => {
               destination: "/$nextLocale/[...slug]?nxtPslug=$nxtPslug",
             },
           ],
-          onMatch: [],
-          fallback: [],
-          shouldNormalizeNextData: false,
-          rsc,
         },
         pathnames: ["/[...slug]", "/en/company/about-us", "/nl-NL/company/about-us"],
         i18n: { locales: ["en", "nl-NL"], defaultLocale: "en" },
         buildId: "build-id",
-        basePath: "",
-        middleware: null,
         poolAssignments: {
           "/[...slug]": "default",
           "/en/company/about-us": "default",
           "/nl-NL/company/about-us": "default",
         },
-        pprRoutes: {},
-        nextVersion: "16.3.8",
-      };
+      });
 
-      const result = await createLocalResolver(manifest).resolve(
-        new URL(`http://localhost${pathname}`),
-        new Headers(),
-        "GET",
-        new ReadableStream<Uint8Array>(),
-      );
+      const result = await resolveGet(createLocalResolver(manifest), `${pathname}`);
 
       expect(result.kind).toBe("route");
       if (result.kind === "route") {
@@ -114,12 +111,8 @@ describe.each(ENGINES)("with %s", (_engine, resolveRoutes) => {
       ["/en/%5B%5B...slug%5D%5D", { locale: "en", slug: ["[[...slug]]"] }],
     ])("preserves real optional catch-all resolution for %s", async (pathname, expected) => {
       const template = "/[locale]/[[...slug]]";
-      const manifest: RoutingManifest = {
+      const manifest: RoutingManifest = routingManifest({
         routeGraph: {
-          caseSensitive: true,
-          beforeMiddleware: [],
-          beforeFiles: [],
-          afterFiles: [],
           dynamicRoutes: [
             {
               source: template,
@@ -127,25 +120,11 @@ describe.each(ENGINES)("with %s", (_engine, resolveRoutes) => {
               destination: "/[locale]/[[...slug]]?nxtPlocale=$nxtPlocale&nxtPslug=$nxtPslug",
             },
           ],
-          onMatch: [],
-          fallback: [],
-          shouldNormalizeNextData: false,
-          rsc,
         },
         pathnames: [template],
         poolAssignments: { [template]: "default" },
-        middleware: null,
-        buildId: "test",
-        basePath: "",
-        pprRoutes: {},
-        nextVersion: "16.3.8",
-      };
-      const result = await createLocalResolver(manifest).resolve(
-        new URL(`http://localhost${pathname}`),
-        new Headers(),
-        "GET",
-        new ReadableStream<Uint8Array>(),
-      );
+      });
+      const result = await resolveGet(createLocalResolver(manifest), `${pathname}`);
       expect(result.kind).toBe("route");
       if (result.kind === "route") {
         expect(extractRouteParams(template, result.routeMatches, pathname)).toEqual(expected);
@@ -153,11 +132,8 @@ describe.each(ENGINES)("with %s", (_engine, resolveRoutes) => {
     });
 
     it("keeps custom routes insensitive and filesystem dynamic routes sensitive by default", async () => {
-      const manifest: RoutingManifest = {
+      const manifest: RoutingManifest = routingManifest({
         routeGraph: {
-          caseSensitive: true,
-          beforeMiddleware: [],
-          beforeFiles: [],
           afterFiles: [
             {
               source: "/rewrite",
@@ -172,38 +148,19 @@ describe.each(ENGINES)("with %s", (_engine, resolveRoutes) => {
               destination: "/blog/[slug]?slug=$1",
             },
           ],
-          onMatch: [],
-          fallback: [],
-          shouldNormalizeNextData: false,
-          rsc,
         },
         pathnames: ["/blog/[slug]"],
-        i18n: null,
         buildId: "build-id",
-        basePath: "",
-        middleware: null,
         poolAssignments: { "/blog/[slug]": "default" },
-        pprRoutes: {},
-        nextVersion: "16.3.8",
-      };
+      });
       const resolver = createLocalResolver(manifest);
       const body = () => new ReadableStream<Uint8Array>();
 
-      const custom = await resolver.resolve(
-        new URL("http://localhost/REWRITE"),
-        new Headers(),
-        "GET",
-        body(),
-      );
+      const custom = await resolveGet(resolver, "/REWRITE", body());
       expect(custom.kind).toBe("route");
       if (custom.kind === "route") expect(custom.matchedPathname).toBe("/blog/[slug]");
 
-      const dynamic = await resolver.resolve(
-        new URL("http://localhost/BLOG/direct"),
-        new Headers(),
-        "GET",
-        body(),
-      );
+      const dynamic = await resolveGet(resolver, "/BLOG/direct", body());
       // The resolver still selects a fail-safe pool when no route matches; the important contract
       // is that it does not dispatch the differently-cased request to the dynamic template.
       expect(dynamic.kind).toBe("route");
@@ -222,12 +179,7 @@ describe.each(ENGINES)("with %s", (_engine, resolveRoutes) => {
           ],
         },
       });
-      const sensitiveCustom = await sensitiveResolver.resolve(
-        new URL("http://localhost/REWRITE"),
-        new Headers(),
-        "GET",
-        body(),
-      );
+      const sensitiveCustom = await resolveGet(sensitiveResolver, "/REWRITE", body());
       expect(sensitiveCustom.kind).toBe("route");
       if (sensitiveCustom.kind === "route") {
         expect(sensitiveCustom.matchedPathname).toBe("/REWRITE");
@@ -235,11 +187,8 @@ describe.each(ENGINES)("with %s", (_engine, resolveRoutes) => {
     });
 
     it("continues ordered rewrites before accepting a case-valid dynamic match", async () => {
-      const manifest: RoutingManifest = {
+      const manifest: RoutingManifest = routingManifest({
         routeGraph: {
-          caseSensitive: true,
-          beforeMiddleware: [],
-          beforeFiles: [],
           afterFiles: [
             { sourceRegex: "(?i:^/start$)", destination: "/BLOG/x" },
             { sourceRegex: "(?i:^/BLOG/x$)", destination: "/blog/x" },
@@ -250,26 +199,12 @@ describe.each(ENGINES)("with %s", (_engine, resolveRoutes) => {
               destination: "/blog/[slug]?slug=$1",
             },
           ],
-          onMatch: [],
-          fallback: [],
-          shouldNormalizeNextData: false,
-          rsc,
         },
         pathnames: ["/blog/[slug]"],
-        i18n: null,
         buildId: "build-id",
-        basePath: "",
-        middleware: null,
         poolAssignments: { "/blog/[slug]": "default" },
-        pprRoutes: {},
-        nextVersion: "16.3.8",
-      };
-      const result = await createLocalResolver(manifest).resolve(
-        new URL("http://localhost/start"),
-        new Headers(),
-        "GET",
-        new ReadableStream<Uint8Array>(),
-      );
+      });
+      const result = await resolveGet(createLocalResolver(manifest), "/start");
 
       expect(result.kind).toBe("route");
       if (result.kind === "route") {
@@ -283,26 +218,11 @@ describe.each(ENGINES)("with %s", (_engine, resolveRoutes) => {
     it.each([200, 401, 403])(
       "preserves explicit status %s through same-deployment continuation",
       async (status) => {
-        const manifest: RoutingManifest = {
-          routeGraph: {
-            caseSensitive: true,
-            beforeMiddleware: [],
-            beforeFiles: [],
-            afterFiles: [],
-            dynamicRoutes: [],
-            onMatch: [],
-            fallback: [],
-            shouldNormalizeNextData: false,
-            rsc,
-          },
+        const manifest: RoutingManifest = routingManifest({
           pathnames: ["/"],
           poolAssignments: { "/": "default" },
           middleware: { filePath: "middleware.js" },
-          buildId: "test",
-          basePath: "",
-          pprRoutes: {},
-          nextVersion: "16.3.8",
-        };
+        });
         const resolver = createLocalResolver(manifest, {
           handler: async () =>
             new Response(null, {
@@ -310,12 +230,7 @@ describe.each(ENGINES)("with %s", (_engine, resolveRoutes) => {
               headers: { "x-middleware-rewrite": "http://localhost/" },
             }),
         });
-        const result = await resolver.resolve(
-          new URL("http://localhost/private"),
-          new Headers(),
-          "GET",
-          new ReadableStream<Uint8Array>(),
-        );
+        const result = await resolveGet(resolver, "/private");
         expect(result.kind).toBe("route");
         if (result.kind === "route") {
           expect(result.invokePath).toBe("/");
@@ -343,12 +258,8 @@ describe.each(ENGINES)("with %s", (_engine, resolveRoutes) => {
   });
 
   describe("RSC prefix-rewrite root-param recovery (proxy-prefix-rewrite-prefetch-loop)", () => {
-    const manifest: RoutingManifest = {
+    const manifest: RoutingManifest = routingManifest({
       routeGraph: {
-        caseSensitive: true,
-        beforeMiddleware: [],
-        beforeFiles: [],
-        afterFiles: [],
         dynamicRoutes: [
           {
             source: "/en/[...pages]",
@@ -362,10 +273,6 @@ describe.each(ENGINES)("with %s", (_engine, resolveRoutes) => {
             destination: "/[locale]/[...pages]$3?nxtPlocale=$nxtPlocale&nxtPpages=$nxtPpages",
           },
         ],
-        onMatch: [],
-        fallback: [],
-        shouldNormalizeNextData: false,
-        rsc,
       },
       pathnames: [
         "/[locale]/[...pages]",
@@ -380,11 +287,8 @@ describe.each(ENGINES)("with %s", (_engine, resolveRoutes) => {
         "/en/[...pages].segments/_tree.segment.rsc": "default",
       },
       middleware: { filePath: "middleware.js" },
-      buildId: "test",
-      basePath: "",
-      pprRoutes: {},
       nextVersion: "16.5.0",
-    };
+    });
 
     const prefixMiddleware = {
       handler: async (request: Request) => {

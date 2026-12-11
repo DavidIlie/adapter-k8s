@@ -218,22 +218,19 @@ describe("preview-id matcher semantics", () => {
   const url = new URL("https://app.example.com/todos/1");
   const withHeader = (value: string) => new Headers({ "x-prerender-revalidate": value });
 
-  it("un-hydrated (routing tier): no header value can make the matcher miss", () => {
+  it("preview-id matchers: un-hydrated (routing tier) never misses, hydrated (pool) skips only for the build's own id, no id keeps the placeholder", () => {
+    // un-hydrated (routing tier): no header value can make the matcher miss
     for (const value of [PREVIEW_ID, "__ADAPTER_K8S_PREVIEW_MODE_ID__", "", "(?!)"]) {
       expect(matchesMiddleware(redacted, url, withHeader(value))).toBe(true);
     }
-  });
-
-  it("hydrated (pool): the build's own id skips middleware exactly as under next start", () => {
+    // hydrated (pool): the build's own id skips middleware exactly as under next start
     const hydrated = hydratePreviewModeConditions(redacted, PREVIEW_ID);
     expect(matchesMiddleware(hydrated, url, withHeader(PREVIEW_ID))).toBe(false);
     expect(matchesMiddleware(hydrated, url, withHeader("wrong"))).toBe(true);
     expect(matchesMiddleware(hydrated, url, new Headers())).toBe(true);
     // The input is not mutated: the routing tier's copy stays redacted.
     expect(redacted[0]!.missing![0]!.value).toBe(PREVIEW_MODE_ID_PLACEHOLDER);
-  });
-
-  it("hydration without an id leaves the fail-safe placeholder in place", () => {
+    // hydration without an id leaves the fail-safe placeholder in place
     expect(hydratePreviewModeConditions(redacted, undefined)).toBe(redacted);
   });
 
@@ -315,11 +312,11 @@ describe("pool trust boundary and the revalidation credential", () => {
   // Council R1: a proof minted WITHOUT the header (every edge-minted proof) must not vouch for one
   // appended afterwards — the transcript binds it absent, so the proof fails and the request is
   // handled as untrusted.
-  for (const [name, value] of [
-    ["x-prerender-revalidate", PREVIEW_ID],
-    ["x-prerender-revalidate-if-generated", "1"],
-  ] as const) {
-    it(`rejects a valid proof once ${name} is appended after signing`, async () => {
+  it("rejects a valid proof once a revalidation header is appended after signing", async () => {
+    for (const [name, value] of [
+      ["x-prerender-revalidate", PREVIEW_ID],
+      ["x-prerender-revalidate-if-generated", "1"],
+    ] as const) {
       const seen = await seenHeaders((port) => ({
         ...signDispatch(
           "the-secret",
@@ -330,10 +327,12 @@ describe("pool trust boundary and the revalidation credential", () => {
         ),
         [name]: value,
       }));
-      expect(seen["x-output-id"]).toBeUndefined();
-      expect(seen[name]).toBeUndefined();
-    });
-  }
+      expect(seen["x-output-id"], name).toBeUndefined();
+      expect(seen[name], name).toBeUndefined();
+      await server?.close();
+      server = null;
+    }
+  });
 
   it("drops it when the body binding revokes a verified proof", () => {
     const body = Buffer.from("signed-body");
@@ -356,7 +355,8 @@ describe("pool trust boundary and the revalidation credential", () => {
     expect(req.headers["x-output-id"]).toBeUndefined();
   });
 
-  it("never keeps it on the legacy no-secret trust flag", () => {
+  it("keeps x-prerender-revalidate only for the in-process revalidate door that opts in, never on the legacy no-secret flag", () => {
+    // never keeps it on the legacy no-secret trust flag
     const req = {
       method: "GET",
       url: "/todos/1",
@@ -364,9 +364,7 @@ describe("pool trust boundary and the revalidation credential", () => {
     } as unknown as IncomingMessage;
     applyIncomingRequestTrustBoundary(req, { trustInternalHeaders: true });
     expect(req.headers["x-prerender-revalidate"]).toBeUndefined();
-  });
-
-  it("keeps it only for the in-process revalidate door that opts in", () => {
+    // keeps it only for the in-process revalidate door that opts in
     const make = () =>
       ({
         method: "GET",

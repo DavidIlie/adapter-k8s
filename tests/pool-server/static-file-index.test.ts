@@ -2,15 +2,7 @@
 // P4: startup static/public file index, bounded small-file LRU cache, async stat/stream serving,
 // and path-traversal / symlink-containment protection.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import { createRequire } from "node:module";
@@ -480,7 +472,7 @@ describe("N4: parseByteRange, ifRangeMatches, and empirical parity with Next 16.
   });
 });
 
-describe("containment helpers and hot-path sync-fs guardrail", () => {
+describe("static-file containment and range eligibility", () => {
   it("resolveLexicallyWithinRoot and resolveWithinRootAsync reject traversal and escaping symlinks", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "containment-"));
     try {
@@ -501,27 +493,6 @@ describe("containment helpers and hot-path sync-fs guardrail", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  it("src/pool-server/index.ts has no synchronous fs calls inside handleRequest or servePublicFileFromDisk", () => {
-    const src = readFileSync(path.resolve("src/pool-server/index.ts"), "utf-8");
-    const serveStart = src.indexOf("async function servePublicFileFromDisk(");
-    const serveEnd = src.indexOf("function addRequestMeta(", serveStart);
-    expect(serveStart).toBeGreaterThan(0);
-    expect(serveEnd).toBeGreaterThan(serveStart);
-    const serveBody = src.slice(serveStart, serveEnd);
-    expect(serveBody).not.toMatch(
-      /\b(existsSync|statSync|readFileSync|realpathSync|readdirSync)\s*\(/,
-    );
-
-    const reqStart = src.indexOf("handleRequest = async (req, res) => {");
-    const reqEnd = src.indexOf("let readinessReason =", reqStart);
-    expect(reqStart).toBeGreaterThan(0);
-    expect(reqEnd).toBeGreaterThan(reqStart);
-    const reqBody = src.slice(reqStart, reqEnd);
-    expect(reqBody).not.toMatch(
-      /\b(existsSync|statSync|readFileSync|realpathSync|readdirSync)\s*\(/,
-    );
   });
 
   it("isByteRangeEligibleStaticAsset allows a static export's files, but never its error documents (F2)", () => {

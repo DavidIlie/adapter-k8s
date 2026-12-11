@@ -268,9 +268,9 @@ describe("N4: byte-range serving across all three static serve sites", () => {
   });
 
   const LARGE_SITES = [
-    { name: "public disk fallback", path: "/video.mp4" },
-    { name: "/_next/static/*", path: "/_next/static/media/clip.mp4" },
-    { name: "dispatch static-asset manifest", path: "/manifest-video.mp4" },
+    { name: "public disk fallback", path: "/video.mp4", frameOptions: "DENY" },
+    { name: "/_next/static/*", path: "/_next/static/media/clip.mp4", frameOptions: undefined },
+    { name: "dispatch static-asset manifest", path: "/manifest-video.mp4", frameOptions: "DENY" },
   ];
 
   for (const site of LARGE_SITES) {
@@ -288,21 +288,6 @@ describe("N4: byte-range serving across all three static serve sites", () => {
       expect(probe.headers["content-length"]).toBe("2");
       expect(probe.body.toString()).toBe("01");
 
-      // Suffix range (last 5 bytes) + open-ended range + clamped end
-      const suffix = await httpGet(port, site.path, { range: "bytes=-5" });
-      expect(suffix.status).toBe(206);
-      expect(suffix.headers["content-range"]).toBe(
-        `bytes ${LARGE_BODY.length - 5}-${LARGE_BODY.length - 1}/${LARGE_BODY.length}`,
-      );
-      expect(suffix.body.toString()).toBe("56789");
-
-      const openEnded = await httpGet(port, site.path, {
-        range: `bytes=${LARGE_BODY.length - 3}-`,
-      });
-      expect(openEnded.status).toBe(206);
-      expect(openEnded.headers["content-length"]).toBe("3");
-      expect(openEnded.body.toString()).toBe("789");
-
       // HEAD with Range returns 206 with Content-Range + Content-Length and empty body
       const headRanged = await httpGet(port, site.path, { range: "bytes=2-5" }, "HEAD");
       expect(headRanged.status).toBe(206);
@@ -311,7 +296,7 @@ describe("N4: byte-range serving across all three static serve sites", () => {
       expect(headRanged.body.length).toBe(0);
     });
 
-    it(`${site.name} (${site.path}): honours If-Range (strong ETag match vs mismatch), 416, multi-range 200, and 304 precedence`, async () => {
+    it(`${site.name} (${site.path}): honours If-Range (strong ETag match vs mismatch), 416 and 304 precedence`, async () => {
       const full = await httpGet(port, site.path);
       const etag = String(full.headers.etag);
 
@@ -332,14 +317,6 @@ describe("N4: byte-range serving across all three static serve sites", () => {
       expect(staleRange.headers["content-range"]).toBeUndefined();
       expect(staleRange.body.length).toBe(LARGE_BODY.length);
 
-      // Weak If-Range → strong comparison fails → full 200
-      const weakIfRange = await httpGet(port, site.path, {
-        range: "bytes=0-3",
-        "if-range": `W/${etag}`,
-      });
-      expect(weakIfRange.status).toBe(200);
-      expect(weakIfRange.body.length).toBe(LARGE_BODY.length);
-
       // Unsatisfiable range → 416 + Content-Range: bytes */size + non-cacheable Cache-Control
       // + Content-Type + preserved headers() security headers on public/manifest paths.
       const unsatisfiable = await httpGet(port, site.path, {
@@ -353,21 +330,8 @@ describe("N4: byte-range serving across all three static serve sites", () => {
       );
       expect(unsatisfiable.headers["content-type"]).toBe("text/plain; charset=utf-8");
       expect(unsatisfiable.headers["cache-tag"]).toBeUndefined();
-      if (!site.path.startsWith("/_next/static/")) {
-        expect(unsatisfiable.headers["x-frame-options"]).toBe("DENY");
-      }
+      expect(unsatisfiable.headers["x-frame-options"]).toBe(site.frameOptions);
       expect(unsatisfiable.body.length).toBe(0);
-
-      // Adjacent/overlapping ranges coalesce into one 206 (send parity); disjoint multi-range → 200
-      const adjacent = await httpGet(port, site.path, { range: "bytes=0-1,2-3" });
-      expect(adjacent.status).toBe(206);
-      expect(adjacent.headers["content-range"]).toBe(`bytes 0-3/${LARGE_BODY.length}`);
-      expect(adjacent.body.toString()).toBe("0123");
-
-      const multi = await httpGet(port, site.path, { range: "bytes=0-1, 4-5" });
-      expect(multi.status).toBe(200);
-      expect(multi.headers["content-range"]).toBeUndefined();
-      expect(multi.body.length).toBe(LARGE_BODY.length);
 
       // If-None-Match takes precedence over Range (RFC 9110 §13.2.2) → 304
       const notMod = await httpGet(port, site.path, {

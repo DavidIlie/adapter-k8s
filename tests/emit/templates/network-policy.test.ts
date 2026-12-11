@@ -124,19 +124,16 @@ function ingressRules(doc: string): string[] {
 }
 
 describe("renderNetworkPolicies — documented ingress ranges (N19)", () => {
-  // These CIDRs are the whole point of the strict posture; a future edit must not widen
-  // them without changing this test (and re-reading the docs cited in N19).
-  //   https://docs.cloud.google.com/load-balancing/docs/firewall-rules
-  //   https://docs.cloud.google.com/load-balancing/docs/health-check-concepts
-  it("pins the GFE proxy ranges for a global external ALB with zonal NEG backends", () => {
+  it("pins the documented GFE proxy and health-check ranges and emits only their de-duplicated union", () => {
+    // pins the GFE proxy ranges for a global external ALB with zonal NEG backends
+    // These CIDRs are the whole point of the strict posture; a future edit must not widen
+    // them without changing this test (and re-reading the docs cited in N19).
+    //   https://docs.cloud.google.com/load-balancing/docs/firewall-rules
+    //   https://docs.cloud.google.com/load-balancing/docs/health-check-concepts
     expect([...GFE_PROXY_CIDRS]).toEqual(["35.191.0.0/16", "130.211.0.0/22", "2600:2d00:1:1::/64"]);
-  });
-
-  it("pins the health-check prober ranges for GFE-based load balancers", () => {
+    // pins the health-check prober ranges for GFE-based load balancers
     expect([...HEALTH_CHECK_PROBE_CIDRS]).toEqual(["35.191.0.0/16", "2600:2d00:1:b029::/64"]);
-  });
-
-  it("emits the de-duplicated union, and nothing broader", () => {
+    // emits the de-duplicated union, and nothing broader
     expect([...STRICT_INGRESS_CIDRS]).toEqual([
       "35.191.0.0/16",
       "130.211.0.0/22",
@@ -154,13 +151,19 @@ describe("renderNetworkPolicies — documented ingress ranges (N19)", () => {
 });
 
 describe("renderNetworkPolicies — default (broad) posture", () => {
-  it("wraps the whole file in a podCidrs-or-strict guard so empty values render nothing", () => {
+  it("default posture renders nothing without podCidrs (or strict), and only nodeCidrs does not turn it on", () => {
+    // wraps the whole file in a podCidrs-or-strict guard so empty values render nothing
     const template = renderNetworkPolicies({ releaseName: "my-app", poolNames: ["ssr"] });
     expect(template).toMatch(
       /^\{\{- if or \.Values\.global\.networkPolicy\.podCidrs \.Values\.global\.networkPolicy\.strict \}\}/,
     );
     expect(template).toMatch(/\{\{- end \}\}\n?$/);
     expect(helmRender(template, {})).toBe("");
+    {
+      // renders nothing when only nodeCidrs is set (strict is what turns the allowlist on)
+      const template = renderNetworkPolicies({ releaseName: "my-app", poolNames: ["ssr"] });
+      expect(helmRender(template, { nodeCidrs: ["10.128.0.0/20"] })).toBe("");
+    }
   });
 
   it("renders a routing-service policy allowing only non-pod (LB/health-check) ingress", () => {
@@ -242,7 +245,8 @@ describe("renderNetworkPolicies — default (broad) posture", () => {
     ]);
   });
 
-  it("keeps IPv4 and IPv6 pod exclusions inside same-family broad blocks", () => {
+  it("broad posture keeps pod exclusions inside same-family blocks, with no null IPv4 exclusion for IPv6-only", () => {
+    // keeps IPv4 and IPv6 pod exclusions inside same-family broad blocks
     const yaml = helmRender(renderNetworkPolicies({ releaseName: "my-app", poolNames: ["ssr"] }), {
       podCidrs: ["10.8.0.0/14", "fd00:10::/64"],
     });
@@ -252,21 +256,19 @@ describe("renderNetworkPolicies — default (broad) posture", () => {
     expect(routingDoc).not.toMatch(
       /cidr: 0\.0\.0\.0\/0[\s\S]*?- "fd00:10::\/64"[\s\S]*?cidr: "::\/0"/,
     );
-  });
-
-  it("renders an IPv6-only broad policy without a null IPv4 exclusion", () => {
-    const yaml = helmRender(renderNetworkPolicies({ releaseName: "my-app", poolNames: ["ssr"] }), {
-      podCidrs: ["fd00:10::/64"],
-    });
-    const routingDoc = yaml.slice(0, yaml.indexOf("---"));
-    expect(routingDoc).toMatch(/cidr: 0\.0\.0\.0\/0\n\s+- ipBlock:/);
-    expect(routingDoc).toMatch(/cidr: "::\/0"\n\s+except:\n\s+- "fd00:10::\/64"/);
-    expect(routingDoc).not.toContain("except: null");
-  });
-
-  it("renders nothing when only nodeCidrs is set (strict is what turns the allowlist on)", () => {
-    const template = renderNetworkPolicies({ releaseName: "my-app", poolNames: ["ssr"] });
-    expect(helmRender(template, { nodeCidrs: ["10.128.0.0/20"] })).toBe("");
+    {
+      // renders an IPv6-only broad policy without a null IPv4 exclusion
+      const yaml = helmRender(
+        renderNetworkPolicies({ releaseName: "my-app", poolNames: ["ssr"] }),
+        {
+          podCidrs: ["fd00:10::/64"],
+        },
+      );
+      const routingDoc = yaml.slice(0, yaml.indexOf("---"));
+      expect(routingDoc).toMatch(/cidr: 0\.0\.0\.0\/0\n\s+- ipBlock:/);
+      expect(routingDoc).toMatch(/cidr: "::\/0"\n\s+except:\n\s+- "fd00:10::\/64"/);
+      expect(routingDoc).not.toContain("except: null");
+    }
   });
 });
 
@@ -280,7 +282,8 @@ describe("renderNetworkPolicies — strict (opt-in) posture", () => {
   const strict = (extra: Values = {}) =>
     helmRender(template(), { strict: true, nodeCidrs: ["10.128.0.0/20"], ...extra });
 
-  it("refuses to render without nodeCidrs (kubelet probes come from the node IP)", () => {
+  it("strict posture needs nodeCidrs (kubelet probes) but never names the pod range", () => {
+    // refuses to render without nodeCidrs (kubelet probes come from the node IP)
     expect(() => helmRender(template(), { strict: true })).toThrow(
       /strict requires global\.networkPolicy\.nodeCidrs/,
     );
@@ -288,9 +291,7 @@ describe("renderNetworkPolicies — strict (opt-in) posture", () => {
     expect(() => helmRender(template(), { strict: true })).toThrow(
       /nodeCidrs=\{10\.128\.0\.0\/20\}/,
     );
-  });
-
-  it("renders without any podCidrs: the allowlist never names the pod range", () => {
+    // renders without any podCidrs: the allowlist never names the pod range
     const yaml = strict();
     expect(yaml).toContain("kind: NetworkPolicy");
     expect(yaml).not.toContain("0.0.0.0/0");
@@ -340,18 +341,19 @@ describe("renderNetworkPolicies — strict (opt-in) posture", () => {
     expect(podSelectorBlocks.some((b) => b.includes("component: routing-service"))).toBe(false);
   });
 
-  it("emits every documented range and no other ipBlock than the operator's node range", () => {
+  it("strict posture emits every documented range plus the operator's node CIDRs and no other ipBlock", () => {
+    // emits every documented range and no other ipBlock than the operator's node range
     const yaml = strict({ nodeCidrs: ["10.128.0.0/20", "10.129.0.0/20"] });
     const seen = new Set(cidrsOf(yaml));
     expect([...seen].sort()).toEqual(
       [...STRICT_INGRESS_CIDRS, "10.128.0.0/20", "10.129.0.0/20"].sort(),
     );
-  });
-
-  it("multiple node CIDRs all expand", () => {
-    const yaml = strict({ nodeCidrs: ["10.128.0.0/20", "10.129.0.0/20"] });
-    expect(yaml).toContain('cidr: "10.128.0.0/20"');
-    expect(yaml).toContain('cidr: "10.129.0.0/20"');
+    {
+      // multiple node CIDRs all expand
+      const yaml = strict({ nodeCidrs: ["10.128.0.0/20", "10.129.0.0/20"] });
+      expect(yaml).toContain('cidr: "10.128.0.0/20"');
+      expect(yaml).toContain('cidr: "10.129.0.0/20"');
+    }
   });
 
   it("an empty source set renders no 8443 ingress rule", () => {
@@ -580,7 +582,8 @@ describe.skipIf(!helmVersion())("renderNetworkPolicies — real helm render", ()
 // N61 — quoted pool names, sanitized resource name.
 // ---------------------------------------------------------------------------
 describe("N61: pool names in NetworkPolicy labels, selectors, and the resource name", () => {
-  it("quotes every interpolated pool name so a YAML-boolean name survives the apiserver decode", () => {
+  it("pool names are quoted, sanitized in the resource name, and rejected when unsafe at the consumption point", () => {
+    // quotes every interpolated pool name so a YAML-boolean name survives the apiserver decode
     const template = renderNetworkPolicies({ releaseName: "my-app", poolNames: ["on", "no"] });
     // Every `component:` line carrying a pool name is quoted; the routing tier's literal
     // `routing-service` is not a pool name and stays bare (it can never be a YAML scalar
@@ -589,23 +592,21 @@ describe("N61: pool names in NetworkPolicy labels, selectors, and the resource n
     expect(bare).toHaveLength(0);
     expect(template).toContain('app.kubernetes.io/component: "on"');
     expect(template).toContain('app.kubernetes.io/component: "no"');
-  });
-
-  it("routes the policy name through sanitizeK8sName, like every other name in the chart", () => {
-    // This was the ONE resource name built by bare concatenation. A 40-char release plus a
-    // 40-char pool composes past the 63-char cap, which the API server rejects outright.
-    const releaseName = "r".repeat(40);
-    const poolName = "p".repeat(40);
-    const template = renderNetworkPolicies({ releaseName, poolNames: [poolName] });
-    const names = [...template.matchAll(/^  name: (\S+)$/gm)].map((m) => m[1]!);
-    for (const name of names) {
-      expect(name.length).toBeLessThanOrEqual(63);
-      expect(name).toMatch(/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/);
+    {
+      // routes the policy name through sanitizeK8sName, like every other name in the chart
+      // This was the ONE resource name built by bare concatenation. A 40-char release plus a
+      // 40-char pool composes past the 63-char cap, which the API server rejects outright.
+      const releaseName = "r".repeat(40);
+      const poolName = "p".repeat(40);
+      const template = renderNetworkPolicies({ releaseName, poolNames: [poolName] });
+      const names = [...template.matchAll(/^  name: (\S+)$/gm)].map((m) => m[1]!);
+      for (const name of names) {
+        expect(name.length).toBeLessThanOrEqual(63);
+        expect(name).toMatch(/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/);
+      }
+      expect(names).toContain(sanitizeK8sName(`${releaseName}-${poolName}`));
     }
-    expect(names).toContain(sanitizeK8sName(`${releaseName}-${poolName}`));
-  });
-
-  it("rejects an unsafe pool name at the consumption point", () => {
+    // rejects an unsafe pool name at the consumption point
     expect(() => renderNetworkPolicies({ releaseName: "my-app", poolNames: ["-bad"] })).toThrow(
       /Invalid pool name/,
     );

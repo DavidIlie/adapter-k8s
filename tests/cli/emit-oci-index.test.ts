@@ -121,8 +121,56 @@ function createLoopbackOciRegistry() {
     res.end();
   });
 
-  return { server, putBlob, putManifest, requestedPaths };
+  /** Store an image config and its single-platform manifest. */
+  const putImage = (config: unknown) => {
+    const cfg = putBlob(config);
+    const manifest = putManifest(
+      {
+        schemaVersion: 2,
+        mediaType: OCI_MANIFEST,
+        config: {
+          mediaType: "application/vnd.oci.image.config.v1+json",
+          digest: cfg.digest,
+          size: cfg.size,
+        },
+        layers: [],
+      },
+      OCI_MANIFEST,
+    );
+    return { ...manifest, configDigest: cfg.digest };
+  };
+  /** Store an OCI image index over `manifests` (platformEntry / indexEntry descriptors). */
+  const putIndex = (...manifests: unknown[]) =>
+    putManifest({ schemaVersion: 2, mediaType: OCI_INDEX, manifests }, OCI_INDEX);
+
+  return { server, putBlob, putManifest, putImage, putIndex, requestedPaths };
 }
+
+const OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json";
+const OCI_INDEX = "application/vnd.oci.image.index.v1+json";
+type Stored = { digest: string; size: number };
+/** An index entry pointing at a platform image (or, with the annotation, a BuildKit attestation). */
+const platformEntry = (
+  image: Stored,
+  platform: Record<string, string>,
+  annotations?: Record<string, string>,
+) => ({
+  mediaType: OCI_MANIFEST,
+  digest: image.digest,
+  size: image.size,
+  platform,
+  ...(annotations ? { annotations } : {}),
+});
+/** An index entry pointing at a nested index. */
+const indexEntry = (index: Stored) => ({
+  mediaType: OCI_INDEX,
+  digest: index.digest,
+  size: index.size,
+});
+const ATTESTATION = [
+  { os: "unknown", architecture: "unknown" },
+  { "vnd.docker.reference.type": "attestation-manifest" },
+] as const;
 
 describe.skipIf(!CRANE_AVAILABLE)(
   "OCI multi-arch index rollback verification against loopback registry with real crane",
@@ -153,266 +201,65 @@ describe.skipIf(!CRANE_AVAILABLE)(
         "dev.adapter-k8s.cutover.contract-version": "2",
         "dev.adapter-k8s.cutover.capabilities": "rollback-v1",
       };
-
-      const amd64GoodCfg = reg.putBlob({
-        architecture: "amd64",
+      const linuxConfig = (architecture: string, Labels: Record<string, string>) => ({
+        architecture,
         os: "linux",
-        config: { Labels: rollbackLabels },
+        config: { Labels },
         rootfs: { type: "layers", diff_ids: [] },
       });
-      amd64GoodConfigDigest = amd64GoodCfg.digest;
-      const arm64GoodCfg = reg.putBlob({
-        architecture: "arm64",
+      const linux = (architecture: string, variant?: string) => ({
         os: "linux",
-        config: { Labels: rollbackLabels },
-        rootfs: { type: "layers", diff_ids: [] },
-      });
-      const arm64EmptyCfg = reg.putBlob({
-        architecture: "arm64",
-        os: "linux",
-        config: { Labels: {} },
-        rootfs: { type: "layers", diff_ids: [] },
-      });
-      const attestCfg = reg.putBlob({
-        architecture: "unknown",
-        os: "unknown",
-        config: {},
+        architecture,
+        ...(variant ? { variant } : {}),
       });
 
-      const manifestType = "application/vnd.oci.image.manifest.v1+json";
-      const indexType = "application/vnd.oci.image.index.v1+json";
-
-      const amd64GoodManifest = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: manifestType,
-          config: {
-            mediaType: "application/vnd.oci.image.config.v1+json",
-            digest: amd64GoodCfg.digest,
-            size: amd64GoodCfg.size,
-          },
-          layers: [],
-        },
-        manifestType,
-      );
-      amd64GoodManifestDigest = amd64GoodManifest.digest;
-
-      const arm64GoodManifest = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: manifestType,
-          config: {
-            mediaType: "application/vnd.oci.image.config.v1+json",
-            digest: arm64GoodCfg.digest,
-            size: arm64GoodCfg.size,
-          },
-          layers: [],
-        },
-        manifestType,
-      );
-      arm64GoodManifestDigest = arm64GoodManifest.digest;
-
-      const arm64UnlabelledManifest = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: manifestType,
-          config: {
-            mediaType: "application/vnd.oci.image.config.v1+json",
-            digest: arm64EmptyCfg.digest,
-            size: arm64EmptyCfg.size,
-          },
-          layers: [],
-        },
-        manifestType,
-      );
-      arm64UnlabelledManifestDigest = arm64UnlabelledManifest.digest;
-
-      const attestManifest = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: manifestType,
-          config: {
-            mediaType: "application/vnd.oci.image.config.v1+json",
-            digest: attestCfg.digest,
-            size: attestCfg.size,
-          },
-          layers: [],
-        },
-        manifestType,
-      );
+      const amd64Good = reg.putImage(linuxConfig("amd64", rollbackLabels));
+      amd64GoodManifestDigest = amd64Good.digest;
+      amd64GoodConfigDigest = amd64Good.configDigest;
+      const arm64Good = reg.putImage(linuxConfig("arm64", rollbackLabels));
+      arm64GoodManifestDigest = arm64Good.digest;
+      const arm64Unlabelled = reg.putImage(linuxConfig("arm64", {}));
+      arm64UnlabelledManifestDigest = arm64Unlabelled.digest;
+      const attestation = reg.putImage({ architecture: "unknown", os: "unknown", config: {} });
 
       // 1. Mixed index: amd64 declares rollback-v1, arm64 has empty labels -> MUST be refused!
-      mixedIndexDigest = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: indexType,
-          manifests: [
-            {
-              mediaType: manifestType,
-              digest: amd64GoodManifest.digest,
-              size: amd64GoodManifest.size,
-              platform: { os: "linux", architecture: "amd64" },
-            },
-            {
-              mediaType: manifestType,
-              digest: arm64UnlabelledManifest.digest,
-              size: arm64UnlabelledManifest.size,
-              platform: { os: "linux", architecture: "arm64" },
-            },
-          ],
-        },
-        indexType,
+      mixedIndexDigest = reg.putIndex(
+        platformEntry(amd64Good, linux("amd64")),
+        platformEntry(arm64Unlabelled, linux("arm64")),
       ).digest;
 
       // 2. All-good index: BOTH amd64 and arm64 declare rollback-v1, plus a BuildKit attestation.
-      allGoodIndexDigest = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: indexType,
-          manifests: [
-            {
-              mediaType: manifestType,
-              digest: amd64GoodManifest.digest,
-              size: amd64GoodManifest.size,
-              platform: { os: "linux", architecture: "amd64" },
-            },
-            {
-              mediaType: manifestType,
-              digest: arm64GoodManifest.digest,
-              size: arm64GoodManifest.size,
-              platform: { os: "linux", architecture: "arm64" },
-            },
-            {
-              mediaType: manifestType,
-              digest: attestManifest.digest,
-              size: attestManifest.size,
-              platform: { os: "unknown", architecture: "unknown" },
-              annotations: { "vnd.docker.reference.type": "attestation-manifest" },
-            },
-          ],
-        },
-        indexType,
+      allGoodIndexDigest = reg.putIndex(
+        platformEntry(amd64Good, linux("amd64")),
+        platformEntry(arm64Good, linux("arm64")),
+        platformEntry(attestation, ...ATTESTATION),
       ).digest;
 
       // 3. Attestation-only index (zero runnable platform manifests) -> MUST be refused!
-      attestOnlyIndexDigest = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: indexType,
-          manifests: [
-            {
-              mediaType: manifestType,
-              digest: attestManifest.digest,
-              size: attestManifest.size,
-              platform: { os: "unknown", architecture: "unknown" },
-              annotations: { "vnd.docker.reference.type": "attestation-manifest" },
-            },
-          ],
-        },
-        indexType,
-      ).digest;
+      attestOnlyIndexDigest = reg.putIndex(platformEntry(attestation, ...ATTESTATION)).digest;
 
       // 4. Nested DAG with 2 sibling child indexes each referencing the same
       //    labelled image 3 times (6 total leaf references) -> MUST memoize so config blob is
       //    fetched ONLY ONCE!
-      const dagGroupA = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: indexType,
-          manifests: [
-            {
-              mediaType: manifestType,
-              digest: amd64GoodManifest.digest,
-              size: amd64GoodManifest.size,
-              platform: { os: "linux", architecture: "amd64", variant: "v1" },
-            },
-            {
-              mediaType: manifestType,
-              digest: amd64GoodManifest.digest,
-              size: amd64GoodManifest.size,
-              platform: { os: "linux", architecture: "amd64", variant: "v2" },
-            },
-            {
-              mediaType: manifestType,
-              digest: amd64GoodManifest.digest,
-              size: amd64GoodManifest.size,
-              platform: { os: "linux", architecture: "amd64", variant: "v3" },
-            },
-          ],
-        },
-        indexType,
-      );
-      const dagGroupB = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: indexType,
-          manifests: [
-            {
-              mediaType: manifestType,
-              digest: amd64GoodManifest.digest,
-              size: amd64GoodManifest.size,
-              platform: { os: "linux", architecture: "arm64", variant: "v1" },
-            },
-            {
-              mediaType: manifestType,
-              digest: amd64GoodManifest.digest,
-              size: amd64GoodManifest.size,
-              platform: { os: "linux", architecture: "arm64", variant: "v2" },
-            },
-            {
-              mediaType: manifestType,
-              digest: amd64GoodManifest.digest,
-              size: amd64GoodManifest.size,
-              platform: { os: "linux", architecture: "arm64", variant: "v3" },
-            },
-          ],
-        },
-        indexType,
-      );
-      dagNestedIndexDigest = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: indexType,
-          manifests: [
-            { mediaType: indexType, digest: dagGroupA.digest, size: dagGroupA.size },
-            { mediaType: indexType, digest: dagGroupB.digest, size: dagGroupB.size },
-          ],
-        },
-        indexType,
+      const dagGroup = (architecture: string) =>
+        reg.putIndex(
+          ...["v1", "v2", "v3"].map((variant) =>
+            platformEntry(amd64Good, linux(architecture, variant)),
+          ),
+        );
+      dagNestedIndexDigest = reg.putIndex(
+        indexEntry(dagGroup("amd64")),
+        indexEntry(dagGroup("arm64")),
       ).digest;
 
       // 5. Distinct-leaf index for testing the global per-inspection read budget cap.
-      const distinctLeaves = [];
-      for (let i = 0; i < 6; i++) {
-        const cfg = reg.putBlob({
-          architecture: "amd64",
-          os: "linux",
-          config: { Labels: { ...rollbackLabels, "x-leaf-index": String(i) } },
-          rootfs: { type: "layers", diff_ids: [] },
-        });
-        const m = reg.putManifest(
-          {
-            schemaVersion: 2,
-            mediaType: manifestType,
-            config: {
-              mediaType: "application/vnd.oci.image.config.v1+json",
-              digest: cfg.digest,
-              size: cfg.size,
-            },
-            layers: [],
-          },
-          manifestType,
-        );
-        distinctLeaves.push({
-          mediaType: manifestType,
-          digest: m.digest,
-          size: m.size,
-          platform: { os: "linux", architecture: "amd64", variant: `v${i}` },
-        });
-      }
-      wideBudgetIndexDigest = reg.putManifest(
-        { schemaVersion: 2, mediaType: indexType, manifests: distinctLeaves },
-        indexType,
+      wideBudgetIndexDigest = reg.putIndex(
+        ...Array.from({ length: 6 }, (_, i) =>
+          platformEntry(
+            reg.putImage(linuxConfig("amd64", { ...rollbackLabels, "x-leaf-index": String(i) })),
+            linux("amd64", `v${i}`),
+          ),
+        ),
       ).digest;
     });
 
@@ -420,56 +267,41 @@ describe.skipIf(!CRANE_AVAILABLE)(
       await new Promise<void>((resolve) => reg.server.close(() => resolve()));
     });
 
+    const inspect = (digest: string, options?: { maxReads?: number }) =>
+      inspectCutoverImageRollbackCapability(`${repoRef}@${digest}`, options);
+
     it("refuses an OCI index when amd64 is labelled but arm64 is unlabelled, and accepts only when all runnable children are labelled", async () => {
       // Mixed index -> hard unsupported naming linux/arm64 + child digest
-      const mixedRes = await inspectCutoverImageRollbackCapability(
-        `${repoRef}@${mixedIndexDigest}`,
-      );
-      expect(mixedRes.status).toBe("unsupported");
-      if (mixedRes.status === "unsupported") {
-        expect(mixedRes.reason).toContain("linux/arm64");
-        expect(mixedRes.reason).toContain(arm64UnlabelledManifestDigest);
-      }
+      const mixedRes = await inspect(mixedIndexDigest);
+      expect(mixedRes).toMatchObject({
+        status: "unsupported",
+        reason: expect.stringContaining("linux/arm64"),
+      });
+      expect(mixedRes).toMatchObject({
+        reason: expect.stringContaining(arm64UnlabelledManifestDigest),
+      });
 
       // All-good multi-arch index (with BuildKit unknown/unknown attestation) -> verified
-      const goodIndexRes = await inspectCutoverImageRollbackCapability(
-        `${repoRef}@${allGoodIndexDigest}`,
-      );
-      expect(goodIndexRes.status).toBe("verified");
-      if (goodIndexRes.status === "verified") {
-        expect(goodIndexRes.contractVersion).toBe(2);
-        expect(goodIndexRes.capabilities).toContain("rollback-v1");
-        expect(goodIndexRes.source).toContain("2 runnable platform(s)");
-      }
+      expect(await inspect(allGoodIndexDigest)).toMatchObject({
+        status: "verified",
+        contractVersion: 2,
+        capabilities: expect.arrayContaining(["rollback-v1"]),
+        source: expect.stringContaining("2 runnable platform(s)"),
+      });
 
       // Attestation-only index -> unsupported
-      const attestOnlyRes = await inspectCutoverImageRollbackCapability(
-        `${repoRef}@${attestOnlyIndexDigest}`,
-      );
-      expect(attestOnlyRes.status).toBe("unsupported");
+      expect((await inspect(attestOnlyIndexDigest)).status).toBe("unsupported");
 
       // Single-arch child manifests directly -> verified vs unsupported
-      expect(
-        (await inspectCutoverImageRollbackCapability(`${repoRef}@${amd64GoodManifestDigest}`))
-          .status,
-      ).toBe("verified");
-      expect(
-        (await inspectCutoverImageRollbackCapability(`${repoRef}@${arm64GoodManifestDigest}`))
-          .status,
-      ).toBe("verified");
-      expect(
-        (await inspectCutoverImageRollbackCapability(`${repoRef}@${arm64UnlabelledManifestDigest}`))
-          .status,
-      ).toBe("unsupported");
+      expect((await inspect(amd64GoodManifestDigest)).status).toBe("verified");
+      expect((await inspect(arm64GoodManifestDigest)).status).toBe("verified");
+      expect((await inspect(arm64UnlabelledManifestDigest)).status).toBe("unsupported");
     });
 
     it("memoizes completed digest verdicts across DAG branches and enforces global per-inspection read budget", async () => {
       // Clear request log before inspecting the 2x3 nested DAG referencing `amd64GoodManifestDigest` 6 times.
       reg.requestedPaths.length = 0;
-      const dagRes = await inspectCutoverImageRollbackCapability(
-        `${repoRef}@${dagNestedIndexDigest}`,
-      );
-      expect(dagRes.status).toBe("verified");
+      expect((await inspect(dagNestedIndexDigest)).status).toBe("verified");
       // The shared leaf's config blob MUST be fetched AT MOST ONCE (not 6 or 9 times)!
       const leafBlobReads = reg.requestedPaths.filter(
         (p) => p.startsWith("GET ") && p.includes(`/blobs/${amd64GoodConfigDigest}`),
@@ -478,151 +310,51 @@ describe.skipIf(!CRANE_AVAILABLE)(
 
       // Enforcing a strict per-inspection budget refuses wide distinct trees (6 leaves = 13 reads > 5)
       // with `status: "unsupported"` (hard refusal) instead of crawling unboundedly.
-      const overBudget = await inspectCutoverImageRollbackCapability(
-        `${repoRef}@${wideBudgetIndexDigest}`,
-        { maxReads: 5 },
-      );
-      expect(overBudget.status).toBe("unsupported");
-      if (overBudget.status === "unsupported") {
-        expect(overBudget.reason).toContain("exceeded budget of 5 manifest/config reads");
-      }
+      expect(await inspect(wideBudgetIndexDigest, { maxReads: 5 })).toMatchObject({
+        status: "unsupported",
+        reason: expect.stringContaining("exceeded budget of 5 manifest/config reads"),
+      });
 
       // With enough budget (13 reads <= 256 default), the same wide index verifies cleanly.
-      const withinBudget = await inspectCutoverImageRollbackCapability(
-        `${repoRef}@${wideBudgetIndexDigest}`,
-      );
-      expect(withinBudget.status).toBe("verified");
+      expect((await inspect(wideBudgetIndexDigest)).status).toBe("verified");
     });
 
     it("enforces MAX_OCI_INDEX_DEPTH (4) identically regardless of child traversal order on shared-index DAGs", async () => {
-      const indexType = "application/vnd.oci.image.index.v1+json";
-      const manifestType = "application/vnd.oci.image.manifest.v1+json";
-
       // Shared sub-index S has subtreeHeight = 2: S -> M1 -> amd64GoodManifestDigest (leaf, height 0).
-      const m1 = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: indexType,
-          manifests: [
-            {
-              mediaType: manifestType,
-              digest: amd64GoodManifestDigest,
-              size: 128,
-              platform: { os: "linux", architecture: "amd64" },
-            },
-          ],
-        },
-        indexType,
+      const m1 = reg.putIndex(
+        platformEntry(
+          { digest: amd64GoodManifestDigest, size: 128 },
+          { os: "linux", architecture: "amd64" },
+        ),
       );
-      const sharedS = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: indexType,
-          manifests: [{ mediaType: indexType, digest: m1.digest, size: m1.size }],
-        },
-        indexType,
-      );
+      const sharedS = reg.putIndex(indexEntry(m1));
 
       // Deep chain: C1 (depth 1) -> C2 (depth 2) -> sharedS (depth 3, height 2) => leaf at depth 5 > 4!
-      const c2 = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: indexType,
-          manifests: [{ mediaType: indexType, digest: sharedS.digest, size: sharedS.size }],
-        },
-        indexType,
-      );
-      const c1 = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: indexType,
-          manifests: [{ mediaType: indexType, digest: c2.digest, size: c2.size }],
-        },
-        indexType,
-      );
+      const c2 = reg.putIndex(indexEntry(sharedS));
+      const c1 = reg.putIndex(indexEntry(c2));
 
       // Order 1: shallow branch [sharedS] FIRST (memoizes sharedS at depth 1 with subtreeHeight=2),
       // then deep branch [c1] reaching sharedS at depth 3 (3 + 2 = 5 > 4) -> MUST refuse!
-      const rootShallowFirst = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: indexType,
-          manifests: [
-            { mediaType: indexType, digest: sharedS.digest, size: sharedS.size },
-            { mediaType: indexType, digest: c1.digest, size: c1.size },
-          ],
-        },
-        indexType,
-      );
-
       // Order 2: deep branch [c1] FIRST, then shallow [sharedS] -> MUST refuse identically!
-      const rootDeepFirst = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: indexType,
-          manifests: [
-            { mediaType: indexType, digest: c1.digest, size: c1.size },
-            { mediaType: indexType, digest: sharedS.digest, size: sharedS.size },
-          ],
-        },
-        indexType,
-      );
-
-      const shallowFirstRes = await inspectCutoverImageRollbackCapability(
-        `${repoRef}@${rootShallowFirst.digest}`,
-      );
-      expect(shallowFirstRes.status).toBe("unsupported");
-      if (shallowFirstRes.status === "unsupported") {
-        expect(shallowFirstRes.reason).toContain("nesting depth exceeded 4");
-      }
-
-      const deepFirstRes = await inspectCutoverImageRollbackCapability(
-        `${repoRef}@${rootDeepFirst.digest}`,
-      );
-      expect(deepFirstRes.status).toBe("unsupported");
-      if (deepFirstRes.status === "unsupported") {
-        expect(deepFirstRes.reason).toContain("nesting depth exceeded 4");
+      for (const root of [
+        reg.putIndex(indexEntry(sharedS), indexEntry(c1)),
+        reg.putIndex(indexEntry(c1), indexEntry(sharedS)),
+      ]) {
+        expect(await inspect(root.digest)).toMatchObject({
+          status: "unsupported",
+          reason: expect.stringContaining("nesting depth exceeded 4"),
+        });
       }
 
       // Boundary check: exact depth 4 DAG (Root -> [sharedS, d1] where d1 -> sharedS: depth 2 + height 2 = 4)
       // MUST verify in BOTH child orders!
-      const d1 = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: indexType,
-          manifests: [{ mediaType: indexType, digest: sharedS.digest, size: sharedS.size }],
-        },
-        indexType,
-      );
-      const validShallowFirst = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: indexType,
-          manifests: [
-            { mediaType: indexType, digest: sharedS.digest, size: sharedS.size },
-            { mediaType: indexType, digest: d1.digest, size: d1.size },
-          ],
-        },
-        indexType,
-      );
-      const validDeepFirst = reg.putManifest(
-        {
-          schemaVersion: 2,
-          mediaType: indexType,
-          manifests: [
-            { mediaType: indexType, digest: d1.digest, size: d1.size },
-            { mediaType: indexType, digest: sharedS.digest, size: sharedS.size },
-          ],
-        },
-        indexType,
-      );
-      expect(
-        (await inspectCutoverImageRollbackCapability(`${repoRef}@${validShallowFirst.digest}`))
-          .status,
-      ).toBe("verified");
-      expect(
-        (await inspectCutoverImageRollbackCapability(`${repoRef}@${validDeepFirst.digest}`)).status,
-      ).toBe("verified");
+      const d1 = reg.putIndex(indexEntry(sharedS));
+      for (const root of [
+        reg.putIndex(indexEntry(sharedS), indexEntry(d1)),
+        reg.putIndex(indexEntry(d1), indexEntry(sharedS)),
+      ]) {
+        expect((await inspect(root.digest)).status).toBe("verified");
+      }
     });
 
     describe("runEmit --rollback-to end-to-end against loopback OCI registry", () => {
@@ -718,41 +450,25 @@ describe.skipIf(!CRANE_AVAILABLE)(
       it("refuses mixed index even with --allow-unverified-cutover-image and accepts all-platform verified index", async () => {
         const mixedRef = `${repoRef}@${mixedIndexDigest}`;
         const allGoodRef = `${repoRef}@${allGoodIndexDigest}`;
+        const project = { projectDir, releaseName: "my-app", manifests: "skip" as const };
+        const forward = {
+          ...project,
+          skipBuild: true,
+          skipPush: true,
+          secrets: "external" as const,
+          cutover: "job" as const,
+          cutoverImage: mixedRef,
+        };
 
         seedBuildOutput("build1aaa");
-        await runEmit({
-          projectDir,
-          releaseName: "my-app",
-          skipBuild: true,
-          skipPush: true,
-          firstDeploy: true,
-          secrets: "external",
-          cutover: "job",
-          cutoverImage: mixedRef,
-          manifests: "skip",
-        });
+        await runEmit({ ...forward, firstDeploy: true });
 
         seedBuildOutput("build2bbb");
-        await runEmit({
-          projectDir,
-          releaseName: "my-app",
-          skipBuild: true,
-          skipPush: true,
-          secrets: "external",
-          cutover: "job",
-          cutoverImage: mixedRef,
-          manifests: "skip",
-        });
+        await runEmit(forward);
 
         // 1. Mixed index (inherited OR passed explicitly with --allow-unverified-cutover-image) is HARD-REFUSED!
         await expect(
-          runEmit({
-            projectDir,
-            releaseName: "my-app",
-            rollbackTo: "build1aaa",
-            allowUnverifiedCutoverImage: true,
-            manifests: "skip",
-          }),
+          runEmit({ ...project, rollbackTo: "build1aaa", allowUnverifiedCutoverImage: true }),
         ).rejects.toThrow(new RegExp(`linux/arm64 \\(${arm64UnlabelledManifestDigest}\\)`));
 
         const bundleMetaPath = path.join(
@@ -766,13 +482,7 @@ describe.skipIf(!CRANE_AVAILABLE)(
         expect(metaAfterRefusal.verifiedCutoverImages).toBeUndefined();
 
         // 2. All-good multi-arch index is ACCEPTED and binds proof to the canonical index digest!
-        await runEmit({
-          projectDir,
-          releaseName: "my-app",
-          rollbackTo: "build1aaa",
-          cutoverImage: allGoodRef,
-          manifests: "skip",
-        });
+        await runEmit({ ...project, rollbackTo: "build1aaa", cutoverImage: allGoodRef });
         expect(existsSync(bundleMetaPath)).toBe(true);
         const metaAfterSuccess = JSON.parse(readFileSync(bundleMetaPath, "utf-8")) as EmitMetadata;
         expect(metaAfterSuccess.buildId).toBe("build1aaa");

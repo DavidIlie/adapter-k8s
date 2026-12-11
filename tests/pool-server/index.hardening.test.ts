@@ -155,10 +155,15 @@ function writeStagedDir(options: StageOptions = {}): Staged {
   writeFileSync(
     path.join(dir, "handlers", "slow.mjs"),
     `export function handler(req, res) {
-       setTimeout(() => {
-         res.writeHead(200, { "content-type": "text/plain" });
+       res.writeHead(200, { "content-type": "text/plain" });
+       if (req.headers["x-test-hold-upload"]) {
+         const release = () => res.end("slow ok");
+         process.once("test:release-upload", release);
+         res.once("close", () => process.removeListener("test:release-upload", release));
+         res.flushHeaders();
+       } else {
          res.end("slow ok");
-       }, 1500);
+       }
      }
     `,
   );
@@ -635,28 +640,29 @@ describe("pool-server request-boundary hardening", () => {
 
   // ---- N34: the process-wide in-flight body budget ----
   describe("N34: in-flight body budget", () => {
-    it("503s the upload that would exceed the process budget while the first is still held", async () => {
-      // Caps for this file: 2048 B per request, 2500 B across all in-flight requests. `/slow`
-      // holds its response (and therefore its charge) for 1500 ms, so the second 1500-byte
-      // upload is what pushes the total past the budget.
+    it("rejects uploads over the in-flight budget and admits them again after completion", async () => {
+      // Two 1500-byte bodies fit the per-request cap (2048) but exceed the process cap (2500).
       const body = "a".repeat(1500);
-      const first = fetch(url("/slow"), { method: "POST", body });
-      // Let the first upload be fully received (1500 B on loopback) before the second starts.
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      const second = await fetch(url("/slow"), { method: "POST", body });
-      expect(second.status).toBe(503);
-      expect(second.headers.get("retry-after")).toBe("1");
-      expect(await second.text()).toBe("Service Unavailable");
-      // The admitted request is unaffected.
-      const firstRes = await first;
-      expect(firstRes.status).toBe(200);
-      expect(await firstRes.text()).toBe("slow ok");
-    });
+      const first = await fetch(url("/slow"), {
+        method: "POST",
+        headers: { "x-test-hold-upload": "1" },
+        body,
+      });
+      // The first handler has flushed its headers and still holds its body budget.
+      try {
+        expect(first.status).toBe(200);
+        const second = await fetch(url("/slow"), { method: "POST", body });
+        expect(second.status).toBe(503);
+        expect(second.headers.get("retry-after")).toBe("1");
+        expect(await second.text()).toBe("Service Unavailable");
+      } finally {
+        process.emit("test:release-upload");
+      }
+      expect(await first.text()).toBe("slow ok");
 
-    it("releases the budget once responses complete, so later uploads are admitted again", async () => {
-      const res = await fetch(url("/slow"), { method: "POST", body: "b".repeat(1500) });
-      expect(res.status).toBe(200);
-      expect(await res.text()).toBe("slow ok");
+      const third = await fetch(url("/slow"), { method: "POST", body });
+      expect(third.status).toBe(200);
+      expect(await third.text()).toBe("slow ok");
     });
 
     it("still answers the per-request cap with 413, not 503", async () => {

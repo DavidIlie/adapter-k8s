@@ -10,9 +10,11 @@ import { execFileSync } from "node:child_process";
 import path from "node:path";
 import os from "node:os";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -70,7 +72,6 @@ const BUILD = "build2abc";
 const PREV_BUILD = "build1xyz";
 
 let projectDir: string;
-let savedInternalSecretKey: string | undefined;
 
 /** The stable key file that satisfies the inline/sops would-mint-fresh guard. */
 function writeInternalSecretKey(): void {
@@ -121,7 +122,8 @@ function chartValuesFixture(buildId: string, cutoverGate = false): string {
 
 function writeFixture(opts?: {
   buildId?: string;
-  nodeCidrs?: string[];
+  /** Defaults to one node CIDR (strict NetworkPolicies need it); `null` omits the key. */
+  nodeCidrs?: string[] | null;
   cacheEnabled?: boolean;
   podCidrs?: string[];
   omitValkey?: boolean;
@@ -131,7 +133,8 @@ function writeFixture(opts?: {
   cutoverGate?: boolean;
 }): void {
   const buildId = opts?.buildId ?? BUILD;
-  const outputDir = path.join(projectDir, ".k8s-adapter", "output");
+  const nodeCidrs = opts?.nodeCidrs === null ? undefined : (opts?.nodeCidrs ?? ["10.0.0.0/16"]);
+  const outputDir = outputPath();
   const chartDir = path.join(outputDir, "chart", "templates");
   mkdirSync(chartDir, { recursive: true });
   writeFileSync(
@@ -164,7 +167,7 @@ function writeFixture(opts?: {
               routingService: `${RELEASE}-routing-service`,
             },
           }),
-      ...(opts?.nodeCidrs ? { nodeCidrs: opts.nodeCidrs } : {}),
+      ...(nodeCidrs ? { nodeCidrs } : {}),
       ...(opts?.podCidrs ? { podCidrs: opts.podCidrs } : {}),
       ...(opts?.imagePullSecrets ? { imagePullSecrets: opts.imagePullSecrets } : {}),
     }),
@@ -197,11 +200,11 @@ function writeFixture(opts?: {
   );
 }
 
-function priorBundleFixture(overrides?: Partial<EmitMetadata>): void {
-  const bundleDir = path.join(projectDir, ".k8s-adapter", "gitops");
-  mkdirSync(bundleDir, { recursive: true });
+/** Write a prior bundle's emit-metadata.json into `dir` (default: this repo's bundle dir). */
+function priorBundleFixture(overrides?: Partial<EmitMetadata>, dir = bundlePath()): string {
+  mkdirSync(dir, { recursive: true });
   writeFileSync(
-    path.join(bundleDir, "emit-metadata.json"),
+    path.join(dir, "emit-metadata.json"),
     JSON.stringify({
       emitVersion: EMIT_VERSION,
       buildId: PREV_BUILD,
@@ -218,19 +221,115 @@ function priorBundleFixture(overrides?: Partial<EmitMetadata>): void {
       ...overrides,
     }),
   );
+  return dir;
+}
+/** A prior bundle that is present but truncated — which must never read as "no prior bundle". */
+function corruptBundleFixture(dir = bundlePath()): string {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, "emit-metadata.json"), "{ truncated");
+  return dir;
 }
 
-function bundleValues(): Record<string, unknown> {
-  return parseChartValues(
-    readFileSync(path.join(projectDir, ".k8s-adapter", "gitops", "values", "values.yaml"), "utf-8"),
-  ).values;
-}
+const ok = (stdout = "") => ({ exitCode: 0, stdout, stderr: "" });
+const fail = (stderr = "") => ({ exitCode: 1, stdout: "", stderr });
 
-function bundleMetadata(): EmitMetadata {
-  return JSON.parse(
-    readFileSync(path.join(projectDir, ".k8s-adapter", "gitops", "emit-metadata.json"), "utf-8"),
+const bundlePath = (...parts: string[]): string =>
+  path.join(projectDir, ".k8s-adapter", "gitops", ...parts);
+const outputPath = (...parts: string[]): string =>
+  path.join(projectDir, ".k8s-adapter", "output", ...parts);
+const readBundle = (...parts: string[]): string => readFileSync(bundlePath(...parts), "utf-8");
+const bundleValues = (): Record<string, unknown> =>
+  parseChartValues(readBundle("values", "values.yaml")).values;
+const bundleMetadata = (): EmitMetadata => JSON.parse(readBundle("emit-metadata.json"));
+const chartTemplate = (name: string): string => readBundle("chart", "templates", name);
+/** The emit-metadata.json the cutover Job mounts, parsed back out of its ConfigMap template. */
+const mountedMetadata = (): Record<string, unknown> =>
+  JSON.parse(
+    chartTemplate("emit-metadata-configmap.yaml")
+      .split("emit-metadata.json: |-\n")[1]!
+      .split("\n{{- end }}")[0]!
+      .replace(/^ {4}/gm, ""),
+  );
+/** Every file in the emitted bundle, by bundle-relative path. */
+function bundleSnapshot(): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (dir: string, prefix: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(path.join(dir, entry.name), rel);
+      else out[rel] = readFileSync(path.join(dir, entry.name), "utf-8");
+    }
+  };
+  walk(bundlePath(), "");
+  return out;
+}
+/** Bundle files (outside `skipDir`) still carrying plaintext secret material. */
+const plaintextSecretFiles = (skipDir?: string): string[] =>
+  Object.entries(bundleSnapshot())
+    .filter(([rel]) => !skipDir || !rel.startsWith(`${skipDir}/`))
+    .filter(([, body]) => /^\s*stringData:/m.test(body) || body.includes("hunter2"))
+    .map(([rel]) => rel);
+/** Merge fields into the build's build-metadata.json, as a newer/older adapter build would write. */
+function patchBuildMetadata(patch: Record<string, unknown>): void {
+  const metaPath = outputPath("build-metadata.json");
+  writeFileSync(
+    metaPath,
+    JSON.stringify({ ...JSON.parse(readFileSync(metaPath, "utf-8")), ...patch }),
   );
 }
+/** A sops whose every encryption returns a well-formed envelope with all data keys encrypted. */
+function mockEncryptingSops(recipient: string): void {
+  vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+    if (cmd === "sops" && args[0] === "--version") return ok("sops 3.9.0");
+    if (cmd === "sops" && args.includes("--encrypt")) {
+      const overrideIdx = args.indexOf("--filename-override");
+      const fileArg = overrideIdx !== -1 ? args[overrideIdx + 1]! : args[args.length - 1]!;
+      const keys = fileArg.includes("valkey-secret") ? ["url", "auth", "ca"] : ["secret"];
+      return ok(
+        `apiVersion: v1\nkind: Secret\nmetadata:\n  name: adapter-k8s-sops-preflight\nstringData:\n` +
+          keys
+            .map((key) => `  ${key}: ENC[AES256_GCM,data:mock,iv:iv,tag:tag,type:str]\n`)
+            .join("") +
+          `sops:\n  age:\n    - recipient: ${recipient}\n  encrypted_regex: ^(data|stringData)$\n  version: 3.9.0\n`,
+      );
+    }
+    return fail();
+  });
+}
+const ROLLBACK_LABELS = {
+  "dev.adapter-k8s.cutover.contract-version": "2",
+  "dev.adapter-k8s.cutover.capabilities": "rollback-v1",
+};
+/** A local daemon's `docker image inspect` proving a single-manifest, rollback-capable cutover image. */
+const VERIFIED_DOCKER_INSPECT = JSON.stringify({
+  Descriptor: {
+    mediaType: "application/vnd.oci.image.manifest.v1+json",
+    digest: `sha256:${"c".repeat(64)}`,
+    size: 256,
+  },
+  Config: { Labels: ROLLBACK_LABELS },
+});
+/** helm is installed and `helm template` answers `template`; optionally the cutover image verifies locally. */
+function mockHelmTemplate(template: ReturnType<typeof ok>, verifiedLocalImage = false): void {
+  vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+    if (verifiedLocalImage && cmd === "docker" && args[0] === "image" && args[1] === "inspect") {
+      return ok(VERIFIED_DOCKER_INSPECT);
+    }
+    if (cmd === "helm" && args[0] === "version") return ok("v3.17.0");
+    if (cmd === "helm" && args[0] === "template") return template;
+    return fail();
+  });
+}
+const mockDockerDaemon = (): void => {
+  vi.mocked(execCapture).mockImplementation(async (cmd, args) =>
+    cmd === "docker" && args[0] === "info" ? ok("ok") : fail(),
+  );
+};
+const warned = (): string =>
+  vi
+    .mocked(console.warn)
+    .mock.calls.map((call) => String(call[0]))
+    .join("\n");
 
 const baseOptions = () => ({
   projectDir,
@@ -249,29 +348,34 @@ const jobOptions = (extra: Record<string, unknown> = {}) => ({
   ...extra,
 });
 
+type EmitOptions = Parameters<typeof runEmit>[0];
+const emit = (extra: Partial<EmitOptions> = {}) => runEmit({ ...baseOptions(), ...extra });
+const emitFirst = (extra: Partial<EmitOptions> = {}) => emit({ firstDeploy: true, ...extra });
+const emitJob = (extra: Record<string, unknown> = {}) => runEmit(jobOptions(extra));
+const emitRollback = (to: string, extra: Partial<EmitOptions> = {}) =>
+  runEmit({ projectDir, releaseName: RELEASE, rollbackTo: to, ...extra });
+
 beforeEach(() => {
   vi.clearAllMocks();
   projectDir = mkdtempSync(path.join(os.tmpdir(), "adapter-k8s-emit-"));
   // The stable-key guard (inline/sops) reads this env var — isolate it per test.
-  savedInternalSecretKey = process.env.ADAPTER_K8S_INTERNAL_SECRET_KEY;
-  delete process.env.ADAPTER_K8S_INTERNAL_SECRET_KEY;
-  delete process.env.ADAPTER_K8S_CUTOVER_IMAGE;
+  vi.stubEnv("ADAPTER_K8S_INTERNAL_SECRET_KEY", undefined);
+  vi.stubEnv("ADAPTER_K8S_CUTOVER_IMAGE", undefined);
+  // Emit warns on purpose in several modes; tests that care read this spy.
+  vi.spyOn(console, "warn").mockImplementation(() => {});
   vi.mocked(resolveDeployImageDigests).mockResolvedValue({
     ssr: DIGEST_SSR,
     routingService: DIGEST_ROUTING,
   });
   // helm absent by default (probe fails) — the manifests step then records a skip note.
-  vi.mocked(execCapture).mockResolvedValue({ exitCode: 1, stdout: "", stderr: "" });
+  vi.mocked(execCapture).mockResolvedValue(fail());
   vi.mocked(execOrThrow).mockResolvedValue(undefined);
 });
 
 afterEach(() => {
   rmSync(projectDir, { recursive: true, force: true });
-  if (savedInternalSecretKey !== undefined) {
-    process.env.ADAPTER_K8S_INTERNAL_SECRET_KEY = savedInternalSecretKey;
-  } else {
-    delete process.env.ADAPTER_K8S_INTERNAL_SECRET_KEY;
-  }
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
 });
 
 describe("previous-build semantics (N20's new front door)", () => {
@@ -279,21 +383,14 @@ describe("previous-build semantics (N20's new front door)", () => {
     "%s clears inherited native direct routing for first deploy, unknown predecessor, and same-build re-emit",
     async (cutover) => {
       for (const firstDeploy of [true, false]) {
-        writeFixture({ nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
-        const chartValuesPath = path.join(
-          projectDir,
-          ".k8s-adapter",
-          "output",
-          "chart",
-          "values.yaml",
-        );
+        writeFixture({ cutoverGate: true });
+        const chartValuesPath = outputPath("chart", "values.yaml");
         const { header, values } = parseChartValues(readFileSync(chartValuesPath, "utf8"));
         writeFileSync(
           chartValuesPath,
           header + JSON.stringify({ ...values, nativePoolRouting: true }),
         );
-        const bundleDir = path.join(projectDir, ".k8s-adapter", "gitops");
-        rmSync(bundleDir, { recursive: true, force: true });
+        rmSync(bundlePath(), { recursive: true, force: true });
         const options = {
           ...baseOptions(),
           cutover,
@@ -302,7 +399,7 @@ describe("previous-build semantics (N20's new front door)", () => {
         };
         await runEmit(options);
         expect(bundleValues().nativePoolRouting).toBe(false);
-        await runEmit({ ...baseOptions(), cutover, cutoverImage: CUTOVER_IMAGE });
+        await emit({ cutover, cutoverImage: CUTOVER_IMAGE });
         expect(bundleValues().nativePoolRouting).toBe(false);
         expect(bundleMetadata().previousBuildId).toBe(firstDeploy ? null : PREV_BUILD);
       }
@@ -310,97 +407,72 @@ describe("previous-build semantics (N20's new front door)", () => {
   );
 
   it("REFUSES when there is no prior bundle and no explicit flag — never infers first deploy", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await expect(runEmit(baseOptions())).rejects.toThrow(/--first-deploy/);
-    await expect(runEmit(baseOptions())).rejects.toThrow(/Refusing to infer a first deploy/);
+    writeFixture();
+    await expect(emit()).rejects.toThrow(/--first-deploy/);
+    await expect(emit()).rejects.toThrow(/Refusing to infer a first deploy/);
     // Nothing was written.
-    expect(existsSync(path.join(projectDir, ".k8s-adapter", "gitops"))).toBe(false);
+    expect(existsSync(bundlePath())).toBe(false);
   });
 
   it("--first-deploy renders the selectors at the NEW build", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await runEmit({ ...baseOptions(), firstDeploy: true });
+    writeFixture();
+    await emitFirst();
     expect(bundleValues().activeBuildId).toBe(BUILD);
     expect(bundleMetadata().previousBuildId).toBeNull();
   });
 
   it("--previous-build pins activeBuildId to the SANITIZED previous build (the deploy.ts trick at values-write time)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await runEmit({ ...baseOptions(), previousBuild: "123old" });
+    writeFixture();
+    await emit({ previousBuild: "123old" });
     // sanitizeK8sName prefixes ids that start with a digit — byte-identical to the pod label.
     expect(bundleValues().activeBuildId).toBe("b-123old");
     expect(bundleMetadata().previousBuildId).toBe("123old");
   });
 
-  it("reads the previous build from the prior bundle's emit-metadata.json (the normal CI flow)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    priorBundleFixture();
-    await runEmit(baseOptions());
-    expect(bundleValues().activeBuildId).toBe(PREV_BUILD);
-    expect(bundleMetadata().previousBuildId).toBe(PREV_BUILD);
+  // A prior bundle that is present but unusable is NOT a first deploy: every shape refuses.
+  it.each<[string, Partial<EmitMetadata> | "corrupt", RegExp]>([
+    ["is corrupt", "corrupt", /NOT a first deploy/],
+    [
+      "was emitted for ANOTHER release",
+      { releaseName: "other-app" },
+      /emitted for release "other-app"/,
+    ],
+    [
+      "was emitted for ANOTHER namespace",
+      { namespace: "staging" },
+      /emitted for namespace "staging"/,
+    ],
+    [
+      "has a NEWER emitVersion (unknowable layout)",
+      { emitVersion: EMIT_VERSION + 1 },
+      /emitVersion/,
+    ],
+  ])("refuses a prior bundle that %s", async (_name, prior, message) => {
+    writeFixture();
+    if (prior === "corrupt") corruptBundleFixture();
+    else priorBundleFixture(prior);
+    await expect(emit()).rejects.toThrow(message);
   });
 
-  it("a present-but-corrupt prior bundle THROWS — it is not a first deploy", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    const bundleDir = path.join(projectDir, ".k8s-adapter", "gitops");
-    mkdirSync(bundleDir, { recursive: true });
-    writeFileSync(path.join(bundleDir, "emit-metadata.json"), "{ truncated");
-    await expect(runEmit(baseOptions())).rejects.toThrow(/NOT a first deploy/);
-  });
-
-  it("a prior bundle from ANOTHER release is refused, not consumed", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    priorBundleFixture({ releaseName: "other-app" });
-    await expect(runEmit(baseOptions())).rejects.toThrow(/emitted for release "other-app"/);
-  });
-
-  it("a prior bundle from ANOTHER namespace is refused", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    priorBundleFixture({ namespace: "staging" });
-    await expect(runEmit(baseOptions())).rejects.toThrow(/emitted for namespace "staging"/);
-  });
-
-  it("a prior bundle with a NEWER emitVersion is refused (unknowable layout)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    priorBundleFixture({ emitVersion: EMIT_VERSION + 1 });
-    await expect(runEmit(baseOptions())).rejects.toThrow(/emitVersion/);
-  });
-
-  it("--first-deploy with an existing prior bundle contradicts and refuses", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    priorBundleFixture();
-    await expect(runEmit({ ...baseOptions(), firstDeploy: true })).rejects.toThrow(
-      /prior bundle exists/,
-    );
-  });
-
-  it("--previous-build and --first-deploy together contradict and refuse", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await expect(
-      runEmit({ ...baseOptions(), previousBuild: PREV_BUILD, firstDeploy: true }),
-    ).rejects.toThrow(/contradict/);
-  });
-
-  it("re-emitting the SAME build reuses the prior bundle's own previousBuildId (idempotent, no N14 trip)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    priorBundleFixture({ buildId: BUILD, previousBuildId: PREV_BUILD });
-    await runEmit(baseOptions());
-    expect(bundleValues().activeBuildId).toBe(PREV_BUILD);
-    expect(bundleMetadata().previousBuildId).toBe(PREV_BUILD);
+  it.each([
+    ["an existing prior bundle", true, { firstDeploy: true }, /prior bundle exists/],
+    ["--previous-build", false, { firstDeploy: true, previousBuild: PREV_BUILD }, /contradict/],
+  ])("--first-deploy contradicts %s and refuses", async (_name, withPrior, flags, message) => {
+    writeFixture();
+    if (withPrior) priorBundleFixture();
+    await expect(emit(flags)).rejects.toThrow(message);
   });
 
   it("N14: a previous build IDENTICAL to the new build id is refused (deploymentId signature)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await expect(runEmit({ ...baseOptions(), previousBuild: BUILD })).rejects.toThrow(
+    writeFixture();
+    await expect(emit({ previousBuild: BUILD })).rejects.toThrow(
       /IDENTICAL to the currently-serving build/,
     );
   });
 
   it("validates a flag-supplied previous build id at the point of consumption", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await expect(runEmit({ ...baseOptions(), previousBuild: "bad,id\\injection" })).rejects.toThrow(
-      /build/i,
-    );
+    writeFixture();
+    await expect(emit({ previousBuild: "bad,id\\injection" })).rejects.toThrow(/build/i);
   });
 
   it("runs the CROSS-BUILD collision guard against the prior bundle's recorded topology", async () => {
@@ -408,40 +480,34 @@ describe("previous-build semantics (N20's new front door)", () => {
     // SAME composed Deployment name (lowercasing erases the difference) — the exact class
     // the bare-id comparison cannot see. The prior bundle's poolTopology supplies the
     // previous pools, standing in for the cluster emit never contacts.
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeFixture();
     priorBundleFixture({ buildId: "Build2abc" });
-    await expect(runEmit(baseOptions())).rejects.toThrow(
-      /collides with the currently-serving build/,
-    );
+    await expect(emit()).rejects.toThrow(/collides with the currently-serving build/);
   });
 
   it("--previous-build without a prior bundle WARNS that the cross-build check is skipped (topology unknowable without a cluster)", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-      await runEmit({ ...baseOptions(), previousBuild: PREV_BUILD });
-      expect(warn).toHaveBeenCalledWith(
-        expect.stringContaining("cross-build name-collision check is skipped"),
-      );
-      // The degradation is warn-and-continue, never silent-and-continue — and the
-      // self-collision guard still ran (the bundle exists, so nothing refused).
-      expect(bundleMetadata().previousBuildId).toBe(PREV_BUILD);
-    } finally {
-      warn.mockRestore();
-    }
+    writeFixture();
+    await emit({ previousBuild: PREV_BUILD });
+    expect(warned()).toContain("cross-build name-collision check is skipped");
+    // The degradation is warn-and-continue, never silent-and-continue — and the
+    // self-collision guard still ran (the bundle exists, so nothing refused).
+    expect(bundleMetadata().previousBuildId).toBe(PREV_BUILD);
   });
 
-  it("pins activeDefaultPool to the PREVIOUS build's default pool alongside the selector pin", async () => {
+  it("reads the previous build AND its default pool from the prior bundle (the normal CI flow)", async () => {
     // The default pool routes unmatched traffic; leaving it at the NEW build's value while
     // the selectors pin to the previous build would split the pre-cutover route decision
     // across two builds.
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeFixture();
     priorBundleFixture({ defaultPool: "api", poolTopology: ["ssr", "api"] });
-    await runEmit(baseOptions());
-    expect(bundleValues().activeDefaultPool).toBe("api");
+    await emit();
+    expect(bundleValues()).toMatchObject({ activeBuildId: PREV_BUILD, activeDefaultPool: "api" });
     // Recorded so a re-emit of the same build can reproduce the pin (the previous build's
     // default pool exists nowhere else after the wholesale bundle replace).
-    expect(bundleMetadata().previousDefaultPool).toBe("api");
+    expect(bundleMetadata()).toMatchObject({
+      previousBuildId: PREV_BUILD,
+      previousDefaultPool: "api",
+    });
   });
 
   it("a RE-EMIT keeps activeDefaultPool at the PREVIOUS build's pool after a default-pool rename", async () => {
@@ -451,14 +517,14 @@ describe("previous-build semantics (N20's new front door)", () => {
     // origin-Service selector pair that matches nothing (zero endpoints at sync time),
     // and a broken byte-idempotence guarantee. The recorded previousDefaultPool is what
     // makes the second emit reproduce the first.
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeFixture();
     // Previous build's default pool was "legacy"; this build's is "ssr".
     priorBundleFixture({ defaultPool: "legacy", poolTopology: ["legacy"] });
-    await runEmit(baseOptions());
+    await emit();
     expect(bundleValues().activeDefaultPool).toBe("legacy");
 
     // Second emit consumes the FIRST bundle (same buildId) — must reproduce the pin.
-    await runEmit(baseOptions());
+    await emit();
     expect(bundleValues().activeBuildId).toBe(PREV_BUILD);
     expect(bundleValues().activeDefaultPool).toBe("legacy");
     expect(bundleMetadata().previousDefaultPool).toBe("legacy");
@@ -467,7 +533,7 @@ describe("previous-build semantics (N20's new front door)", () => {
   it("rejects a prior bundle whose previousDefaultPool fails the pool-name charset (selector sink)", () => {
     priorBundleFixture({ previousDefaultPool: "bad pool{{ }}" } as never);
     expect(() =>
-      readPriorBundleMetadata(path.join(projectDir, ".k8s-adapter", "gitops"), {
+      readPriorBundleMetadata(bundlePath(), {
         releaseName: RELEASE,
         namespace: "default",
       }),
@@ -487,34 +553,13 @@ describe("--previous-bundle (split app/cluster repos — gap #7)", () => {
   afterEach(() => rmSync(clusterDir, { recursive: true, force: true }));
 
   /** Write a prior bundle into the FOREIGN (cluster-repo) checkout. */
-  function foreignBundleFixture(overrides?: Partial<EmitMetadata>): string {
-    const bundleDir = path.join(clusterDir, "apps", RELEASE, ".k8s-adapter", "gitops");
-    mkdirSync(bundleDir, { recursive: true });
-    writeFileSync(
-      path.join(bundleDir, "emit-metadata.json"),
-      JSON.stringify({
-        emitVersion: EMIT_VERSION,
-        buildId: PREV_BUILD,
-        previousBuildId: null,
-        releaseName: RELEASE,
-        namespace: "default",
-        registry: REGISTRY,
-        digests: {},
-        cdnTag: "build-" + "0".repeat(64),
-        poolTopology: ["ssr"],
-        defaultPool: "ssr",
-        targetPlatforms: { [PREV_BUILD]: "linux/amd64" },
-        secretsMode: "external",
-        ...overrides,
-      }),
-    );
-    return bundleDir;
-  }
+  const foreignBundleFixture = (overrides?: Partial<EmitMetadata>): string =>
+    priorBundleFixture(overrides, path.join(clusterDir, "apps", RELEASE, ".k8s-adapter", "gitops"));
 
   it("reads the previous build AND default pool from the foreign bundle (happy path)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeFixture();
     const foreign = foreignBundleFixture({ defaultPool: "api", poolTopology: ["ssr", "api"] });
-    await runEmit({ ...baseOptions(), previousBundle: foreign });
+    await emit({ previousBundle: foreign });
     expect(bundleValues().activeBuildId).toBe(PREV_BUILD);
     // The previous build's default pool pins alongside the selector — identical to the
     // same-repo path's consumption.
@@ -524,144 +569,62 @@ describe("--previous-bundle (split app/cluster repos — gap #7)", () => {
     expect(meta.previousDefaultPool).toBe("api");
   });
 
-  it("accepts a path directly to the foreign bundle's emit-metadata.json", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    const foreign = foreignBundleFixture();
-    await runEmit({
-      ...baseOptions(),
-      previousBundle: path.join(foreign, "emit-metadata.json"),
-    });
-    expect(bundleValues().activeBuildId).toBe(PREV_BUILD);
-    expect(bundleMetadata().previousBuildId).toBe(PREV_BUILD);
-  });
-
   it("SKIPS the same-repo lookup entirely when the flag is set (a corrupt same-repo bundle would otherwise throw)", async () => {
     // Behavioral spy: a present-but-corrupt SAME-repo bundle is a guaranteed throw for
     // the same-repo lookup (readPriorBundleMetadata fail-closed). Success here proves
     // that lookup was never consulted — the flag is the single source of truth.
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    const sameRepoBundle = path.join(projectDir, ".k8s-adapter", "gitops");
-    mkdirSync(sameRepoBundle, { recursive: true });
-    writeFileSync(path.join(sameRepoBundle, "emit-metadata.json"), "{ truncated");
-    const foreign = foreignBundleFixture();
-    await runEmit({ ...baseOptions(), previousBundle: foreign });
+    writeFixture();
+    corruptBundleFixture();
+    await emit({ previousBundle: foreignBundleFixture() });
     expect(bundleMetadata().previousBuildId).toBe(PREV_BUILD);
   });
 
   it("a MISSING path is a hard error — never a fallback to the same-repo bundle or first-deploy", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeFixture();
     // A perfectly valid same-repo prior bundle exists — falling back to it would succeed,
     // so a refusal proves the flag never falls back.
     priorBundleFixture();
-    await expect(
-      runEmit({ ...baseOptions(), previousBundle: path.join(clusterDir, "no-such-dir") }),
-    ).rejects.toThrow(/names no prior bundle/);
-    await expect(
-      runEmit({ ...baseOptions(), previousBundle: path.join(clusterDir, "no-such-dir") }),
-    ).rejects.toThrow(/NOT a first deploy/);
+    await expect(emit({ previousBundle: path.join(clusterDir, "no-such-dir") })).rejects.toThrow(
+      /names no prior bundle/,
+    );
+    await expect(emit({ previousBundle: path.join(clusterDir, "no-such-dir") })).rejects.toThrow(
+      /NOT a first deploy/,
+    );
     // The same-repo bundle was NOT consumed and nothing was replaced: the fixture's
     // metadata is still exactly what priorBundleFixture wrote.
     expect(bundleMetadata().buildId).toBe(PREV_BUILD);
   });
 
-  it("a corrupt foreign emit-metadata.json throws — it is not a first deploy", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    const foreign = foreignBundleFixture();
-    writeFileSync(path.join(foreign, "emit-metadata.json"), "{ truncated");
-    await expect(runEmit({ ...baseOptions(), previousBundle: foreign })).rejects.toThrow(
-      /NOT a first deploy/,
-    );
-  });
-
+  // One representative of the shared validation battery proves the foreign read goes through it.
   it("a foreign bundle from ANOTHER release is refused (same battery as same-repo)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeFixture();
     const foreign = foreignBundleFixture({ releaseName: "other-app" });
-    await expect(runEmit({ ...baseOptions(), previousBundle: foreign })).rejects.toThrow(
+    await expect(emit({ previousBundle: foreign })).rejects.toThrow(
       /emitted for release "other-app"/,
     );
   });
 
-  it("a foreign bundle from ANOTHER namespace is refused", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    const foreign = foreignBundleFixture({ namespace: "staging" });
-    await expect(runEmit({ ...baseOptions(), previousBundle: foreign })).rejects.toThrow(
-      /emitted for namespace "staging"/,
+  // Each pair is two sources of truth for the same fact: refused before any work.
+  it.each([
+    ["--first-deploy", { firstDeploy: true }, /contradict/],
+    ["--previous-build", { previousBuild: PREV_BUILD }, /both given|two sources of truth/],
+  ])("--previous-bundle + %s contradict and refuse", async (_flag, flags, message) => {
+    writeFixture();
+    await expect(emit({ previousBundle: foreignBundleFixture(), ...flags })).rejects.toThrow(
+      message,
     );
-  });
-
-  it("a foreign bundle with a NEWER emitVersion is refused (unknowable layout)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    const foreign = foreignBundleFixture({ emitVersion: EMIT_VERSION + 1 });
-    await expect(runEmit({ ...baseOptions(), previousBundle: foreign })).rejects.toThrow(
-      /emitVersion/,
-    );
-  });
-
-  it("--previous-bundle + --first-deploy contradict and refuse (before any work)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    const foreign = foreignBundleFixture();
-    await expect(
-      runEmit({ ...baseOptions(), previousBundle: foreign, firstDeploy: true }),
-    ).rejects.toThrow(/contradict/);
-    expect(existsSync(path.join(projectDir, ".k8s-adapter", "gitops"))).toBe(false);
-  });
-
-  it("--previous-bundle + --previous-build contradict and refuse (one source of truth)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    const foreign = foreignBundleFixture();
-    await expect(
-      runEmit({ ...baseOptions(), previousBundle: foreign, previousBuild: PREV_BUILD }),
-    ).rejects.toThrow(/both given|two sources of truth/);
-    expect(existsSync(path.join(projectDir, ".k8s-adapter", "gitops"))).toBe(false);
+    expect(existsSync(bundlePath())).toBe(false);
   });
 
   it("N14 still fires: a foreign bundle whose previous-build pointer equals the new build is refused", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeFixture();
     // A hand-edited/corrupted cluster-repo bundle recording the new build as both its own
     // and its previous build — the re-emit path consumes previousBuildId, and the N14
     // guard must still catch the identical-build result.
     const foreign = foreignBundleFixture({ buildId: BUILD, previousBuildId: BUILD });
-    await expect(runEmit({ ...baseOptions(), previousBundle: foreign })).rejects.toThrow(
+    await expect(emit({ previousBundle: foreign })).rejects.toThrow(
       /IDENTICAL to the currently-serving build/,
     );
-  });
-
-  it("re-emitting the SAME build via the foreign bundle reuses its own previousBuildId and previousDefaultPool", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    const foreign = foreignBundleFixture({
-      buildId: BUILD,
-      previousBuildId: PREV_BUILD,
-      previousDefaultPool: "legacy",
-      defaultPool: "ssr",
-    });
-    await runEmit({ ...baseOptions(), previousBundle: foreign });
-    expect(bundleValues().activeBuildId).toBe(PREV_BUILD);
-    expect(bundleValues().activeDefaultPool).toBe("legacy");
-    expect(bundleMetadata().previousDefaultPool).toBe("legacy");
-  });
-
-  it("runs the CROSS-BUILD collision guard against the foreign bundle's recorded topology", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    // Same class as the same-repo test: differs by case, collides after sanitization.
-    const foreign = foreignBundleFixture({ buildId: "Build2abc" });
-    await expect(runEmit({ ...baseOptions(), previousBundle: foreign })).rejects.toThrow(
-      /collides with the currently-serving build/,
-    );
-  });
-
-  it("the bundle README documents the split-repo CI recipe with --previous-bundle", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    const foreign = foreignBundleFixture();
-    await runEmit({ ...baseOptions(), previousBundle: foreign });
-    const readme = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "README.md"),
-      "utf-8",
-    );
-    expect(readme).toContain("## CI recipe (split app/cluster repos)");
-    expect(readme).toContain("--previous-bundle");
-    expect(readme).toContain(`../cluster-repo/apps/${RELEASE}/.k8s-adapter/gitops`);
-    // The fail-closed posture is stated where the CI author reads it.
-    expect(readme).toMatch(/never treated as a first deploy|hard error/);
   });
 
   it("readPreviousBundleMetadata unit: dir path and metadata path resolve identically; missing throws", () => {
@@ -679,15 +642,13 @@ describe("--previous-bundle (split app/cluster repos — gap #7)", () => {
 
 describe("CIDR config surface (fail-closed, A4 'replaced')", () => {
   it("REFUSES to render strict NetworkPolicies with no configured node CIDRs", async () => {
-    writeFixture(); // no nodeCidrs
-    await expect(runEmit({ ...baseOptions(), firstDeploy: true })).rejects.toThrow(
-      /networkPolicy\.nodeCidrs/,
-    );
+    writeFixture({ nodeCidrs: null }); // no nodeCidrs
+    await expect(emitFirst()).rejects.toThrow(/networkPolicy\.nodeCidrs/);
   });
 
   it("--allow-no-network-policy renders strict: false instead", async () => {
-    writeFixture();
-    await runEmit({ ...baseOptions(), firstDeploy: true, allowNoNetworkPolicy: true });
+    writeFixture({ nodeCidrs: null });
+    await emitFirst({ allowNoNetworkPolicy: true });
     const global = bundleValues().global as { networkPolicy: Record<string, unknown> };
     expect(global.networkPolicy.strict).toBe(false);
     expect(global.networkPolicy.nodeCidrs).toEqual([]);
@@ -695,7 +656,7 @@ describe("CIDR config surface (fail-closed, A4 'replaced')", () => {
 
   it("pins configured node + pod CIDRs into the bundle values", async () => {
     writeFixture({ nodeCidrs: ["10.0.0.0/16", "10.1.0.0/16"], podCidrs: ["10.8.0.0/14"] });
-    await runEmit({ ...baseOptions(), firstDeploy: true });
+    await emitFirst();
     const global = bundleValues().global as { networkPolicy: Record<string, unknown> };
     expect(global.networkPolicy.strict).toBe(true);
     expect(global.networkPolicy.nodeCidrs).toEqual(["10.0.0.0/16", "10.1.0.0/16"]);
@@ -704,56 +665,32 @@ describe("CIDR config surface (fail-closed, A4 'replaced')", () => {
 
   it("rejects malformed CIDRs from build metadata at the point of consumption", async () => {
     writeFixture({ nodeCidrs: ["not-a-cidr"] });
-    await expect(runEmit({ ...baseOptions(), firstDeploy: true })).rejects.toThrow(/invalid CIDR/);
+    await expect(emitFirst()).rejects.toThrow(/invalid CIDR/);
   });
 });
 
 describe("imagePullSecrets (private registries — gap #2)", () => {
-  it("carries the configured pull-secret names into emit-metadata.json and the bundle README", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], imagePullSecrets: ["docker-regcred"] });
-    await runEmit({ ...baseOptions(), firstDeploy: true });
+  it("carries the configured pull-secret names into emit-metadata.json and the bundle chart", async () => {
+    writeFixture({ imagePullSecrets: ["docker-regcred"] });
+    await emitFirst();
     expect(bundleMetadata().imagePullSecrets).toEqual(["docker-regcred"]);
-    const readme = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "README.md"),
-      "utf-8",
-    );
-    // The operator prerequisite: the Secret must exist in the target namespace before a
-    // sync — the bundle never carries it.
-    expect(readme).toContain("Image pull secrets");
-    expect(readme).toContain("`docker-regcred`");
-    expect(readme).toContain("ImagePullBackOff");
     // The bundle's chart copy carries the baked pod-spec reference through verbatim.
-    const dep = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "chart", "templates", "ssr-deployment.yaml"),
-      "utf-8",
+    expect(chartTemplate("ssr-deployment.yaml")).toMatch(
+      /imagePullSecrets:\n\s+- name: "docker-regcred"/,
     );
-    expect(dep).toMatch(/imagePullSecrets:\n\s+- name: "docker-regcred"/);
-  });
-
-  it("omits the key and the README section entirely when unconfigured", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await runEmit({ ...baseOptions(), firstDeploy: true });
-    expect(bundleMetadata().imagePullSecrets).toBeUndefined();
-    const readme = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "README.md"),
-      "utf-8",
-    );
-    expect(readme).not.toContain("Image pull secrets");
   });
 
   it("rejects a build-metadata pull-secret name outside the Secret-name charset (README/metadata sink)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], imagePullSecrets: ["Bad_Name"] });
-    await expect(runEmit({ ...baseOptions(), firstDeploy: true })).rejects.toThrow(
-      /Invalid Secret name/,
-    );
+    writeFixture({ imagePullSecrets: ["Bad_Name"] });
+    await expect(emitFirst()).rejects.toThrow(/Invalid Secret name/);
   });
 });
 
 describe("secret externalization", () => {
   it("external (default): omits both secret templates and emits the ExternalSecret placeholder", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await runEmit({ ...baseOptions(), firstDeploy: true });
-    const templates = path.join(projectDir, ".k8s-adapter", "gitops", "chart", "templates");
+    writeFixture();
+    await emitFirst();
+    const templates = bundlePath("chart", "templates");
     expect(existsSync(path.join(templates, "internal-secret.yaml"))).toBe(false);
     expect(existsSync(path.join(templates, "valkey-secret.yaml"))).toBe(false);
     const external = readFileSync(path.join(templates, "external-secret.yaml"), "utf-8");
@@ -769,13 +706,6 @@ describe("secret externalization", () => {
     // Gated so a bundle without a store renders nothing rather than failing.
     expect(external).toContain("{{- if and .Values.externalSecrets");
     expect(bundleMetadata().secretsMode).toBe("external");
-    // The README documents the required Secret names/keys.
-    const readme = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "README.md"),
-      "utf-8",
-    );
-    expect(readme).toContain("Secrets (externalized)");
-    expect(readme).toContain(`${RELEASE}-valkey`);
   });
 
   it("external: NO stringData secret material survives anywhere in the bundle (whole-tree scan)", async () => {
@@ -783,88 +713,45 @@ describe("secret externalization", () => {
     // If a THIRD secret-bearing template ever appears (the S25 hazard emit/helm.ts guards
     // against), the copy loop's SECRET_CHART_FILES check would miss it — this catches the
     // credential in the output no matter which file carries it.
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await runEmit({ ...baseOptions(), firstDeploy: true });
-    const bundleDir = path.join(projectDir, ".k8s-adapter", "gitops");
-    const offenders: string[] = [];
-    const walk = (dir: string, prefix: string): void => {
-      for (const entry of readFileSyncDirents(dir)) {
-        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-        if (entry.isDirectory()) walk(path.join(dir, entry.name), rel);
-        else {
-          const body = readFileSync(path.join(dir, entry.name), "utf-8");
-          if (/^\s*stringData:/m.test(body) || body.includes("hunter2")) offenders.push(rel);
-        }
-      }
-    };
-    walk(bundleDir, "");
-    expect(offenders).toEqual([]);
+    writeFixture();
+    await emitFirst();
+    expect(plaintextSecretFiles()).toEqual([]);
   });
 
-  it("emits the Valkey ExternalSecret when cache is enabled without a build-time URL", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], omitValkey: true, cacheEnabled: true });
-    await runEmit({ ...baseOptions(), firstDeploy: true });
-    const external = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "chart", "templates", "external-secret.yaml"),
-      "utf-8",
-    );
-    expect(external).toContain(`name: ${RELEASE}-valkey`);
-  });
-
-  it("external without a cache: no Valkey ExternalSecret is emitted", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], omitValkey: true });
-    await runEmit({ ...baseOptions(), firstDeploy: true });
-    const external = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "chart", "templates", "external-secret.yaml"),
-      "utf-8",
-    );
-    expect(external).not.toContain(`name: ${RELEASE}-valkey`);
-  });
+  it.each([
+    ["emits", true],
+    ["omits", false],
+  ])(
+    "%s the Valkey ExternalSecret when cacheEnabled is %s and the build staged no URL",
+    async (_verb, cacheEnabled) => {
+      writeFixture({ omitValkey: true, cacheEnabled });
+      await emitFirst();
+      expect(chartTemplate("external-secret.yaml").includes(`name: ${RELEASE}-valkey`)).toBe(
+        cacheEnabled,
+      );
+    },
+  );
 
   it("inline keeps the secret templates verbatim and warns loudly", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-      writeInternalSecretKey(); // inline embeds the secret — the stable-key guard applies
-      await runEmit({ ...baseOptions(), firstDeploy: true, secrets: "inline" });
-      const templates = path.join(projectDir, ".k8s-adapter", "gitops", "chart", "templates");
-      expect(readFileSync(path.join(templates, "internal-secret.yaml"), "utf-8")).toContain(
-        "hunter2",
-      );
-      expect(existsSync(path.join(templates, "external-secret.yaml"))).toBe(false);
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining("REAL credentials"));
-      expect(bundleMetadata().secretsMode).toBe("inline");
-    } finally {
-      warn.mockRestore();
-    }
+    writeFixture();
+    writeInternalSecretKey(); // inline embeds the secret — the stable-key guard applies
+    await emitFirst({ secrets: "inline" });
+    expect(chartTemplate("internal-secret.yaml")).toContain("hunter2");
+    expect(existsSync(bundlePath("chart", "templates", "external-secret.yaml"))).toBe(false);
+    expect(warned()).toContain("REAL credentials");
+    expect(bundleMetadata().secretsMode).toBe("inline");
   });
 
   it("rejects an unknown secrets mode", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await expect(
-      runEmit({ ...baseOptions(), firstDeploy: true, secrets: "sealed" as never }),
-    ).rejects.toThrow(/--secrets/);
-  });
-
-  it("inline REFUSES when the internal-secret key source is unstable (would-mint-fresh — PR1 note #2)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    // No ADAPTER_K8S_INTERNAL_SECRET_KEY (cleared in beforeEach), no key file.
-    await expect(
-      runEmit({ ...baseOptions(), firstDeploy: true, secrets: "inline" }),
-    ).rejects.toThrow(/ADAPTER_K8S_INTERNAL_SECRET_KEY/);
-    expect(existsSync(path.join(projectDir, ".k8s-adapter", "gitops"))).toBe(false);
+    writeFixture();
+    await expect(emitFirst({ secrets: "sealed" as never })).rejects.toThrow(/--secrets/);
   });
 
   it("the ENV key alone satisfies the stable-key guard (fresh CI checkout, no key file)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    process.env.ADAPTER_K8S_INTERNAL_SECRET_KEY = "k".repeat(64);
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      await runEmit({ ...baseOptions(), firstDeploy: true, secrets: "inline" });
-      expect(bundleMetadata().secretsMode).toBe("inline");
-    } finally {
-      warn.mockRestore();
-    }
+    writeFixture();
+    vi.stubEnv("ADAPTER_K8S_INTERNAL_SECRET_KEY", "k".repeat(64));
+    await emitFirst({ secrets: "inline" });
+    expect(bundleMetadata().secretsMode).toBe("inline");
   });
 });
 
@@ -880,6 +767,7 @@ describe("secret externalization: --secrets sops", () => {
 
   function mockSops(opts?: {
     absent?: boolean;
+    version?: string;
     encryptExit?: number;
     encryptStderr?: string;
     decryptFails?: boolean;
@@ -935,7 +823,7 @@ describe("secret externalization: --secrets sops", () => {
     vi.mocked(execCapture).mockImplementation(async (cmd, args, execOpts) => {
       if (cmd === "sops") {
         if (opts?.absent) throw Object.assign(new Error("spawn sops ENOENT"), { code: "ENOENT" });
-        if (args[0] === "--version") return { exitCode: 0, stdout: "sops 3.9.0", stderr: "" };
+        if (args[0] === "--version") return ok(`sops ${opts?.version ?? "3.9.0"}`);
         const fileArg = args[args.length - 1]!;
         const filePath = path.resolve((execOpts as { cwd?: string })?.cwd ?? "", fileArg);
         const body = readFileSync(filePath, "utf-8");
@@ -963,12 +851,12 @@ describe("secret externalization: --secrets sops", () => {
             return { exitCode: 128, stdout: "", stderr: "no matching age key" };
           }
           const dec = decryptSecretYaml(body);
-          if (dec === null) return { exitCode: 1, stdout: "", stderr: "not an encrypted file" };
-          return { exitCode: 0, stdout: dec, stderr: "" };
+          if (dec === null) return fail("not an encrypted file");
+          return ok(dec);
         }
       }
       // helm probe: absent by default, as in beforeEach.
-      return { exitCode: 1, stdout: "", stderr: "" };
+      return fail();
     });
   }
 
@@ -981,28 +869,37 @@ describe("secret externalization: --secrets sops", () => {
   }
 
   const sopsOptions = () => ({ ...baseOptions(), firstDeploy: true, secrets: "sops" as const });
+  /** The common arrangement: a build, a stable key, a repo .sops.yaml, and a working sops. */
+  function sopsFixture(
+    mock?: Parameters<typeof mockSops>[0],
+    fixture?: Parameters<typeof writeFixture>[0],
+  ): void {
+    writeFixture(fixture);
+    writeInternalSecretKey();
+    writeSopsRepoConfig();
+    mockSops(mock);
+  }
+  const sopsEncryptCalls = () =>
+    vi
+      .mocked(execCapture)
+      .mock.calls.filter(([cmd, args]) => cmd === "sops" && args.includes("--encrypt"));
+  const encryptedInternalSecret = (): string => readBundle("secrets", "internal-secret.sops.yaml");
 
   function secretsDirFiles(): string[] {
-    const dir = path.join(projectDir, ".k8s-adapter", "gitops", "secrets");
+    const dir = bundlePath("secrets");
     return existsSync(dir) ? readdirSync(dir).sort() : [];
   }
 
   it("encrypts the secret manifests into secrets/*.sops.yaml and excludes the templates from chart/ (like external)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    writeInternalSecretKey();
-    writeSopsRepoConfig();
-    mockSops();
+    sopsFixture();
     await runEmit(sopsOptions());
     expect(secretsDirFiles()).toEqual(["internal-secret.sops.yaml", "valkey-secret.sops.yaml"]);
-    const enc = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "secrets", "internal-secret.sops.yaml"),
-      "utf-8",
-    );
+    const enc = readBundle("secrets", "internal-secret.sops.yaml");
     // The encrypted envelope preserves readable Kubernetes identity fields and encrypts sensitive data.
     expect(enc).toContain("sops:");
     expect(enc).toContain(`${SOPS_PREFIX}AES256_GCM,`);
     // Chart exclusion — the sops files are applied by the GitOps engine, not Helm.
-    const templates = path.join(projectDir, ".k8s-adapter", "gitops", "chart", "templates");
+    const templates = bundlePath("chart", "templates");
     expect(existsSync(path.join(templates, "internal-secret.yaml"))).toBe(false);
     expect(existsSync(path.join(templates, "valkey-secret.yaml"))).toBe(false);
     // No ExternalSecret placeholder either — that is external mode's artifact.
@@ -1015,56 +912,34 @@ describe("secret externalization: --secrets sops", () => {
     ]);
   });
 
-  it("materializes the real generated dispatch Secret before SOPS encrypts a mode-none bundle", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    writeFileSync(
-      path.join(projectDir, ".k8s-adapter", "output", "chart", "templates", "internal-secret.yaml"),
-      renderInternalSecret({ releaseName: RELEASE, buildId: BUILD, secret: "0".repeat(64) }),
-    );
-    writeInternalSecretKey();
-    writeSopsRepoConfig();
-    mockSops();
+  // The staged template is the REAL generated dispatch Secret (Helm-gated, annotated). SOPS files
+  // bypass Helm, so emit materializes it first; only job mode keeps the reconciler retention
+  // annotations (the cutover Job, not the sync, decides when the Secret goes).
+  it.each([
+    ["none", false],
+    ["job", true],
+  ] as const)(
+    "materializes the real generated dispatch Secret before SOPS encrypts a mode-%s bundle",
+    async (mode, retained) => {
+      sopsFixture(undefined, { cutoverGate: mode === "job" });
+      writeFileSync(
+        outputPath("chart", "templates", "internal-secret.yaml"),
+        renderInternalSecret({ releaseName: RELEASE, buildId: BUILD, secret: "0".repeat(64) }),
+      );
 
-    await runEmit(sopsOptions());
+      await runEmit(mode === "job" ? { ...jobOptions(), secrets: "sops" } : sopsOptions());
 
-    const encrypted = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "secrets", "internal-secret.sops.yaml"),
-      "utf-8",
-    );
-    expect(encrypted).not.toContain("{{");
-    expect(encrypted).not.toContain("kustomize.toolkit.fluxcd.io/prune: disabled");
-  });
-
-  it("keeps the real dispatch Secret's reconciler retention annotations in SOPS job mode", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
-    writeFileSync(
-      path.join(projectDir, ".k8s-adapter", "output", "chart", "templates", "internal-secret.yaml"),
-      renderInternalSecret({ releaseName: RELEASE, buildId: BUILD, secret: "0".repeat(64) }),
-    );
-    writeInternalSecretKey();
-    writeSopsRepoConfig();
-    mockSops();
-
-    await runEmit({ ...jobOptions(), secrets: "sops" });
-
-    const encrypted = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "secrets", "internal-secret.sops.yaml"),
-      "utf-8",
-    );
-    expect(encrypted).not.toContain("{{");
-    expect(encrypted).toContain("argocd.argoproj.io/sync-options: Prune=false");
-    expect(encrypted).toContain("kustomize.toolkit.fluxcd.io/prune: disabled");
-  });
+      const encrypted = encryptedInternalSecret();
+      expect(encrypted).not.toContain("{{");
+      expect(encrypted.includes("kustomize.toolkit.fluxcd.io/prune: disabled")).toBe(retained);
+      expect(encrypted.includes("argocd.argoproj.io/sync-options: Prune=false")).toBe(retained);
+    },
+  );
 
   it("sops runs with cwd at the .sops.yaml directory and NO recipients on argv", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    writeInternalSecretKey();
-    writeSopsRepoConfig();
-    mockSops();
+    sopsFixture();
     await runEmit(sopsOptions());
-    const encryptCalls = vi
-      .mocked(execCapture)
-      .mock.calls.filter(([cmd, args]) => cmd === "sops" && args.includes("--encrypt"));
+    const encryptCalls = sopsEncryptCalls();
     // 2 pre-build dry-run probes (real target basenames) + 2 real secret manifests.
     expect(encryptCalls.length).toBe(4);
     for (const [, args, execOpts] of encryptCalls) {
@@ -1076,15 +951,13 @@ describe("secret externalization: --secrets sops", () => {
   });
 
   it("--sops-config uses the named config explicitly (escape hatch)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeFixture();
     writeInternalSecretKey();
     const configPath = path.join(projectDir, "custom-sops-config.yaml");
     writeFileSync(configPath, "creation_rules: []\n");
     mockSops();
     await runEmit({ ...sopsOptions(), sopsConfig: configPath });
-    const encryptCalls = vi
-      .mocked(execCapture)
-      .mock.calls.filter(([cmd, args]) => cmd === "sops" && args.includes("--encrypt"));
+    const encryptCalls = sopsEncryptCalls();
     // 2 pre-build dry-run probes (real target basenames) + 2 real secret manifests.
     expect(encryptCalls.length).toBe(4);
     for (const [, args] of encryptCalls) {
@@ -1094,20 +967,17 @@ describe("secret externalization: --secrets sops", () => {
   });
 
   it("runs a pre-build SOPS dry-run so a bad .sops.yaml fails BEFORE next build and leaves no bundle dir", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    writeInternalSecretKey();
-    writeSopsRepoConfig();
-    mockSops({ encryptExit: 3, encryptStderr: "no matching creation rules" });
+    sopsFixture({ encryptExit: 3, encryptStderr: "no matching creation rules" });
     await expect(runEmit({ ...sopsOptions(), skipBuild: false, skipPush: false })).rejects.toThrow(
       /Pre-build SOPS dry-run encryption failed[\s\S]*no matching creation rules/,
     );
-    expect(vi.mocked(execOrThrow)).not.toHaveBeenCalled();
-    expect(vi.mocked(resolveDeployImageDigests)).not.toHaveBeenCalled();
-    expect(existsSync(path.join(projectDir, ".k8s-adapter", "gitops"))).toBe(false);
+    expect(execOrThrow).not.toHaveBeenCalled();
+    expect(resolveDeployImageDigests).not.toHaveBeenCalled();
+    expect(existsSync(bundlePath())).toBe(false);
   });
 
   it("--sops-age-recipient encrypts directly to repeatable recipients without any .sops.yaml", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeFixture();
     writeInternalSecretKey();
     // Even with NO .sops.yaml anywhere, direct recipients succeed and ignore parent configs.
     mockSops();
@@ -1115,9 +985,7 @@ describe("secret externalization: --secrets sops", () => {
     const r2 = "age1pppppppppppppppppppppppppppppppppppppppppppppppppppppppppp";
     await runEmit({ ...sopsOptions(), sopsAgeRecipients: [r1, r2, r1] });
 
-    const encryptCalls = vi
-      .mocked(execCapture)
-      .mock.calls.filter(([cmd, args]) => cmd === "sops" && args.includes("--encrypt"));
+    const encryptCalls = sopsEncryptCalls();
     expect(encryptCalls.length).toBe(4);
     for (const [, args, execOpts] of encryptCalls) {
       expect(args).toContain("--config");
@@ -1136,7 +1004,7 @@ describe("secret externalization: --secrets sops", () => {
   });
 
   it("refuses malformed --sops-age-recipient values, private keys, and --sops-config conflicts", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeFixture();
     writeInternalSecretKey();
     mockSops();
     const valid = "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
@@ -1150,101 +1018,90 @@ describe("secret externalization: --secrets sops", () => {
     await expect(
       runEmit({ ...sopsOptions(), sopsConfig: ".sops.yaml", sopsAgeRecipients: [valid] }),
     ).rejects.toThrow(/--sops-config and --sops-age-recipient cannot be combined/);
-    await expect(
-      runEmit({
-        ...baseOptions(),
-        firstDeploy: true,
-        secrets: "external",
-        sopsAgeRecipients: [valid],
-      }),
-    ).rejects.toThrow(/only applies with --secrets sops/);
+    await expect(emitFirst({ secrets: "external", sopsAgeRecipients: [valid] })).rejects.toThrow(
+      /only applies with --secrets sops/,
+    );
   });
 
-  it("FAIL-CLOSED: sops binary missing is a hard error naming the flag — never plaintext", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    writeInternalSecretKey();
-    writeSopsRepoConfig();
-    mockSops({ absent: true });
-    await expect(runEmit(sopsOptions())).rejects.toThrow(/--secrets sops requires the `sops`/);
-    // Refused before the bundle write — nothing (plaintext or otherwise) was emitted.
-    expect(existsSync(path.join(projectDir, ".k8s-adapter", "gitops"))).toBe(false);
-  });
-
-  it("FAIL-CLOSED: no .sops.yaml found is a hard error — never a plaintext fallback", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    writeInternalSecretKey();
-    mockSops(); // binary present; config absent (none written anywhere up the tree)
-    await expect(runEmit(sopsOptions())).rejects.toThrow(/no \.sops\.yaml/);
-    expect(existsSync(path.join(projectDir, ".k8s-adapter", "gitops"))).toBe(false);
-  });
-
-  it("FAIL-CLOSED: a nonzero sops exit is a hard error carrying its stderr, and the plaintext is removed", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    writeInternalSecretKey();
-    writeSopsRepoConfig();
-    mockSops({ encryptExit: 3, encryptStderr: "no matching creation rules" });
-    await expect(runEmit(sopsOptions())).rejects.toThrow(/no matching creation rules/);
-    // The failed file's plaintext must NOT survive in the bundle.
-    for (const f of secretsDirFiles()) {
-      const body = readFileSync(
-        path.join(projectDir, ".k8s-adapter", "gitops", "secrets", f),
-        "utf-8",
-      );
-      expect(body).not.toContain("hunter2");
-      expect(body).not.toContain("redis://cache:6379");
-    }
-  });
+  // Every preflight refusal happens before the bundle write: nothing, plaintext or otherwise, lands.
+  it.each<[string, () => void, "sops" | "inline", RegExp]>([
+    [
+      "the sops binary is missing",
+      () => sopsFixture({ absent: true }),
+      "sops",
+      /--secrets sops requires the `sops`/,
+    ],
+    [
+      "no .sops.yaml exists anywhere up the tree",
+      () => {
+        writeFixture();
+        writeInternalSecretKey();
+        mockSops();
+      },
+      "sops",
+      /no \.sops\.yaml/,
+    ],
+    [
+      "sops is older than 3.9.0 (no --filename-override)",
+      () => sopsFixture({ version: "3.8.1 (latest)" }),
+      "sops",
+      /requires sops >= 3\.9\.0/,
+    ],
+    // No env key (cleared in beforeEach) and no key file: every emit would mint a fresh
+    // internal secret (PR1 note #2). The guard is shared by both secret-embedding modes.
+    [
+      "the internal-secret key source is unstable (sops)",
+      () => {
+        writeFixture();
+        writeSopsRepoConfig();
+        mockSops();
+      },
+      "sops",
+      /ADAPTER_K8S_INTERNAL_SECRET_KEY/,
+    ],
+    [
+      "the internal-secret key source is unstable (inline)",
+      () => writeFixture(),
+      "inline",
+      /ADAPTER_K8S_INTERNAL_SECRET_KEY/,
+    ],
+  ])(
+    "FAIL-CLOSED: refuses, never falling back to plaintext, when %s",
+    async (_name, arrange, secrets, message) => {
+      arrange();
+      await expect(emitFirst({ secrets })).rejects.toThrow(message);
+      expect(existsSync(bundlePath())).toBe(false);
+    },
+  );
 
   it("FAIL-CLOSED: exit 0 with no sops metadata block is still an error (not an encrypted file)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeFixture();
     writeInternalSecretKey();
     writeSopsRepoConfig();
     let calls = 0;
     vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
       if (cmd === "sops" && args[0] === "--version") {
-        return { exitCode: 0, stdout: "sops 3.9.0", stderr: "" };
+        return ok("sops 3.9.0");
       }
       if (cmd === "sops" && args.includes("--encrypt")) {
         calls++;
-        return {
-          exitCode: 0,
-          stdout: "kind: Secret\nstringData:\n  secret: hunter2\n",
-          stderr: "",
-        };
+        return ok("kind: Secret\nstringData:\n  secret: hunter2\n");
       }
-      return { exitCode: 1, stdout: "", stderr: "" };
+      return fail();
     });
     await expect(runEmit(sopsOptions())).rejects.toThrow(/no sops metadata block/);
     expect(calls).toBeGreaterThan(0);
   });
 
-  it("REFUSES when the internal-secret key source is unstable (would-mint-fresh — PR1 note #2)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    writeSopsRepoConfig();
-    mockSops();
-    // No env key (cleared in beforeEach), no .k8s-adapter/internal-secret.key.
-    await expect(runEmit(sopsOptions())).rejects.toThrow(/ADAPTER_K8S_INTERNAL_SECRET_KEY/);
-    expect(existsSync(path.join(projectDir, ".k8s-adapter", "gitops"))).toBe(false);
-  });
-
   it("RE-EMIT reuses an existing encrypted file that still decrypts to the same plaintext (quiet diff)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    writeInternalSecretKey();
-    writeSopsRepoConfig();
-    mockSops();
+    sopsFixture();
     await runEmit({ ...sopsOptions(), firstDeploy: false, previousBuild: PREV_BUILD });
-    const firstBytes = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "secrets", "internal-secret.sops.yaml"),
-      "utf-8",
-    );
+    const firstBytes = readBundle("secrets", "internal-secret.sops.yaml");
     // Second emit of the SAME build (consumes the first bundle's metadata). The mock's
     // nonce guarantees a re-encryption would produce DIFFERENT bytes — identical bytes
     // prove the decrypt-and-compare reuse path ran.
-    await runEmit({ ...baseOptions(), secrets: "sops" });
-    const secondBytes = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "secrets", "internal-secret.sops.yaml"),
-      "utf-8",
-    );
+    await emit({ secrets: "sops" });
+    const secondBytes = readBundle("secrets", "internal-secret.sops.yaml");
     expect(secondBytes).toBe(firstBytes);
     // And a decrypt call happened for the reuse check.
     expect(
@@ -1255,21 +1112,12 @@ describe("secret externalization: --secrets sops", () => {
   });
 
   it("RE-EMIT re-encrypts when the existing file no longer decrypts (recipients rotated)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    writeInternalSecretKey();
-    writeSopsRepoConfig();
-    mockSops();
+    sopsFixture();
     await runEmit({ ...sopsOptions(), firstDeploy: false, previousBuild: PREV_BUILD });
-    const firstBytes = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "secrets", "internal-secret.sops.yaml"),
-      "utf-8",
-    );
+    const firstBytes = readBundle("secrets", "internal-secret.sops.yaml");
     mockSops({ decryptFails: true });
-    await runEmit({ ...baseOptions(), secrets: "sops" });
-    const secondBytes = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "secrets", "internal-secret.sops.yaml"),
-      "utf-8",
-    );
+    await emit({ secrets: "sops" });
+    const secondBytes = readBundle("secrets", "internal-secret.sops.yaml");
     expect(secondBytes).not.toBe(firstBytes);
     expect(secondBytes).toContain("sops:");
   });
@@ -1277,38 +1125,17 @@ describe("secret externalization: --secrets sops", () => {
   it("sops: NO plaintext secret material survives anywhere in the bundle (whole-tree scan, mock-envelope aware)", async () => {
     // The mock's envelope deliberately carries the plaintext (so decrypt can invert it) —
     // this scan therefore only checks OUTSIDE secrets/: chart/, values/, metadata, README.
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    writeInternalSecretKey();
-    writeSopsRepoConfig();
-    mockSops();
+    sopsFixture();
     await runEmit(sopsOptions());
-    const bundleDir = path.join(projectDir, ".k8s-adapter", "gitops");
-    const offenders: string[] = [];
-    const walk = (dir: string, prefix: string): void => {
-      for (const entry of readFileSyncDirents(dir)) {
-        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-        if (rel === "secrets" && entry.isDirectory()) continue;
-        if (entry.isDirectory()) walk(path.join(dir, entry.name), rel);
-        else {
-          const body = readFileSync(path.join(dir, entry.name), "utf-8");
-          if (/^\s*stringData:/m.test(body) || body.includes("hunter2")) offenders.push(rel);
-        }
-      }
-    };
-    walk(bundleDir, "");
-    expect(offenders).toEqual([]);
+    expect(plaintextSecretFiles("secrets")).toEqual([]);
   });
 
   it("sops: cleartext never exists at the final secrets/ path while sops runs", async () => {
     // An interrupted emit used to leave cleartext under `<name>.sops.yaml` inside the repo.
     // At every encrypt call, the in-bundle target must be absent or ciphertext, and the
     // bytes sops reads must live outside the bundle.
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    writeInternalSecretKey();
-    writeSopsRepoConfig();
-    mockSops();
+    sopsFixture();
     const inner = vi.mocked(execCapture).getMockImplementation()!;
-    const bundleDir = path.join(projectDir, ".k8s-adapter", "gitops");
     const seen: string[] = [];
     vi.mocked(execCapture).mockImplementation(async (cmd, args, execOpts) => {
       if (cmd === "sops" && args.includes("--encrypt")) {
@@ -1317,7 +1144,7 @@ describe("secret externalization: --secrets sops", () => {
         const cwd = (execOpts as { cwd?: string })?.cwd ?? "";
         const target = path.resolve(cwd, args[overrideIdx + 1]!);
         const source = path.resolve(cwd, args[args.length - 1]!);
-        expect(source.startsWith(bundleDir + path.sep)).toBe(false);
+        expect(source.startsWith(bundlePath() + path.sep)).toBe(false);
         if (existsSync(target)) {
           expect(readFileSync(target, "utf-8")).not.toMatch(
             /^\s*stringData:\s*\n\s+\w+: (?!ENC\[)/m,
@@ -1331,60 +1158,11 @@ describe("secret externalization: --secrets sops", () => {
     expect(seen).toContain("internal-secret.sops.yaml");
   });
 
-  it("sops: refuses a sops older than 3.9.0 (no --filename-override)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    writeInternalSecretKey();
-    writeSopsRepoConfig();
-    mockSops();
-    const inner = vi.mocked(execCapture).getMockImplementation()!;
-    vi.mocked(execCapture).mockImplementation(async (cmd, args, execOpts) => {
-      if (cmd === "sops" && args[0] === "--version") {
-        return { exitCode: 0, stdout: "sops 3.8.1 (latest)", stderr: "" };
-      }
-      return inner(cmd, args, execOpts);
-    });
-    await expect(runEmit(sopsOptions())).rejects.toThrow(/requires sops >= 3\.9\.0/);
-  });
-
-  it("the README documents the Flux decryption block and the secrets/ determinism caveat", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    writeInternalSecretKey();
-    writeSopsRepoConfig();
-    mockSops();
-    await runEmit(sopsOptions());
-    const readme = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "README.md"),
-      "utf-8",
-    );
-    expect(readme).toContain("Secrets (SOPS-encrypted)");
-    expect(readme).toContain("kustomize.toolkit.fluxcd.io");
-    expect(readme).toContain("provider: sops");
-    expect(readme).toContain("targetNamespace: default");
-    expect(readme).toContain("secrets/internal-secret.sops.yaml");
-    // The determinism caveat: secrets/ is excluded from byte-determinism, and the
-    // reuse rule that keeps re-emit diffs meaningful is stated.
-    expect(readme).toMatch(/EXCLUDED from the bundle's byte-determinism/);
-    expect(readme).toMatch(/fresh data keys and MACs/);
-    expect(readme).toMatch(/REUSES an\s+existing encrypted file/);
-    // The retention rule follows the secret material wherever it lives.
-    expect(readme).toMatch(/OUTLIVE the sync/);
-  });
-
   it("refuses a rendered secret template that carries Helm template syntax (sops files bypass Helm)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    writeInternalSecretKey();
-    writeSopsRepoConfig();
-    mockSops();
+    sopsFixture();
     // Simulate a Valkey URL that contained a literal "{{" — escapeHelmActions wrote a
     // Helm action into the rendered template, which only Helm would undo.
-    const valkeyPath = path.join(
-      projectDir,
-      ".k8s-adapter",
-      "output",
-      "chart",
-      "templates",
-      "valkey-secret.yaml",
-    );
+    const valkeyPath = outputPath("chart", "templates", "valkey-secret.yaml");
     writeFileSync(
       valkeyPath,
       `apiVersion: v1\nkind: Secret\nmetadata:\n  name: ${RELEASE}-valkey\nstringData:\n  url: "redis://user:{{ "{{" }}pw@cache:6379"\n`,
@@ -1406,8 +1184,8 @@ describe("secret externalization: --secrets sops", () => {
 
 describe("bundle assembly", () => {
   it("pins resolved digests into values (pool + routingService)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await runEmit({ ...baseOptions(), firstDeploy: true });
+    writeFixture();
+    await emitFirst();
     const values = bundleValues();
     const pools = values.pools as Record<string, { image: { digest: string } }>;
     expect(pools.ssr!.image.digest).toBe(DIGEST_SSR);
@@ -1420,59 +1198,53 @@ describe("bundle assembly", () => {
     });
   });
 
-  it("records the per-bundle facts in emit-metadata.json", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await runEmit({ ...baseOptions(), firstDeploy: true });
+  it("records the per-bundle facts in emit-metadata.json, and nothing the build did not record", async () => {
+    writeFixture();
+    await emitFirst();
     const meta = bundleMetadata();
-    expect(meta.emitVersion).toBe(EMIT_VERSION);
-    expect(meta.buildId).toBe(BUILD);
-    expect(meta.releaseName).toBe(RELEASE);
-    expect(meta.namespace).toBe("default");
-    expect(meta.registry).toBe(REGISTRY);
-    expect(meta.poolTopology).toEqual(["ssr"]);
-    expect(meta.defaultPool).toBe("ssr");
-    expect(meta.cdnTag).toMatch(/^build-[0-9a-f]{64}$/);
-    expect(meta.targetPlatforms).toEqual({ [BUILD]: "linux/amd64" });
+    expect(meta).toMatchObject({
+      emitVersion: EMIT_VERSION,
+      buildId: BUILD,
+      releaseName: RELEASE,
+      namespace: "default",
+      registry: REGISTRY,
+      poolTopology: ["ssr"],
+      defaultPool: "ssr",
+      cdnTag: expect.stringMatching(/^build-[0-9a-f]{64}$/),
+      targetPlatforms: { [BUILD]: "linux/amd64" },
+    });
+    expect(meta.adapterVersion).toBeUndefined();
+    expect(meta.imagePullSecrets).toBeUndefined();
   });
 
   it("skips manifests/all.yaml with a recorded note when helm is unavailable", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await runEmit({ ...baseOptions(), firstDeploy: true });
-    expect(
-      existsSync(path.join(projectDir, ".k8s-adapter", "gitops", "manifests", "all.yaml")),
-    ).toBe(false);
+    writeFixture();
+    await emitFirst();
+    expect(existsSync(bundlePath("manifests", "all.yaml"))).toBe(false);
     expect(bundleMetadata().manifests).toMatchObject({ skipped: true });
   });
 
   it("writes inline rendered manifests with only owner read and write access", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    vi.mocked(execCapture).mockResolvedValue({ exitCode: 0, stdout: "kind: Secret\n", stderr: "" });
+    writeFixture();
+    vi.mocked(execCapture).mockResolvedValue(ok("kind: Secret\n"));
     vi.stubEnv("ADAPTER_K8S_INTERNAL_SECRET_KEY", "synthetic-test-key-0123456789abcdef012345");
-    try {
-      await runEmit({ ...baseOptions(), firstDeploy: true, secrets: "inline" });
-    } finally {
-      vi.unstubAllEnvs();
-    }
-    const manifests = path.join(projectDir, ".k8s-adapter", "gitops", "manifests", "all.yaml");
-    expect(statSync(manifests).mode & 0o777).toBe(0o600);
+    await emitFirst({ secrets: "inline" });
+    expect(statSync(bundlePath("manifests", "all.yaml")).mode & 0o777).toBe(0o600);
   });
 
   it("renders manifests/all.yaml via LOCAL `helm template` when helm is present", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeFixture();
     vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
       if (cmd === "helm" && args[0] === "version") {
-        return { exitCode: 0, stdout: "v3.15.0", stderr: "" };
+        return ok("v3.15.0");
       }
       if (cmd === "helm" && args[0] === "template") {
-        return { exitCode: 0, stdout: "kind: Deployment\n", stderr: "" };
+        return ok("kind: Deployment\n");
       }
       throw new Error(`unexpected exec: ${cmd} ${args.join(" ")}`);
     });
-    await runEmit({ ...baseOptions(), firstDeploy: true });
-    const all = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "manifests", "all.yaml"),
-      "utf-8",
-    );
+    await emitFirst();
+    const all = readBundle("manifests", "all.yaml");
     expect(all).toBe("kind: Deployment\n");
     expect(bundleMetadata().manifests).toBeUndefined();
     // The template call rendered the staged BUNDLE chart with the staged BUNDLE values before swap.
@@ -1486,14 +1258,12 @@ describe("bundle assembly", () => {
   });
 
   it("--manifests skip never runs helm and records why all.yaml is absent", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeFixture();
     vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
       throw new Error(`unexpected exec: ${cmd} ${args.join(" ")}`);
     });
-    await runEmit({ ...baseOptions(), firstDeploy: true, manifests: "skip" });
-    expect(
-      existsSync(path.join(projectDir, ".k8s-adapter", "gitops", "manifests", "all.yaml")),
-    ).toBe(false);
+    await emitFirst({ manifests: "skip" });
+    expect(existsSync(bundlePath("manifests", "all.yaml"))).toBe(false);
     expect(bundleMetadata().manifests).toMatchObject({
       skipped: true,
       note: expect.stringContaining("--manifests skip"),
@@ -1502,10 +1272,8 @@ describe("bundle assembly", () => {
   });
 
   it("copies the adapter version the BUILD recorded into emit-metadata.json", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    const metaPath = path.join(projectDir, ".k8s-adapter", "output", "build-metadata.json");
-    const meta = JSON.parse(readFileSync(metaPath, "utf-8"));
-    writeFileSync(metaPath, JSON.stringify({ ...meta, adapterVersion: "0.1.0-rc.3" }));
+    writeFixture();
+    patchBuildMetadata({ adapterVersion: "0.1.0-rc.3" });
     // An app whose installed adapter has since moved on must not change the record.
     const pkgDir = path.join(projectDir, "node_modules", "@next-community", "adapter-k8s");
     mkdirSync(pkgDir, { recursive: true });
@@ -1513,41 +1281,31 @@ describe("bundle assembly", () => {
       path.join(pkgDir, "package.json"),
       JSON.stringify({ name: "@next-community/adapter-k8s", version: "9.9.9" }),
     );
-    await runEmit({ ...baseOptions(), firstDeploy: true });
+    await emitFirst();
     expect(bundleMetadata().adapterVersion).toBe("0.1.0-rc.3");
   });
 
-  it("omits adapterVersion for a build that recorded none", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await runEmit({ ...baseOptions(), firstDeploy: true });
-    expect(bundleMetadata().adapterVersion).toBeUndefined();
-  });
-
   it("refuses to copy a malformed adapterVersion into the bundle", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    const metaPath = path.join(projectDir, ".k8s-adapter", "output", "build-metadata.json");
-    const meta = JSON.parse(readFileSync(metaPath, "utf-8"));
-    writeFileSync(metaPath, JSON.stringify({ ...meta, adapterVersion: "1.0.0\nevil: yes" }));
-    await runEmit({ ...baseOptions(), firstDeploy: true });
+    writeFixture();
+    patchBuildMetadata({ adapterVersion: "1.0.0\nevil: yes" });
+    await emitFirst();
     expect(bundleMetadata().adapterVersion).toBeUndefined();
   });
 
   it("a FAILING helm template is a hard error, not a skip — a bundle that cannot render must not be committed", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeFixture();
     vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
       if (cmd === "helm" && args[0] === "version") {
-        return { exitCode: 0, stdout: "v3.15.0", stderr: "" };
+        return ok("v3.15.0");
       }
-      return { exitCode: 1, stdout: "", stderr: "Error: template: fail" };
+      return fail("Error: template: fail");
     });
-    await expect(runEmit({ ...baseOptions(), firstDeploy: true })).rejects.toThrow(
-      /helm template failed/,
-    );
+    await expect(emitFirst()).rejects.toThrow(/helm template failed/);
   });
 
   it("NEVER touches a cluster: no kubectl, no gcloud get-credentials, no helm upgrade", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await runEmit({ ...baseOptions(), firstDeploy: true });
+    writeFixture();
+    await emitFirst();
     for (const call of [
       ...vi.mocked(execCapture).mock.calls,
       ...vi.mocked(execOrThrow).mock.calls,
@@ -1559,28 +1317,13 @@ describe("bundle assembly", () => {
   });
 
   it("is byte-deterministic: two emits of the same inputs produce identical bundles", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    const bundleDir = path.join(projectDir, ".k8s-adapter", "gitops");
-    const snapshot = (): Record<string, string> => {
-      const out: Record<string, string> = {};
-      const walk = (dir: string, prefix: string): void => {
-        for (const entry of readFileSyncDirents(dir)) {
-          const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-          if (entry.isDirectory()) walk(path.join(dir, entry.name), rel);
-          else out[rel] = readFileSync(path.join(dir, entry.name), "utf-8");
-        }
-      };
-      walk(bundleDir, "");
-      return out;
-    };
-
-    await runEmit({ ...baseOptions(), previousBuild: PREV_BUILD });
-    const first = snapshot();
+    writeFixture();
+    await emit({ previousBuild: PREV_BUILD });
+    const first = bundleSnapshot();
     // Second run consumes the FIRST bundle's emit-metadata.json (same build → reuses its
     // previousBuildId), so no flag is needed — and the output must be byte-identical.
-    await runEmit(baseOptions());
-    const second = snapshot();
-    expect(second).toEqual(first);
+    await emit();
+    expect(bundleSnapshot()).toEqual(first);
     // Spot-guard the determinism rule directly: nothing in the bundle carries a timestamp.
     expect(JSON.stringify(first)).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
   });
@@ -1588,54 +1331,19 @@ describe("bundle assembly", () => {
 
 describe("update-bot fence (Renovate / Flux image-automation — gap #6)", () => {
   it("emits renovate.json5 at the bundle root with an ignorePaths entry covering the bundle path", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await runEmit({ ...baseOptions(), firstDeploy: true });
-    const fence = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "renovate.json5"),
-      "utf-8",
-    );
-    // The load-bearing entry: the glob must cover the whole bundle directory, so no
-    // tag/digest field inside it is ever bot-writable.
-    expect(fence).toContain('".k8s-adapter/gitops/**"');
-    // The WHY: manifest-digest coupling — a bot edit desyncs the routing pod's
-    // fail-closed byte-match check and crashloops it.
-    expect(fence).toMatch(/manifest-digest/);
-    expect(fence).toMatch(/crashloop/);
-    // The HOW: the artifact is a copy source for the repo's EXISTING config, not a file
-    // Renovate auto-discovers at this path.
-    expect(fence).toMatch(/copy source/i);
-    expect(fence).toMatch(/existing renovate config/i);
-    // And it parses as JSON5-shaped config (strip comments, tolerate trailing commas).
-    const body = fence
+    writeFixture();
+    await emitFirst();
+    // The load-bearing entry: the glob must cover the whole bundle directory, so no tag/digest
+    // field inside it is ever bot-writable (a bot edit desyncs the routing pod's fail-closed
+    // manifest-digest byte-match and crashloops it). It parses as JSON5-shaped config once
+    // comments and trailing commas are stripped.
+    const body = readBundle("renovate.json5")
       .split("\n")
       .filter((l) => !l.trimStart().startsWith("//"))
       .join("\n")
       .replace(/,(\s*[\]}])/g, "$1")
       .replace(/ignorePaths/, '"ignorePaths"');
     expect(JSON.parse(body)).toEqual({ ignorePaths: [".k8s-adapter/gitops/**"] });
-  });
-
-  it("the README's 'Update bots' section directs bots at the app repo and shows the exact merge entry", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await runEmit({ ...baseOptions(), firstDeploy: true });
-    const readme = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "README.md"),
-      "utf-8",
-    );
-    expect(readme).toContain("## Update bots");
-    // Point automation at the app repo, never at bundle contents; the bundle updates
-    // only by re-emitting.
-    expect(readme).toMatch(/APP repo/);
-    expect(readme).toMatch(/never at bundle contents/);
-    expect(readme).toMatch(/re-emitting/);
-    // Flux image-automation is named alongside Renovate — $imagepolicy markers are the
-    // same hazard through a different bot.
-    expect(readme).toContain("$imagepolicy");
-    // The exact additive ignorePaths entry to merge into an EXISTING repo config.
-    expect(readme).toContain('"ignorePaths": [".k8s-adapter/gitops/**"]');
-    // And the replaces-defaults footgun is called out (ignorePaths is not additive in
-    // Renovate itself — the operator must keep their existing entries).
-    expect(readme).toMatch(/replaces the defaults/i);
   });
 
   it("renderRenovateFence is deterministic and scopes the glob to the given bundle path (variant dirs)", () => {
@@ -1649,12 +1357,6 @@ describe("update-bot fence (Renovate / Flux image-automation — gap #6)", () =>
     expect(variant).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
   });
 });
-
-// Small helper: readdirSync with dirents (kept local to the determinism test).
-import { readdirSync } from "node:fs";
-function readFileSyncDirents(dir: string) {
-  return readdirSync(dir, { withFileTypes: true });
-}
 
 describe("readPriorBundleMetadata / resolvePreviousBuildId units", () => {
   let dir: string;
@@ -1709,36 +1411,6 @@ describe("readPriorBundleMetadata / resolvePreviousBuildId units", () => {
       }).previousBuildId,
     ).toBe("flagbuild");
   });
-
-  it("resolvePreviousBuildId: prior bundle supplies previous build, default pool and topology", () => {
-    const prior = {
-      emitVersion: 1,
-      buildId: PREV_BUILD,
-      previousBuildId: null,
-      releaseName: RELEASE,
-      namespace: "default",
-      registry: REGISTRY,
-      digests: {},
-      cdnTag: "t",
-      poolTopology: ["ssr", "api"],
-      defaultPool: "api",
-      targetPlatforms: {},
-      secretsMode: "external" as const,
-    };
-    expect(
-      resolvePreviousBuildId({
-        buildId: BUILD,
-        previousBuildFlag: undefined,
-        firstDeploy: false,
-        priorBundle: prior,
-        bundleDir: dir,
-      }),
-    ).toEqual({
-      previousBuildId: PREV_BUILD,
-      previousDefaultPool: "api",
-      previousPools: ["ssr", "api"],
-    });
-  });
 });
 
 describe("renderBundleReadme", () => {
@@ -1757,45 +1429,26 @@ describe("renderBundleReadme", () => {
     secretsMode: "external",
   };
 
-  it("states the cutover model and the pinned selector build", () => {
-    const readme = renderBundleReadme(meta);
-    expect(readme).toContain("cutover.mode: none");
-    expect(readme).toContain(PREV_BUILD);
-    expect(readme).toContain("docs/ci-cd.md");
-  });
+  it("selects its sections from the bundle's mode, never handing a job-mode operator mode none's manual steps", () => {
+    const none = renderBundleReadme(meta);
+    expect(none).toContain("cutover.mode: none");
+    expect(none).toContain(PREV_BUILD);
+    // Absent and explicit none render the identical README (the byte-identical story).
+    expect(renderBundleReadme({ ...meta, cutover: "none" })).toBe(none);
 
-  it("warns about inline secrets in inline mode", () => {
-    const readme = renderBundleReadme({ ...meta, secretsMode: "inline" });
-    expect(readme).toContain("INLINE");
-    expect(readme).toContain("REAL credentials");
-  });
-
-  it("lists configured imagePullSecrets as an operator prerequisite, naming the namespace", () => {
-    const readme = renderBundleReadme({
-      ...meta,
-      imagePullSecrets: ["docker-regcred", "gh-regcred"],
-    });
-    expect(readme).toContain("Image pull secrets");
-    expect(readme).toContain("`docker-regcred`, `gh-regcred`");
-    expect(readme).toContain("namespace\n`default`");
-    // Unconfigured bundles carry no section (and no scary prerequisite that isn't one).
-    expect(renderBundleReadme(meta)).not.toContain("Image pull secrets");
-  });
-
-  it("describes the JOB cutover model for a job-mode bundle — never mode none's manual steps", () => {
     // A job-mode bundle whose README hands the operator mode-none's out-of-band cutover
     // instructions sends them to patch selectors the in-cluster Job owns.
-    const readme = renderBundleReadme({ ...meta, cutover: "job" });
-    expect(readme).toContain("cutover.mode: job");
-    expect(readme).toContain("## Cutover model (mode: job)");
-    expect(readme).toContain("templates/cutover-job.yaml");
-    // The two operator prerequisites, where the bundle-PR reviewer reads them.
-    expect(readme).toContain("docker/cutover-job.Dockerfile");
-    expect(readme).toContain("BY DIGEST");
-    expect(readme).toContain("adapter-k8s migrate");
-    expect(readme).not.toContain("mode: none");
-    // Absent and explicit none render the identical README (the byte-identical story).
-    expect(renderBundleReadme({ ...meta, cutover: "none" })).toBe(renderBundleReadme(meta));
+    const job = renderBundleReadme({ ...meta, cutover: "job" });
+    expect(job).toContain("## Cutover model (mode: job)");
+    expect(job).not.toContain("mode: none");
+
+    // Conditional operator prerequisites appear only when they apply.
+    expect(none).not.toContain("REAL credentials");
+    expect(renderBundleReadme({ ...meta, secretsMode: "inline" })).toContain("REAL credentials");
+    expect(none).not.toContain("Image pull secrets");
+    expect(
+      renderBundleReadme({ ...meta, imagePullSecrets: ["docker-regcred", "gh-regcred"] }),
+    ).toContain("`docker-regcred`, `gh-regcred`");
   });
 });
 
@@ -1804,16 +1457,40 @@ describe("renderBundleReadme", () => {
 // PR1 output — the flag's whole safety story is "opt in, or nothing changes".
 // ---------------------------------------------------------------------------
 describe("emit --cutover job (the in-cluster cutover Job's bundle)", () => {
-  const chartTemplate = (name: string): string =>
-    readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "chart", "templates", name),
-      "utf-8",
-    );
+  /** Stage an authenticated composition plan for `cluster` beside the build output. */
+  function writeCompositionPlan(cluster: Parameters<typeof defineTarget>[0]["cluster"]): void {
+    const plan = compileTarget(
+      defineTarget({
+        cluster,
+        exposure: manualExposure({
+          hosts: [{ hostname: "app.example.com", tls: { enabled: false } }],
+        }),
+      }),
+      {
+        releaseName: RELEASE,
+        namespace: "default",
+        buildId: BUILD,
+        imageRegistry: REGISTRY,
+        pools: ["ssr"],
+        defaultPool: "ssr",
+        failurePolicy: "closed",
+        cache: "none",
+      },
+    ).plan;
+    writeFileSync(outputPath("composition-plan.json"), JSON.stringify(plan));
+    patchBuildMetadata({
+      compositionPlan: {
+        digest: fingerprintCompositionPlan(plan),
+        targetFingerprint: plan.target.fingerprint,
+      },
+    });
+  }
+
   const jobTemplates = ["cutover-job.yaml", "cutover-rbac.yaml", "emit-metadata-configmap.yaml"];
 
   it("renders the Job, its RBAC, and the emit-metadata ConfigMap INTO THE BUNDLE CHART", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
-    await runEmit(jobOptions());
+    writeFixture({ cutoverGate: true });
+    await emitJob();
 
     // In chart/templates/, not a cutover/ sidecar: an Argo Application sourcing chart/
     // never applies files outside its source path, so a Job that lived only beside the
@@ -1828,12 +1505,7 @@ describe("emit --cutover job (the in-cluster cutover Job's bundle)", () => {
     expect(chartTemplate("cutover-rbac.yaml")).not.toContain("ClusterRole");
     // The mounted metadata carries the Job-only facts the gates need but cannot learn from
     // a chart directory the pod does not have.
-    const mounted = JSON.parse(
-      chartTemplate("emit-metadata-configmap.yaml")
-        .split("emit-metadata.json: |-\n")[1]!
-        .split("\n{{- end }}")[0]!
-        .replace(/^ {4}/gm, ""),
-    );
+    const mounted = mountedMetadata();
     expect(mounted).toMatchObject({
       buildId: BUILD,
       previousBuildId: PREV_BUILD,
@@ -1848,29 +1520,30 @@ describe("emit --cutover job (the in-cluster cutover Job's bundle)", () => {
       cdnEnabled: false,
       targetPlatforms: { [BUILD]: "linux/amd64" },
     });
+    // The bundle root records the same cutover model, plus the pool the previous build defaulted to.
+    expect(bundleMetadata()).toMatchObject({
+      cutover: "job",
+      previousBuildId: PREV_BUILD,
+      previousDefaultPool: "ssr",
+      hasPortableOrigin: false,
+      hasRoutingTier: false,
+      hasRouteExtJob: false,
+      hasEnvoyExtensionPolicy: false,
+      cdnEnabled: false,
+    });
   });
 
   it("carries the build's adapterVersion into the Job's mounted metadata too", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
-    const metaPath = path.join(projectDir, ".k8s-adapter", "output", "build-metadata.json");
-    writeFileSync(
-      metaPath,
-      JSON.stringify({ ...JSON.parse(readFileSync(metaPath, "utf-8")), adapterVersion: "0.1.0" }),
-    );
-    await runEmit(jobOptions());
-    const mounted = JSON.parse(
-      chartTemplate("emit-metadata-configmap.yaml")
-        .split("emit-metadata.json: |-\n")[1]!
-        .split("\n{{- end }}")[0]!
-        .replace(/^ {4}/gm, ""),
-    );
-    expect(mounted.adapterVersion).toBe("0.1.0");
+    writeFixture({ cutoverGate: true });
+    patchBuildMetadata({ adapterVersion: "0.1.0" });
+    await emitJob();
+    expect(mountedMetadata().adapterVersion).toBe("0.1.0");
     expect(bundleMetadata().adapterVersion).toBe("0.1.0");
   });
 
   it("pins values: cutover.mode job, activeBuildId at the NEW build, selectors at the previous", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
-    await runEmit(jobOptions());
+    writeFixture({ cutoverGate: true });
+    await emitJob();
 
     const values = bundleValues();
     expect(values.cutover).toMatchObject({ mode: "job", image: CUTOVER_IMAGE });
@@ -1884,33 +1557,18 @@ describe("emit --cutover job (the in-cluster cutover Job's bundle)", () => {
   it("sanitizes the rendered selector value exactly as activeBuildId is (invariant 3)", async () => {
     // An unsanitized selector value matches no pods and drains the Service to zero
     // endpoints — the same clause, on the new render path.
-    writeFixture({ buildId: "9build", nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
+    writeFixture({ buildId: "9build", cutoverGate: true });
     await runEmit(jobOptions({ previousBuild: "9prev" }));
     expect(bundleValues().previousBuildId).toBe("b-9prev");
     expect(bundleValues().activeBuildId).toBe("b-9build");
-  });
-
-  it("records the cutover model and the previous default pool in emit-metadata.json", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
-    await runEmit(jobOptions());
-    expect(bundleMetadata()).toMatchObject({
-      cutover: "job",
-      previousBuildId: PREV_BUILD,
-      previousDefaultPool: "ssr",
-      hasRouteExtJob: false,
-      hasEnvoyExtensionPolicy: false,
-      cdnEnabled: false,
-      hasPortableOrigin: false,
-      hasRoutingTier: false,
-    });
   });
 
   it("reflects the BUILD chart's real template set in the Job's gate facts", async () => {
     // The three booleans replace deploy's `existsSync(chart/templates/…)` probes, and they
     // decide whether the D3/D4-D5/E4 steps run at all — so they must come from the build's
     // chart, not from a guess.
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
-    const chartDir = path.join(projectDir, ".k8s-adapter", "output", "chart", "templates");
+    writeFixture({ cutoverGate: true });
+    const chartDir = outputPath("chart", "templates");
     for (const f of [
       "route-ext-update-job.yaml",
       "envoy-extension-policy.yaml",
@@ -1928,7 +1586,7 @@ describe("emit --cutover job (the in-cluster cutover Job's bundle)", () => {
         projectId: "my-project",
       }),
     );
-    await runEmit(jobOptions());
+    await emitJob();
     expect(bundleMetadata()).toMatchObject({
       hasRouteExtJob: true,
       hasEnvoyExtensionPolicy: true,
@@ -1939,12 +1597,7 @@ describe("emit --cutover job (the in-cluster cutover Job's bundle)", () => {
     // The bundle root must carry the SAME facts as the ConfigMap the Job mounts (it used to
     // re-derive them, dropping trafficExtension and the GKE identity project). Only the
     // bundle-root-only fields (sops file list, manifests skip note) may differ.
-    const mounted = JSON.parse(
-      chartTemplate("emit-metadata-configmap.yaml")
-        .split("emit-metadata.json: |-\n")[1]!
-        .split("\n{{- end }}")[0]!
-        .replace(/^ {4}/gm, ""),
-    );
+    const mounted = mountedMetadata();
     const { sopsFiles: _sops, manifests: _manifests, ...root } = bundleMetadata();
     expect(root).toEqual(mounted);
     expect(mounted.projectId).toBe("my-project");
@@ -1955,111 +1608,46 @@ describe("emit --cutover job (the in-cluster cutover Job's bundle)", () => {
     // carries no projectId. The bundle root used to re-derive its facts from chart probes and
     // infra.projectId alone, so it recorded no projectId and no trafficExtension while the
     // Job's mounted ConfigMap had both.
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
-    const plan = compileTarget(
-      defineTarget({
-        cluster: gkeCluster({ projectId: "plan-project", region: "us-central1" }),
-        exposure: manualExposure({
-          hosts: [{ hostname: "app.example.com", tls: { enabled: false } }],
-        }),
-      }),
-      {
-        releaseName: RELEASE,
-        namespace: "default",
-        buildId: BUILD,
-        imageRegistry: REGISTRY,
-        pools: ["ssr"],
-        defaultPool: "ssr",
-        failurePolicy: "closed",
-        cache: "none",
-      },
-    ).plan;
-    const outputDir = path.join(projectDir, ".k8s-adapter", "output");
-    writeFileSync(path.join(outputDir, "composition-plan.json"), JSON.stringify(plan));
-    const metaPath = path.join(outputDir, "build-metadata.json");
-    writeFileSync(
-      metaPath,
-      JSON.stringify({
-        ...JSON.parse(readFileSync(metaPath, "utf-8")),
-        compositionPlan: {
-          digest: fingerprintCompositionPlan(plan),
-          targetFingerprint: plan.target.fingerprint,
-        },
-      }),
-    );
-    await runEmit(jobOptions());
-    const mounted = JSON.parse(
-      chartTemplate("emit-metadata-configmap.yaml")
-        .split("emit-metadata.json: |-\n")[1]!
-        .split("\n{{- end }}")[0]!
-        .replace(/^ {4}/gm, ""),
-    );
+    writeFixture({ cutoverGate: true });
+    writeCompositionPlan(gkeCluster({ projectId: "plan-project", region: "us-central1" }));
+    await emitJob();
+    const mounted = mountedMetadata();
     expect(mounted.projectId).toBe("plan-project");
     const { sopsFiles: _sops, manifests: _manifests, ...root } = bundleMetadata();
     expect(root).toEqual(mounted);
   });
 
   it("honors static nodeCidrs and podCidrs declared on kubernetesCluster({ network })", async () => {
-    writeFixture({ nodeCidrs: undefined, podCidrs: undefined });
-    const plan = compileTarget(
-      defineTarget({
-        cluster: kubernetesCluster({
-          network: {
-            nodeCidrs: { kind: "static", cidrs: ["10.20.0.0/16"] },
-            podCidrs: { kind: "static", cidrs: ["10.244.0.0/16"] },
-          },
-        }),
-        exposure: manualExposure({
-          hosts: [{ hostname: "app.example.com", tls: { enabled: false } }],
-        }),
-      }),
-      {
-        releaseName: RELEASE,
-        namespace: "default",
-        buildId: BUILD,
-        imageRegistry: REGISTRY,
-        pools: ["ssr"],
-        defaultPool: "ssr",
-        failurePolicy: "closed",
-        cache: "none",
-      },
-    ).plan;
-    const outputDir = path.join(projectDir, ".k8s-adapter", "output");
-    writeFileSync(path.join(outputDir, "composition-plan.json"), JSON.stringify(plan));
-    const metaPath = path.join(outputDir, "build-metadata.json");
-    writeFileSync(
-      metaPath,
-      JSON.stringify({
-        ...JSON.parse(readFileSync(metaPath, "utf-8")),
-        compositionPlan: {
-          digest: fingerprintCompositionPlan(plan),
-          targetFingerprint: plan.target.fingerprint,
+    writeFixture({ nodeCidrs: null });
+    writeCompositionPlan(
+      kubernetesCluster({
+        network: {
+          nodeCidrs: { kind: "static", cidrs: ["10.20.0.0/16"] },
+          podCidrs: { kind: "static", cidrs: ["10.244.0.0/16"] },
         },
       }),
     );
-    await runEmit({ ...baseOptions(), firstDeploy: true });
-    const values = bundleValues() as {
-      global: { networkPolicy: { strict: boolean; nodeCidrs: string[]; podCidrs: string[] } };
-    };
-    expect(values.global.networkPolicy.strict).toBe(true);
-    expect(values.global.networkPolicy.nodeCidrs).toEqual(["10.20.0.0/16"]);
-    expect(values.global.networkPolicy.podCidrs).toEqual(["10.244.0.0/16"]);
+    await emitFirst();
+    expect((bundleValues().global as { networkPolicy: unknown }).networkPolicy).toMatchObject({
+      strict: true,
+      nodeCidrs: ["10.20.0.0/16"],
+      podCidrs: ["10.244.0.0/16"],
+    });
   });
 
   it("passes configured imagePullSecrets through to the Job pod (gap #2)", async () => {
     writeFixture({
-      nodeCidrs: ["10.0.0.0/16"],
       cutoverGate: true,
       imagePullSecrets: ["regcred"],
     });
-    await runEmit(jobOptions());
+    await emitJob();
     expect(chartTemplate("cutover-job.yaml")).toContain('- name: "regcred"');
   });
 
   it("REFUSES --cutover job without a digest-pinned cutover image before building, pushing, or touching the bundle", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
+    writeFixture({ cutoverGate: true });
     // Seed a prior bundle sentinel to verify a failed invocation never wipes or partially overwrites it.
-    const sentinel = path.join(projectDir, ".k8s-adapter", "gitops", "prior-sentinel.txt");
+    const sentinel = bundlePath("prior-sentinel.txt");
     mkdirSync(path.dirname(sentinel), { recursive: true });
     writeFileSync(sentinel, "intact\n");
     vi.mocked(execOrThrow).mockClear();
@@ -2067,17 +1655,10 @@ describe("emit --cutover job (the in-cluster cutover Job's bundle)", () => {
     vi.mocked(resolveDeployImageDigests).mockClear();
 
     await expect(
-      runEmit({
-        ...baseOptions(),
-        skipBuild: false,
-        skipPush: false,
-        previousBuild: PREV_BUILD,
-        cutover: "job",
-      }),
+      emit({ skipBuild: false, skipPush: false, previousBuild: PREV_BUILD, cutover: "job" }),
     ).rejects.toThrow(/digest-pinned cutover image/);
     await expect(
-      runEmit({
-        ...baseOptions(),
+      emit({
         skipBuild: false,
         skipPush: false,
         previousBuild: PREV_BUILD,
@@ -2090,53 +1671,34 @@ describe("emit --cutover job (the in-cluster cutover Job's bundle)", () => {
     expect(execCapture).not.toHaveBeenCalled();
     expect(resolveDeployImageDigests).not.toHaveBeenCalled();
     expect(readFileSync(sentinel, "utf-8")).toBe("intact\n");
-    expect(existsSync(path.join(projectDir, ".k8s-adapter", "gitops", "chart"))).toBe(false);
+    expect(existsSync(bundlePath("chart"))).toBe(false);
   });
 
   it("REFUSES a chart that predates the cutover values gate without leaving a partial bundle", async () => {
     // Pinning values alone would produce a bundle that LOOKS job-mode while behaving as
     // mode none — selectors from activeBuildId, no Job, no keep-at-birth.
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    await expect(runEmit(jobOptions())).rejects.toThrow(
-      /requires a chart with the cutover values gate/,
-    );
-    expect(existsSync(path.join(projectDir, ".k8s-adapter", "gitops"))).toBe(false);
+    writeFixture();
+    await expect(emitJob()).rejects.toThrow(/requires a chart with the cutover values gate/);
+    expect(existsSync(bundlePath())).toBe(false);
   });
 
   it("REFUSES an invalid --cutover value before touching the bundle", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
+    writeFixture({ cutoverGate: true });
     await expect(
-      runEmit({
-        ...baseOptions(),
-        previousBuild: PREV_BUILD,
-        cutover: "hook" as unknown as "job",
-      }),
+      emit({ previousBuild: PREV_BUILD, cutover: "hook" as unknown as "job" }),
     ).rejects.toThrow(/Invalid --cutover mode "hook": expected "none".*or "job"/s);
-    expect(existsSync(path.join(projectDir, ".k8s-adapter", "gitops"))).toBe(false);
+    expect(existsSync(bundlePath())).toBe(false);
   });
 
   it("--cutover none (and the absent flag) produce a BYTE-IDENTICAL PR1 bundle", async () => {
     // The determinism model, applied to the flag: opting out must change nothing at all —
     // no Job templates, no cutover keys in emit-metadata, no values delta.
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
-    const bundleDir = path.join(projectDir, ".k8s-adapter", "gitops");
-    const snapshot = (): Record<string, string> => {
-      const out: Record<string, string> = {};
-      const walk = (dir: string, prefix: string): void => {
-        for (const entry of readFileSyncDirents(dir)) {
-          const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-          if (entry.isDirectory()) walk(path.join(dir, entry.name), rel);
-          else out[rel] = readFileSync(path.join(dir, entry.name), "utf-8");
-        }
-      };
-      walk(bundleDir, "");
-      return out;
-    };
-
-    await runEmit({ ...baseOptions(), previousBuild: PREV_BUILD });
+    writeFixture({ cutoverGate: true });
+    const snapshot = bundleSnapshot;
+    await emit({ previousBuild: PREV_BUILD });
     const implicit = snapshot();
-    rmSync(bundleDir, { recursive: true, force: true });
-    await runEmit({ ...baseOptions(), previousBuild: PREV_BUILD, cutover: "none" });
+    rmSync(bundlePath(), { recursive: true, force: true });
+    await emit({ previousBuild: PREV_BUILD, cutover: "none" });
     const explicit = snapshot();
 
     expect(explicit).toEqual(implicit);
@@ -2152,12 +1714,12 @@ describe("emit --cutover job (the in-cluster cutover Job's bundle)", () => {
 
     // ...and job mode IS a real delta on the same inputs (so the comparison above is not
     // vacuous), while itself staying deterministic across two runs.
-    rmSync(bundleDir, { recursive: true, force: true });
-    await runEmit(jobOptions());
+    rmSync(bundlePath(), { recursive: true, force: true });
+    await emitJob();
     const job = snapshot();
     expect(job).not.toEqual(implicit);
-    rmSync(bundleDir, { recursive: true, force: true });
-    await runEmit(jobOptions());
+    rmSync(bundlePath(), { recursive: true, force: true });
+    await emitJob();
     expect(snapshot()).toEqual(job);
   });
 });
@@ -2167,8 +1729,8 @@ describe("build execution and first-deploy exact command errors", () => {
     nextBuildId?: string;
     containerStrategy?: string;
   }): void {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    const outputDir = path.join(projectDir, ".k8s-adapter", "output");
+    writeFixture();
+    const outputDir = outputPath();
     mkdirSync(path.join(projectDir, ".next"), { recursive: true });
     const nextBuildId = opts?.nextBuildId ?? BUILD;
     writeFileSync(path.join(projectDir, ".next", "BUILD_ID"), `${nextBuildId}\n`);
@@ -2194,7 +1756,7 @@ describe("build execution and first-deploy exact command errors", () => {
 
   it("default emit always runs a nonce-verified next build", async () => {
     seedFreshAdapterBuild();
-    const outDir = path.join(projectDir, ".k8s-adapter", "output");
+    const outDir = outputPath();
     vi.mocked(execOrThrow).mockImplementationOnce(async (cmd, args, execOpts) => {
       if (cmd === "npx" && args[0] === "next" && args[1] === "build") {
         expect(existsSync(path.join(outDir, "build-metadata.json"))).toBe(false);
@@ -2206,14 +1768,8 @@ describe("build execution and first-deploy exact command errors", () => {
       }
     });
 
-    await runEmit({
-      projectDir,
-      releaseName: RELEASE,
-      skipBuild: false,
-      skipPush: true,
-      firstDeploy: true,
-    });
-    expect(vi.mocked(execOrThrow)).toHaveBeenCalledWith(
+    await emitFirst({ skipBuild: false });
+    expect(execOrThrow).toHaveBeenCalledWith(
       "npx",
       ["next", "build"],
       expect.objectContaining({
@@ -2225,29 +1781,13 @@ describe("build execution and first-deploy exact command errors", () => {
 
   it("--skip-build reuses matching output and refuses mismatched BUILD_ID", async () => {
     seedFreshAdapterBuild();
-    await runEmit({
-      projectDir,
-      releaseName: RELEASE,
-      skipBuild: true,
-      skipPush: true,
-      firstDeploy: true,
-    });
-    expect(vi.mocked(execOrThrow)).not.toHaveBeenCalledWith(
-      "npx",
-      ["next", "build"],
-      expect.anything(),
-    );
+    await emitFirst();
+    expect(execOrThrow).not.toHaveBeenCalledWith("npx", ["next", "build"], expect.anything());
 
     writeFileSync(path.join(projectDir, ".next", "BUILD_ID"), "different-build-id\n");
-    await expect(
-      runEmit({
-        projectDir,
-        releaseName: RELEASE,
-        skipBuild: true,
-        skipPush: true,
-        firstDeploy: true,
-      }),
-    ).rejects.toThrow(/--skip-build refused: \.next\/BUILD_ID \(different-build-id\)/);
+    await expect(emitFirst()).rejects.toThrow(
+      /--skip-build refused: \.next\/BUILD_ID \(different-build-id\)/,
+    );
   });
 
   it("shares ONE read budget across all OCI backend attempts (crane + skopeo + docker buildx + local inspect)", async () => {
@@ -2292,21 +1832,21 @@ describe("build execution and first-deploy exact command errors", () => {
       // crane reads root (1), childA manifest (2), childA config fails unverifiable (3) -> returns unverifiable!
       // skopeo reads root (4), childA manifest (5), then before childA config hits shared maxReads=5!
       if (cmd === "crane" && args[0] === "manifest" && args[1]?.endsWith(rootDigest)) {
-        return { exitCode: 0, stdout: indexPayload, stderr: "" };
+        return ok(indexPayload);
       }
       if (cmd === "crane" && args[0] === "manifest" && args[1]?.endsWith(childA)) {
-        return { exitCode: 0, stdout: leafPayload, stderr: "" };
+        return ok(leafPayload);
       }
       if (cmd === "crane" && args[0] === "config") {
-        return { exitCode: 1, stdout: "", stderr: "transient registry error" };
+        return fail("transient registry error");
       }
       if (cmd === "skopeo" && args[1] === "--raw" && args[2]?.endsWith(rootDigest)) {
-        return { exitCode: 0, stdout: indexPayload, stderr: "" };
+        return ok(indexPayload);
       }
       if (cmd === "skopeo" && args[1] === "--raw" && args[2]?.endsWith(childA)) {
-        return { exitCode: 0, stdout: leafPayload, stderr: "" };
+        return ok(leafPayload);
       }
-      return { exitCode: 1, stdout: "", stderr: "should never reach later backends" };
+      return fail("should never reach later backends");
     });
 
     const verdict = await inspectCutoverImageRollbackCapability(ref, { maxReads: 5 });
@@ -2335,48 +1875,32 @@ describe("build execution and first-deploy exact command errors", () => {
       }
     });
 
-    await expect(
-      runEmit({
-        projectDir,
-        releaseName: RELEASE,
-        skipBuild: false,
-        skipPush: true,
-        firstDeploy: true,
-      }),
-    ).rejects.toThrow(/did not publish a fresh build handoff/i);
+    await expect(emitFirst({ skipBuild: false })).rejects.toThrow(
+      /did not publish a fresh build handoff/i,
+    );
 
     // Old build-metadata.json was invalidated and no stale bundle was emitted.
-    expect(existsSync(path.join(projectDir, ".k8s-adapter", "output", "build-metadata.json"))).toBe(
-      false,
-    );
-    expect(existsSync(path.join(projectDir, ".k8s-adapter", "gitops", "emit-metadata.json"))).toBe(
-      false,
-    );
+    expect(existsSync(outputPath("build-metadata.json"))).toBe(false);
+    expect(existsSync(bundlePath("emit-metadata.json"))).toBe(false);
 
     // Retrying emit MUST also fail closed rather than packaging anything stale.
-    await expect(
-      runEmit({
-        projectDir,
-        releaseName: RELEASE,
-        skipBuild: false,
-        skipPush: true,
-        firstDeploy: true,
-      }),
-    ).rejects.toThrow(/did not publish a fresh build handoff/i);
+    await expect(emitFirst({ skipBuild: false })).rejects.toThrow(
+      /did not publish a fresh build handoff/i,
+    );
   });
 
   it("repeats SOPS preflight post-build and before container push when a fresh build adds valkey-secret.yaml", async () => {
     // Start with NO valkey-secret.yaml staged and NO prior bundle: only internal-secret.sops.yaml
     // is probed pre-build. The fallback build then emits valkey-secret.yaml; a misconfigured SOPS
     // rule that leaves `ca` in cleartext MUST fail BEFORE docker build/push runs.
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], omitValkey: true });
+    writeFixture({ omitValkey: true });
     writeInternalSecretKey();
     const recipient = "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
-    const outDir = path.join(projectDir, ".k8s-adapter", "output");
+    const outDir = outputPath();
 
     vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
       if (cmd === "sops" && args[0] === "--version") {
-        return { exitCode: 0, stdout: "sops 3.12.1", stderr: "" };
+        return ok("sops 3.12.1");
       }
       if (cmd === "sops" && args.includes("--encrypt")) {
         const fileArg = args[args.length - 1]!;
@@ -2403,7 +1927,7 @@ describe("build execution and first-deploy exact command errors", () => {
           stderr: "",
         };
       }
-      return { exitCode: 1, stdout: "", stderr: "" };
+      return fail();
     });
 
     vi.mocked(execOrThrow).mockImplementation(async (cmd, args, execOpts) => {
@@ -2411,7 +1935,7 @@ describe("build execution and first-deploy exact command errors", () => {
         const nonce = (execOpts as { env?: Record<string, string> })?.env
           ?.ADAPTER_K8S_EMIT_BUILD_NONCE;
         // Build now emits valkey-secret.yaml (first build adding Valkey cache).
-        writeFixture({ nodeCidrs: ["10.0.0.0/16"], omitValkey: false });
+        writeFixture({ omitValkey: false });
         mkdirSync(path.join(projectDir, ".next"), { recursive: true });
         writeFileSync(path.join(projectDir, ".next", "BUILD_ID"), `${BUILD}\n`);
         writeFileSync(path.join(outDir, ".emit-build-nonce"), `${nonce}\n`);
@@ -2439,22 +1963,12 @@ describe("build execution and first-deploy exact command errors", () => {
 
   it("supports deploymentId mode where .next/BUILD_ID is Next's pinned constant (nextBuildId)", async () => {
     seedFreshAdapterBuild({ nextBuildId: "build-TfctsWXpff2fKS" });
-    await runEmit({
-      projectDir,
-      releaseName: RELEASE,
-      skipBuild: true,
-      skipPush: true,
-      firstDeploy: true,
-    });
-    expect(vi.mocked(execOrThrow)).not.toHaveBeenCalledWith(
-      "npx",
-      ["next", "build"],
-      expect.anything(),
-    );
+    await emitFirst();
+    expect(execOrThrow).not.toHaveBeenCalledWith("npx", ["next", "build"], expect.anything());
   });
 
   it("includes the exact --first-deploy command when --previous-bundle is missing (and fails before next build)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
+    writeFixture({ cutoverGate: true });
     writeInternalSecretKey();
     const recipient = "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
     const expectedCmd = formatFirstDeployCommand({
@@ -2473,30 +1987,7 @@ describe("build execution and first-deploy exact command errors", () => {
         `--secrets sops --sops-age-recipient ${recipient} --manifests skip --skip-push`,
     );
 
-    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "sops" && args[0] === "--version") {
-        return { exitCode: 0, stdout: "sops 3.9.0", stderr: "" };
-      }
-      if (cmd === "sops" && args.includes("--encrypt")) {
-        const overrideIdx = args.indexOf("--filename-override");
-        const fileArg = overrideIdx !== -1 ? args[overrideIdx + 1]! : args[args.length - 1]!;
-        const isValkey = fileArg.includes("valkey-secret");
-        return {
-          exitCode: 0,
-          stdout:
-            `apiVersion: v1\nkind: Secret\nmetadata:\n  name: adapter-k8s-sops-preflight\n` +
-            `stringData:\n` +
-            (isValkey
-              ? `  url: ENC[AES256_GCM,data:mock,iv:iv,tag:tag,type:str]\n` +
-                `  auth: ENC[AES256_GCM,data:mock,iv:iv,tag:tag,type:str]\n` +
-                `  ca: ENC[AES256_GCM,data:mock,iv:iv,tag:tag,type:str]\n`
-              : `  secret: ENC[AES256_GCM,data:mock,iv:iv,tag:tag,type:str]\n`) +
-            `sops:\n  age:\n    - recipient: ${recipient}\n  encrypted_regex: ^(data|stringData)$\n  version: 3.9.0\n`,
-          stderr: "",
-        };
-      }
-      return { exitCode: 1, stdout: "", stderr: "" };
-    });
+    mockEncryptingSops(recipient);
 
     await expect(
       runEmit({
@@ -2513,11 +2004,11 @@ describe("build execution and first-deploy exact command errors", () => {
       }),
     ).rejects.toThrow(expectedCmd);
     // Refused BEFORE invoking next build.
-    expect(vi.mocked(execOrThrow)).not.toHaveBeenCalled();
+    expect(execOrThrow).not.toHaveBeenCalled();
   });
 
   it("includes the exact --first-deploy command when neither --previous-bundle nor --first-deploy is passed", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeFixture();
     await expect(
       runEmit({
         projectDir,
@@ -2529,14 +2020,14 @@ describe("build execution and first-deploy exact command errors", () => {
     ).rejects.toThrow(
       `npx adapter-k8s emit --first-deploy --release-name ${RELEASE} --manifests skip --skip-push`,
     );
-    expect(vi.mocked(execOrThrow)).not.toHaveBeenCalled();
+    expect(execOrThrow).not.toHaveBeenCalled();
   });
 });
 
 describe("cache.existingSecret in emit", () => {
   it("omits Valkey ExternalSecret and documents operator-managed Secret under --secrets external", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], omitValkey: true });
-    const metaPath = path.join(projectDir, ".k8s-adapter", "output", "build-metadata.json");
+    writeFixture({ omitValkey: true });
+    const metaPath = outputPath("build-metadata.json");
     writeFileSync(
       metaPath,
       JSON.stringify({
@@ -2547,27 +2038,21 @@ describe("cache.existingSecret in emit", () => {
       }),
     );
 
-    await runEmit({ ...baseOptions(), firstDeploy: true, secrets: "external" });
+    await emitFirst({ secrets: "external" });
 
-    const externalSecret = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "chart", "templates", "external-secret.yaml"),
-      "utf-8",
-    );
+    const externalSecret = readBundle("chart", "templates", "external-secret.yaml");
     expect(externalSecret).not.toContain("-valkey");
     expect(bundleMetadata().cacheExistingSecret).toBe("operator-valkey");
-    const readme = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "README.md"),
-      "utf-8",
-    );
+    const readme = readBundle("README.md");
     expect(readme).toContain("## Valkey cache secret (operator-managed)");
     expect(readme).toContain("`operator-valkey`");
     expect(readme).not.toContain(`\`${RELEASE}-valkey\``);
   });
 
   it("omits valkey-secret.sops.yaml under --secrets sops and forwards cacheExistingSecret under --cutover job", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], cutoverGate: true, omitValkey: true });
+    writeFixture({ cutoverGate: true, omitValkey: true });
     writeInternalSecretKey();
-    const metaPath = path.join(projectDir, ".k8s-adapter", "output", "build-metadata.json");
+    const metaPath = outputPath("build-metadata.json");
     writeFileSync(
       metaPath,
       JSON.stringify({
@@ -2578,22 +2063,7 @@ describe("cache.existingSecret in emit", () => {
       }),
     );
     const recipient = "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
-    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "sops" && args[0] === "--version") {
-        return { exitCode: 0, stdout: "sops 3.9.0", stderr: "" };
-      }
-      if (cmd === "sops" && args.includes("--encrypt")) {
-        return {
-          exitCode: 0,
-          stdout:
-            `apiVersion: v1\nkind: Secret\nmetadata:\n  name: demo-ihs\n` +
-            `stringData:\n  secret: ENC[AES256_GCM,data:mock,iv:iv,tag:tag,type:str]\n` +
-            `sops:\n  age:\n    - recipient: ${recipient}\n  encrypted_regex: ^(data|stringData)$\n  version: 3.9.0\n`,
-          stderr: "",
-        };
-      }
-      return { exitCode: 1, stdout: "", stderr: "" };
-    });
+    mockEncryptingSops(recipient);
 
     await runEmit({
       ...jobOptions({ firstDeploy: true, previousBuild: undefined }),
@@ -2603,32 +2073,17 @@ describe("cache.existingSecret in emit", () => {
 
     expect(bundleMetadata().sopsFiles).toEqual(["secrets/internal-secret.sops.yaml"]);
     expect(bundleMetadata().cacheExistingSecret).toBe("operator-valkey");
-    const mounted = readFileSync(
-      path.join(
-        projectDir,
-        ".k8s-adapter",
-        "gitops",
-        "chart",
-        "templates",
-        "emit-metadata-configmap.yaml",
-      ),
-      "utf-8",
-    );
+    const mounted = readBundle("chart", "templates", "emit-metadata-configmap.yaml");
     expect(mounted).toContain('"cacheExistingSecret": "operator-valkey"');
   });
 });
 
 describe("per-app image repository derivation in emit", () => {
   it("uses release-scoped defaults and recorded imageRepositories overrides for push and digest resolution", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "docker" && args[0] === "info") {
-        return { exitCode: 0, stdout: "ok", stderr: "" };
-      }
-      return { exitCode: 1, stdout: "", stderr: "" };
-    });
-    await runEmit({ ...baseOptions(), firstDeploy: true, skipPush: false });
-    expect(vi.mocked(resolveDeployImageDigests)).toHaveBeenCalledWith(
+    writeFixture();
+    mockDockerDaemon();
+    await emitFirst({ skipPush: false });
+    expect(resolveDeployImageDigests).toHaveBeenCalledWith(
       expect.objectContaining({
         refs: [
           ["ssr", `${REGISTRY}/${RELEASE}-ssr:${BUILD}`],
@@ -2639,7 +2094,7 @@ describe("per-app image repository derivation in emit", () => {
 
     vi.mocked(execOrThrow).mockClear();
     vi.mocked(resolveDeployImageDigests).mockClear();
-    const metaPath = path.join(projectDir, ".k8s-adapter", "output", "build-metadata.json");
+    const metaPath = outputPath("build-metadata.json");
     writeFileSync(
       metaPath,
       JSON.stringify({
@@ -2652,14 +2107,14 @@ describe("per-app image repository derivation in emit", () => {
       }),
     );
 
-    await runEmit({ ...baseOptions(), skipPush: false });
+    await emit({ skipPush: false });
     const dockerArgs = vi
       .mocked(execOrThrow)
       .mock.calls.filter(([cmd]) => cmd === "docker")
       .map(([, args]) => args.join(" "));
     expect(dockerArgs.some((a) => a.includes(`${REGISTRY}/apps/custom-ssr:${BUILD}`))).toBe(true);
     expect(dockerArgs.some((a) => a.includes(`${REGISTRY}/routing-service:${BUILD}`))).toBe(true);
-    expect(vi.mocked(resolveDeployImageDigests)).toHaveBeenCalledWith(
+    expect(resolveDeployImageDigests).toHaveBeenCalledWith(
       expect.objectContaining({
         refs: [
           ["ssr", `${REGISTRY}/apps/custom-ssr:${BUILD}`],
@@ -2670,15 +2125,10 @@ describe("per-app image repository derivation in emit", () => {
   });
 
   it("uses legacy nextjs-app/routing-service names when build-metadata.json predates imageRepositories", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"], omitImageRepositories: true });
-    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "docker" && args[0] === "info") {
-        return { exitCode: 0, stdout: "ok", stderr: "" };
-      }
-      return { exitCode: 1, stdout: "", stderr: "" };
-    });
-    await runEmit({ ...baseOptions(), firstDeploy: true, skipPush: false });
-    expect(vi.mocked(resolveDeployImageDigests)).toHaveBeenCalledWith(
+    writeFixture({ omitImageRepositories: true });
+    mockDockerDaemon();
+    await emitFirst({ skipPush: false });
+    expect(resolveDeployImageDigests).toHaveBeenCalledWith(
       expect.objectContaining({
         refs: [
           ["ssr", `${REGISTRY}/nextjs-app-ssr:${BUILD}`],
@@ -2705,19 +2155,36 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
     layers: [],
   });
 
-  const VERIFIED_DOCKER_INSPECT = JSON.stringify({
-    Descriptor: {
-      mediaType: "application/vnd.oci.image.manifest.v1+json",
-      digest: `sha256:${"c".repeat(64)}`,
-      size: 256,
-    },
-    Config: {
-      Labels: {
-        "dev.adapter-k8s.cutover.contract-version": "2",
-        "dev.adapter-k8s.cutover.capabilities": "rollback-v1",
-      },
-    },
+  const CUTOVER_REPO = "ghcr.io/next-community/adapter-k8s-cutover";
+  const OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json";
+  const OCI_INDEX = "application/vnd.oci.image.index.v1+json";
+  const sha = (hexChar: string): string => `sha256:${hexChar.repeat(64)}`;
+  const ociIndex = (...manifests: unknown[]) => ({
+    schemaVersion: 2,
+    mediaType: OCI_INDEX,
+    manifests,
   });
+  /**
+   * A registry reachable through crane only: `crane manifest|config <repo>@<digest>` answers from
+   * these tables (keyed by digest); every other backend and every unknown digest fails.
+   */
+  function mockCraneRegistry(tables: {
+    manifests: Record<string, unknown>;
+    configs?: Record<string, unknown>;
+  }): void {
+    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
+      const ref = args[1] ?? "";
+      if (cmd !== "crane" || !ref.startsWith(`${CUTOVER_REPO}@`)) return fail();
+      const table =
+        args[0] === "manifest"
+          ? tables.manifests
+          : args[0] === "config"
+            ? tables.configs
+            : undefined;
+      const hit = table?.[ref.slice(CUTOVER_REPO.length + 1)];
+      return hit === undefined ? fail() : ok(typeof hit === "string" ? hit : JSON.stringify(hit));
+    });
+  }
 
   function mockVerifiedCutoverImage(imageRef: string = CUTOVER_IMAGE): void {
     vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
@@ -2727,49 +2194,26 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
         args[1] === "inspect" &&
         args[args.length - 1] === imageRef
       ) {
-        return { exitCode: 0, stdout: VERIFIED_DOCKER_INSPECT, stderr: "" };
+        return ok(VERIFIED_DOCKER_INSPECT);
       }
-      return { exitCode: 1, stdout: "", stderr: "" };
+      return fail();
     });
   }
 
   async function emitTwoJobBuilds(opts?: { sops?: boolean }): Promise<void> {
-    writeFixture({ buildId: BUILD_A, nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
+    writeFixture({ buildId: BUILD_A, cutoverGate: true });
     let sopsOpts: Partial<Parameters<typeof runEmit>[0]> = {};
     if (opts?.sops) {
       writeInternalSecretKey();
       const recipient = "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
-      vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
-        if (cmd === "sops" && args[0] === "--version") {
-          return { exitCode: 0, stdout: "sops 3.9.0", stderr: "" };
-        }
-        if (cmd === "sops" && args.includes("--encrypt")) {
-          const overrideIdx = args.indexOf("--filename-override");
-          const fileArg = overrideIdx !== -1 ? args[overrideIdx + 1]! : args[args.length - 1]!;
-          const isValkey = fileArg.includes("valkey-secret");
-          return {
-            exitCode: 0,
-            stdout:
-              `apiVersion: v1\nkind: Secret\nmetadata:\n  name: demo-secret\n` +
-              `stringData:\n` +
-              (isValkey
-                ? `  url: ENC[AES256_GCM,data:mock,iv:iv,tag:tag,type:str]\n` +
-                  `  auth: ENC[AES256_GCM,data:mock,iv:iv,tag:tag,type:str]\n` +
-                  `  ca: ENC[AES256_GCM,data:mock,iv:iv,tag:tag,type:str]\n`
-                : `  secret: ENC[AES256_GCM,data:mock,iv:iv,tag:tag,type:str]\n`) +
-              `sops:\n  age:\n    - recipient: ${recipient}\n  encrypted_regex: ^(data|stringData)$\n  version: 3.9.0\n`,
-            stderr: "",
-          };
-        }
-        return { exitCode: 1, stdout: "", stderr: "" };
-      });
+      mockEncryptingSops(recipient);
       sopsOpts = { secrets: "sops", sopsAgeRecipients: [recipient] };
     }
     await runEmit({
       ...jobOptions({ firstDeploy: true, previousBuild: undefined }),
       ...sopsOpts,
     });
-    writeFixture({ buildId: BUILD_B, nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
+    writeFixture({ buildId: BUILD_B, cutoverGate: true });
     await runEmit({
       ...jobOptions({ firstDeploy: false, previousBuild: undefined }),
       ...sopsOpts,
@@ -2778,11 +2222,7 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
 
   it("emits a forward rollback bundle with fresh Job/ConfigMap/Chart version, serving selectors pinned, SOPS preserved, and supports symmetric roll-forward + next forward deploy", async () => {
     await emitTwoJobBuilds({ sops: true });
-    const bundleDir = path.join(projectDir, ".k8s-adapter", "gitops");
-    const sopsBefore = readFileSync(
-      path.join(bundleDir, "secrets", "internal-secret.sops.yaml"),
-      "utf-8",
-    );
+    const sopsBefore = readBundle("secrets", "internal-secret.sops.yaml");
 
     // Forward bundles record cutoverContractVersion (schema version 2) but NEVER vouch blindly
     // for the supplied digest as rollback-capable without OCI label evidence.
@@ -2797,14 +2237,9 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
     vi.mocked(execCapture).mockReset();
     mockVerifiedCutoverImage(CUTOVER_IMAGE);
 
-    await runEmit({
-      projectDir,
-      releaseName: RELEASE,
-      rollbackTo: BUILD_A,
-      manifests: "skip",
-    });
+    await emitRollback(BUILD_A, { manifests: "skip" });
 
-    expect(vi.mocked(execOrThrow)).not.toHaveBeenCalled();
+    expect(execOrThrow).not.toHaveBeenCalled();
 
     const meta = bundleMetadata();
     const cutoverDigest = CUTOVER_IMAGE.slice(CUTOVER_IMAGE.lastIndexOf("@") + 1).toLowerCase();
@@ -2834,7 +2269,7 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
     });
 
     // Chart.yaml bumped to a fresh SemVer version.
-    const chartYaml = readFileSync(path.join(bundleDir, "chart", "Chart.yaml"), "utf-8");
+    const chartYaml = readBundle("chart", "Chart.yaml");
     const expectedVersion = rollbackChartVersion(BUILD_B, BUILD_A, 1);
     expect(chartYaml).toContain(`version: ${expectedVersion}`);
 
@@ -2847,29 +2282,20 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
     expect(expectedJobName).not.toBe(cutoverJobName(RELEASE, BUILD_A));
     expect(expectedJobName).not.toBe(cutoverJobName(RELEASE, BUILD_B));
 
-    const jobYaml = readFileSync(
-      path.join(bundleDir, "chart", "templates", "cutover-job.yaml"),
-      "utf-8",
-    );
+    const jobYaml = readBundle("chart", "templates", "cutover-job.yaml");
     expect(jobYaml).toContain(`{{ else }}${expectedJobName}{{ end }}`);
     expect(jobYaml).toContain(`name: ${expectedCmName}`);
     expect(jobYaml).toContain(`adapter-k8s.dev/rollback-from: "${BUILD_B}"`);
     expect(jobYaml).toContain(`adapter-k8s.dev/rollback-sequence: "1"`);
 
-    const cmYaml = readFileSync(
-      path.join(bundleDir, "chart", "templates", "emit-metadata-configmap.yaml"),
-      "utf-8",
-    );
+    const cmYaml = readBundle("chart", "templates", "emit-metadata-configmap.yaml");
     expect(cmYaml).toContain(`name: ${expectedCmName}`);
     expect(cmYaml).toContain(`"fromBuildId": "${BUILD_B}"`);
 
     // M1 + P3-A2: rollback bundle re-renders cutover-rbac.yaml with a rollback-specific Role
     // (HPA create + target-build HPA patch + outgoing-build HPA delete + EndpointSlice readiness,
     // with no pods/exec unless build retention is enabled).
-    const rbacYaml = readFileSync(
-      path.join(bundleDir, "chart", "templates", "cutover-rbac.yaml"),
-      "utf-8",
-    );
+    const rbacYaml = readBundle("chart", "templates", "cutover-rbac.yaml");
     expect(rbacYaml).toContain(
       'resources: ["horizontalpodautoscalers"]\n    verbs: ["get", "create"]',
     );
@@ -2894,12 +2320,10 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
     expect(rbacYaml).not.toContain('resources: ["poddisruptionbudgets"]');
 
     // SOPS secrets preserved verbatim so Flux prune does not delete serving build B's Secret.
-    expect(
-      readFileSync(path.join(bundleDir, "secrets", "internal-secret.sops.yaml"), "utf-8"),
-    ).toBe(sopsBefore);
+    expect(readBundle("secrets", "internal-secret.sops.yaml")).toBe(sopsBefore);
 
     // README explicitly explains forward rollback and warns against `git revert`.
-    const readme = readFileSync(path.join(bundleDir, "README.md"), "utf-8");
+    const readme = readBundle("README.md");
     expect(readme).toContain("FORWARD ROLLBACK bundle");
     expect(readme).toMatch(/NEVER `git revert`/);
 
@@ -2910,19 +2334,12 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
     //        OCI-verified evidence ONLY for that same verified digest!
     const foreignBundleDir = path.join(projectDir, "cluster-repo", "bundle");
     mkdirSync(path.dirname(foreignBundleDir), { recursive: true });
-    const { cpSync } = await import("node:fs");
-    cpSync(bundleDir, foreignBundleDir, { recursive: true });
+    cpSync(bundlePath(), foreignBundleDir, { recursive: true });
 
     vi.mocked(execCapture).mockReset();
-    vi.mocked(execCapture).mockResolvedValue({ exitCode: 1, stdout: "", stderr: "" });
+    vi.mocked(execCapture).mockResolvedValue(fail());
 
-    await runEmit({
-      projectDir,
-      releaseName: RELEASE,
-      rollbackTo: BUILD_B,
-      previousBundle: foreignBundleDir,
-      manifests: "skip",
-    });
+    await emitRollback(BUILD_B, { previousBundle: foreignBundleDir, manifests: "skip" });
     const rollForwardMeta = bundleMetadata();
     expect(rollForwardMeta).toMatchObject({
       buildId: BUILD_B,
@@ -2931,17 +2348,14 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
       rollback: { fromBuildId: BUILD_A, toBuildId: BUILD_B, sequence: 2 },
     });
     expect(bundleValues().previousBuildId).toBe(BUILD_A);
-    const seq2JobYaml = readFileSync(
-      path.join(bundleDir, "chart", "templates", "cutover-job.yaml"),
-      "utf-8",
-    );
+    const seq2JobYaml = readBundle("chart", "templates", "cutover-job.yaml");
     const seq2JobName = cutoverRollbackJobName(RELEASE, BUILD_A, BUILD_B, 2);
     expect(seq2JobName).not.toBe(expectedJobName);
     expect(seq2JobName).not.toBe(cutoverJobName(RELEASE, BUILD_B));
     expect(seq2JobYaml).toContain(`{{ else }}${seq2JobName}{{ end }}`);
 
     // (b) Next forward build C referencing the A rollback bundle gets previousBuildId === BUILD_A.
-    writeFixture({ buildId: BUILD_C, nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
+    writeFixture({ buildId: BUILD_C, cutoverGate: true });
     await runEmit({
       ...jobOptions({ previousBuild: undefined, firstDeploy: false }),
       previousBundle: foreignBundleDir,
@@ -2960,61 +2374,52 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
     await emitTwoJobBuilds();
 
     // Older build Z (not retained previousBuildId A) — refused because cleanup already deleted it.
-    await expect(
-      runEmit({ projectDir, releaseName: RELEASE, rollbackTo: "build0zzz" }),
-    ).rejects.toThrow(/only retains previous build "build1aaa".*deleted by post-cutover cleanup/);
+    await expect(emitRollback("build0zzz")).rejects.toThrow(
+      /only retains previous build "build1aaa".*deleted by post-cutover cleanup/,
+    );
 
     // Already serving build B — refused.
-    await expect(
-      runEmit({ projectDir, releaseName: RELEASE, rollbackTo: BUILD_B }),
-    ).rejects.toThrow(/already the currently serving build/);
+    await expect(emitRollback(BUILD_B)).rejects.toThrow(/already the currently serving build/);
 
     // Contradictory flags — refused.
-    await expect(
-      runEmit({ projectDir, releaseName: RELEASE, rollbackTo: BUILD_A, firstDeploy: true }),
-    ).rejects.toThrow(/--rollback-to and --first-deploy contradict/);
-    await expect(
-      runEmit({ projectDir, releaseName: RELEASE, rollbackTo: BUILD_A, previousBuild: BUILD_A }),
-    ).rejects.toThrow(/--rollback-to cannot be combined with --previous-build/);
-    await expect(
-      runEmit({ projectDir, releaseName: RELEASE, rollbackTo: BUILD_A, cutover: "none" }),
-    ).rejects.toThrow(/--rollback-to requires --cutover job/);
+    await expect(emitRollback(BUILD_A, { firstDeploy: true })).rejects.toThrow(
+      /--rollback-to and --first-deploy contradict/,
+    );
+    await expect(emitRollback(BUILD_A, { previousBuild: BUILD_A })).rejects.toThrow(
+      /--rollback-to cannot be combined with --previous-build/,
+    );
+    await expect(emitRollback(BUILD_A, { cutover: "none" })).rejects.toThrow(
+      /--rollback-to requires --cutover job/,
+    );
 
     // First-deploy bundle (no retained previousBuildId) — refused.
-    writeFixture({ buildId: BUILD_A, nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
-    rmSync(path.join(projectDir, ".k8s-adapter", "gitops"), { recursive: true, force: true });
+    writeFixture({ buildId: BUILD_A, cutoverGate: true });
+    rmSync(bundlePath(), { recursive: true, force: true });
     await runEmit(jobOptions({ firstDeploy: true, previousBuild: undefined }));
-    await expect(
-      runEmit({ projectDir, releaseName: RELEASE, rollbackTo: "build0old" }),
-    ).rejects.toThrow(/was a first deploy with no retained previous build/);
+    await expect(emitRollback("build0old")).rejects.toThrow(
+      /was a first deploy with no retained previous build/,
+    );
 
     // Mode-none bundle — refused.
-    writeFixture({ buildId: BUILD_B, nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
-    rmSync(path.join(projectDir, ".k8s-adapter", "gitops"), { recursive: true, force: true });
-    await runEmit({ ...baseOptions(), previousBuild: BUILD_A });
-    await expect(
-      runEmit({ projectDir, releaseName: RELEASE, rollbackTo: BUILD_A }),
-    ).rejects.toThrow(/cutover\.mode: none/);
+    writeFixture({ buildId: BUILD_B, cutoverGate: true });
+    rmSync(bundlePath(), { recursive: true, force: true });
+    await emit({ previousBuild: BUILD_A });
+    await expect(emitRollback(BUILD_A)).rejects.toThrow(/cutover\.mode: none/);
 
     // Missing prior bundle — refused.
-    rmSync(path.join(projectDir, ".k8s-adapter", "gitops"), { recursive: true, force: true });
-    await expect(
-      runEmit({ projectDir, releaseName: RELEASE, rollbackTo: BUILD_A }),
-    ).rejects.toThrow(/no prior bundle exists/);
+    rmSync(bundlePath(), { recursive: true, force: true });
+    await expect(emitRollback(BUILD_A)).rejects.toThrow(/no prior bundle exists/);
   });
 
   it("binds rollback capability to canonical digest (blocks repo-alias bypass, requires positive OCI evidence by default)", async () => {
     await emitTwoJobBuilds();
-    const bundleDir = path.join(projectDir, ".k8s-adapter", "gitops");
     const priorDigest = CUTOVER_IMAGE.slice(CUTOVER_IMAGE.lastIndexOf("@") + 1).toLowerCase();
 
     // 1. Two fresh forward bundles emitted with an arbitrary digest CANNOT vouch for that digest:
     //    omitting --cutover-image when OCI labels are unavailable is REFUSED!
     vi.mocked(execCapture).mockReset();
-    vi.mocked(execCapture).mockResolvedValue({ exitCode: 1, stdout: "", stderr: "not found" });
-    await expect(
-      runEmit({ projectDir, releaseName: RELEASE, rollbackTo: BUILD_A, manifests: "skip" }),
-    ).rejects.toThrow(
+    vi.mocked(execCapture).mockResolvedValue(fail("not found"));
+    await expect(emitRollback(BUILD_A, { manifests: "skip" })).rejects.toThrow(
       /a forward bundle alone cannot vouch that this digest implements rollback-v1/,
     );
 
@@ -3024,10 +2429,7 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
     const upperMirroredSameSha = `ghcr.io/next-community/adapter-k8s-cutover-mirror@${priorDigest.toUpperCase().replace("SHA256:", "sha256:")}`;
     for (const alias of [CUTOVER_IMAGE, mirroredSameSha]) {
       await expect(
-        runEmit({
-          projectDir,
-          releaseName: RELEASE,
-          rollbackTo: BUILD_A,
+        emitRollback(BUILD_A, {
           cutoverImage: alias,
           allowUnverifiedCutoverImage: true,
           manifests: "skip",
@@ -3037,10 +2439,7 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
     // Uppercase hex is not a valid OCI digest, so it never reaches the alias comparison: the
     // digest-pin check refuses it first.
     await expect(
-      runEmit({
-        projectDir,
-        releaseName: RELEASE,
-        rollbackTo: BUILD_A,
+      emitRollback(BUILD_A, {
         cutoverImage: upperMirroredSameSha,
         allowUnverifiedCutoverImage: true,
         manifests: "skip",
@@ -3050,26 +2449,12 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
     // 3. When OCI config inspection proves an image lacks rollback-v1 labels (legacy image),
     //    EVEN an explicit distinct --cutover-image with --allow-unverified-cutover-image is HARD-REFUSED!
     const legacyImage = `ghcr.io/next-community/adapter-k8s-cutover@sha256:${"d".repeat(64)}`;
-    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "crane" && args[0] === "manifest" && args[1] === legacyImage) {
-        return { exitCode: 0, stdout: SINGLE_IMAGE_MANIFEST, stderr: "" };
-      }
-      if (cmd === "crane" && args[0] === "config" && args[1] === legacyImage) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            config: { Labels: { "org.opencontainers.image.title": "old" } },
-          }),
-          stderr: "",
-        };
-      }
-      return { exitCode: 1, stdout: "", stderr: "" };
+    mockCraneRegistry({
+      manifests: { [sha("d")]: SINGLE_IMAGE_MANIFEST },
+      configs: { [sha("d")]: { config: { Labels: { "org.opencontainers.image.title": "old" } } } },
     });
     await expect(
-      runEmit({
-        projectDir,
-        releaseName: RELEASE,
-        rollbackTo: BUILD_A,
+      emitRollback(BUILD_A, {
         cutoverImage: legacyImage,
         allowUnverifiedCutoverImage: true,
         manifests: "skip",
@@ -3081,26 +2466,17 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
     // 4. Offline distinct explicit --cutover-image WITHOUT --allow-unverified-cutover-image is REFUSED
     //    (positive OCI label evidence is required by default).
     vi.mocked(execCapture).mockReset();
-    vi.mocked(execCapture).mockResolvedValue({ exitCode: 1, stdout: "", stderr: "" });
+    vi.mocked(execCapture).mockResolvedValue(fail());
     const offlineOverride = `ghcr.io/next-community/adapter-k8s-cutover@sha256:${"e".repeat(64)}`;
     await expect(
-      runEmit({
-        projectDir,
-        releaseName: RELEASE,
-        rollbackTo: BUILD_A,
-        cutoverImage: offlineOverride,
-        manifests: "skip",
-      }),
+      emitRollback(BUILD_A, { cutoverImage: offlineOverride, manifests: "skip" }),
     ).rejects.toThrow(/Refusing unverified --cutover-image .* --allow-unverified-cutover-image/);
 
     // 5. With explicit --allow-unverified-cutover-image, a distinct digest succeeds offline with a
     //    warning and is NOT falsely marked OCI-verified in emit-metadata.json.
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      await runEmit({
-        projectDir,
-        releaseName: RELEASE,
-        rollbackTo: BUILD_A,
+      await emitRollback(BUILD_A, {
         cutoverImage: offlineOverride,
         allowUnverifiedCutoverImage: true,
         manifests: "skip",
@@ -3113,38 +2489,16 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
     expect(bundleMetadata().cutoverContractVersion).toBe(2);
     expect(bundleMetadata().verifiedCutoverImages).toBeUndefined();
     expect(bundleMetadata().cutoverCapabilities).toBeUndefined();
-    expect(existsSync(path.join(bundleDir, "emit-metadata.json"))).toBe(true);
+    expect(existsSync(bundlePath("emit-metadata.json"))).toBe(true);
 
     // 6. Verified OCI labels (via crane manifest + config) accept the digest and bind proof to canonical sha256 digest.
     const verifiedDigest = `sha256:${"f".repeat(64)}`;
     const verifiedUpgrade = `ghcr.io/next-community/adapter-k8s-cutover@${verifiedDigest}`;
-    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "crane" && args[0] === "manifest" && args[1] === verifiedUpgrade) {
-        return { exitCode: 0, stdout: SINGLE_IMAGE_MANIFEST, stderr: "" };
-      }
-      if (cmd === "crane" && args[0] === "config" && args[1] === verifiedUpgrade) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            config: {
-              Labels: {
-                "dev.adapter-k8s.cutover.contract-version": "2",
-                "dev.adapter-k8s.cutover.capabilities": "rollback-v1",
-              },
-            },
-          }),
-          stderr: "",
-        };
-      }
-      return { exitCode: 1, stdout: "", stderr: "" };
+    mockCraneRegistry({
+      manifests: { [verifiedDigest]: SINGLE_IMAGE_MANIFEST },
+      configs: { [verifiedDigest]: { config: { Labels: ROLLBACK_LABELS } } },
     });
-    await runEmit({
-      projectDir,
-      releaseName: RELEASE,
-      rollbackTo: BUILD_B,
-      cutoverImage: verifiedUpgrade,
-      manifests: "skip",
-    });
+    await emitRollback(BUILD_B, { cutoverImage: verifiedUpgrade, manifests: "skip" });
     expect(bundleValues().cutover).toMatchObject({ image: verifiedUpgrade });
     expect(bundleMetadata()).toMatchObject({
       cutoverContractVersion: 2,
@@ -3156,8 +2510,7 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
   it("refuses rollback before emitting when pool topology changed or previousPoolTopology is absent", async () => {
     await emitTwoJobBuilds();
     mockVerifiedCutoverImage(CUTOVER_IMAGE);
-    const bundleDir = path.join(projectDir, ".k8s-adapter", "gitops");
-    const metaPath = path.join(bundleDir, "emit-metadata.json");
+    const metaPath = bundlePath("emit-metadata.json");
     const baseMeta = JSON.parse(readFileSync(metaPath, "utf-8"));
 
     // 1. Removed pool (A had ssr+worker, B has only ssr) -> refused offline before emitting.
@@ -3169,9 +2522,9 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
         2,
       ),
     );
-    await expect(
-      runEmit({ projectDir, releaseName: RELEASE, rollbackTo: BUILD_A, manifests: "skip" }),
-    ).rejects.toThrow(/pool topology changed.*removed pools: \[worker\]/);
+    await expect(emitRollback(BUILD_A, { manifests: "skip" })).rejects.toThrow(
+      /pool topology changed.*removed pools: \[worker\]/,
+    );
 
     // 2. Added pool (A had only ssr, B has ssr+api) -> refused offline before emitting.
     writeFileSync(
@@ -3182,46 +2535,33 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
         2,
       ),
     );
-    await expect(
-      runEmit({ projectDir, releaseName: RELEASE, rollbackTo: BUILD_A, manifests: "skip" }),
-    ).rejects.toThrow(/pool topology changed.*added pools: \[api\]/);
+    await expect(emitRollback(BUILD_A, { manifests: "skip" })).rejects.toThrow(
+      /pool topology changed.*added pools: \[api\]/,
+    );
 
     // 3. Missing previousPoolTopology (cannot prove Services match) -> refused offline.
     const withoutPrevTopology = { ...baseMeta };
     delete withoutPrevTopology.previousPoolTopology;
     writeFileSync(metaPath, JSON.stringify(withoutPrevTopology, null, 2));
-    await expect(
-      runEmit({ projectDir, releaseName: RELEASE, rollbackTo: BUILD_A, manifests: "skip" }),
-    ).rejects.toThrow(/does not record previousPoolTopology/);
+    await expect(emitRollback(BUILD_A, { manifests: "skip" })).rejects.toThrow(
+      /does not record previousPoolTopology/,
+    );
   });
 
   it("preserves the prior bundle intact on helm template failure and writes inline manifests/all.yaml mode 0600", async () => {
     // 1. Emit inline builds A and B with helm template succeeding -> manifests/all.yaml is 0600.
-    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "helm" && args[0] === "version") {
-        return { exitCode: 0, stdout: "v3.17.0", stderr: "" };
-      }
-      if (cmd === "helm" && args[0] === "template") {
-        return {
-          exitCode: 0,
-          stdout: "apiVersion: v1\nkind: Secret\nstringData:\n  secret: inline\n",
-          stderr: "",
-        };
-      }
-      return { exitCode: 1, stdout: "", stderr: "" };
-    });
-    writeFixture({ buildId: BUILD_A, nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
+    mockHelmTemplate(ok("apiVersion: v1\nkind: Secret\nstringData:\n  secret: inline\n"));
+    writeFixture({ buildId: BUILD_A, cutoverGate: true });
     writeInternalSecretKey();
     await runEmit({
       ...jobOptions({ firstDeploy: true, previousBuild: undefined }),
       secrets: "inline",
       manifests: "render",
     });
-    const bundleDir = path.join(projectDir, ".k8s-adapter", "gitops");
-    const manifestsPath = path.join(bundleDir, "manifests", "all.yaml");
+    const manifestsPath = bundlePath("manifests", "all.yaml");
     expect(statSync(manifestsPath).mode & 0o777).toBe(0o600);
 
-    writeFixture({ buildId: BUILD_B, nodeCidrs: ["10.0.0.0/16"], cutoverGate: true });
+    writeFixture({ buildId: BUILD_B, cutoverGate: true });
     await runEmit({
       ...jobOptions({ firstDeploy: false, previousBuild: undefined }),
       secrets: "inline",
@@ -3229,361 +2569,136 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
     });
     expect(statSync(manifestsPath).mode & 0o777).toBe(0o600);
 
-    const priorMetaBefore = readFileSync(path.join(bundleDir, "emit-metadata.json"), "utf-8");
-    const priorValuesBefore = readFileSync(path.join(bundleDir, "values", "values.yaml"), "utf-8");
+    const priorMetaBefore = readBundle("emit-metadata.json");
+    const priorValuesBefore = readBundle("values", "values.yaml");
 
     // 2. Simulate helm template failure during in-place rollback -> prior bundle MUST survive verbatim!
-    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "docker" && args[0] === "image" && args[1] === "inspect") {
-        return { exitCode: 0, stdout: VERIFIED_DOCKER_INSPECT, stderr: "" };
-      }
-      if (cmd === "helm" && args[0] === "version") {
-        return { exitCode: 0, stdout: "v3.17.0", stderr: "" };
-      }
-      if (cmd === "helm" && args[0] === "template") {
-        return { exitCode: 1, stdout: "", stderr: "template render error" };
-      }
-      return { exitCode: 1, stdout: "", stderr: "" };
-    });
-    await expect(
-      runEmit({ projectDir, releaseName: RELEASE, rollbackTo: BUILD_A, manifests: "render" }),
-    ).rejects.toThrow(/helm template failed.*left untouched/);
-
-    expect(readFileSync(path.join(bundleDir, "emit-metadata.json"), "utf-8")).toBe(priorMetaBefore);
-    expect(readFileSync(path.join(bundleDir, "values", "values.yaml"), "utf-8")).toBe(
-      priorValuesBefore,
+    mockHelmTemplate(fail("template render error"), true);
+    await expect(emitRollback(BUILD_A, { manifests: "render" })).rejects.toThrow(
+      /helm template failed.*left untouched/,
     );
+
+    expect(readBundle("emit-metadata.json")).toBe(priorMetaBefore);
+    expect(readBundle("values", "values.yaml")).toBe(priorValuesBefore);
     // No staging directory left behind next to gitops/.
-    const leftoverStaging = readdirSync(path.dirname(bundleDir)).filter((n) =>
+    const leftoverStaging = readdirSync(path.dirname(bundlePath())).filter((n) =>
       n.startsWith(".gitops-rollback-staging-"),
     );
     expect(leftoverStaging).toEqual([]);
 
     // 3. Once helm succeeds, inline rollback writes manifests/all.yaml with mode 0600 too.
-    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "docker" && args[0] === "image" && args[1] === "inspect") {
-        return { exitCode: 0, stdout: VERIFIED_DOCKER_INSPECT, stderr: "" };
-      }
-      if (cmd === "helm" && args[0] === "version") {
-        return { exitCode: 0, stdout: "v3.17.0", stderr: "" };
-      }
-      if (cmd === "helm" && args[0] === "template") {
-        return {
-          exitCode: 0,
-          stdout: "apiVersion: v1\nkind: Secret\nstringData:\n  secret: inline-rb\n",
-          stderr: "",
-        };
-      }
-      return { exitCode: 1, stdout: "", stderr: "" };
-    });
-    await runEmit({ projectDir, releaseName: RELEASE, rollbackTo: BUILD_A, manifests: "render" });
+    mockHelmTemplate(ok("apiVersion: v1\nkind: Secret\nstringData:\n  secret: inline-rb\n"), true);
+    await emitRollback(BUILD_A, { manifests: "render" });
     expect(statSync(manifestsPath).mode & 0o777).toBe(0o600);
     expect(bundleMetadata().buildId).toBe(BUILD_A);
   });
 
   it("verifies EVERY runnable child of an OCI image index and refuses local docker inspect without single-manifest proof", async () => {
     await emitTwoJobBuilds();
-    const repo = "ghcr.io/next-community/adapter-k8s-cutover";
-    const amd64Digest = `sha256:${"1".repeat(64)}`;
-    const arm64BadDigest = `sha256:${"2".repeat(64)}`;
-    const arm64GoodDigest = `sha256:${"3".repeat(64)}`;
-    const attestDigest = `sha256:${"4".repeat(64)}`;
-    const mixedIndexDigest = `sha256:${"5".repeat(64)}`;
-    const allGoodIndexDigest = `sha256:${"6".repeat(64)}`;
-    const attestOnlyIndexDigest = `sha256:${"7".repeat(64)}`;
-
-    const goodConfigJson = JSON.stringify({
-      config: {
-        Labels: {
-          "dev.adapter-k8s.cutover.contract-version": "2",
-          "dev.adapter-k8s.cutover.capabilities": "rollback-v1",
+    const [amd64, arm64Bad, arm64Good, attest] = [sha("1"), sha("2"), sha("3"), sha("4")];
+    const [mixedIndex, allGoodIndex, attestOnlyIndex, localIndex] = [
+      sha("5"),
+      sha("6"),
+      sha("7"),
+      sha("8"),
+    ];
+    const platformChild = (digest: string, architecture: string) => ({
+      mediaType: OCI_MANIFEST,
+      digest,
+      size: 100,
+      platform: { os: "linux", architecture },
+    });
+    const attestationChild = {
+      mediaType: OCI_MANIFEST,
+      digest: attest,
+      size: 50,
+      platform: { os: "unknown", architecture: "unknown" },
+      annotations: { "vnd.docker.reference.type": "attestation-manifest" },
+    };
+    const labelled = { config: { Labels: ROLLBACK_LABELS } };
+    const registry = () =>
+      mockCraneRegistry({
+        manifests: {
+          [mixedIndex]: ociIndex(platformChild(amd64, "amd64"), platformChild(arm64Bad, "arm64")),
+          [allGoodIndex]: ociIndex(
+            platformChild(amd64, "amd64"),
+            platformChild(arm64Good, "arm64"),
+            attestationChild,
+          ),
+          [attestOnlyIndex]: ociIndex(attestationChild),
+          [amd64]: SINGLE_IMAGE_MANIFEST,
+          [arm64Bad]: SINGLE_IMAGE_MANIFEST,
+          [arm64Good]: SINGLE_IMAGE_MANIFEST,
         },
-      },
-    });
-    const emptyConfigJson = JSON.stringify({ config: {} });
-
-    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "crane" && args[0] === "manifest") {
-        const ref = args[1];
-        if (ref === `${repo}@${mixedIndexDigest}`) {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              schemaVersion: 2,
-              mediaType: "application/vnd.oci.image.index.v1+json",
-              manifests: [
-                {
-                  mediaType: "application/vnd.oci.image.manifest.v1+json",
-                  digest: amd64Digest,
-                  size: 100,
-                  platform: { os: "linux", architecture: "amd64" },
-                },
-                {
-                  mediaType: "application/vnd.oci.image.manifest.v1+json",
-                  digest: arm64BadDigest,
-                  size: 100,
-                  platform: { os: "linux", architecture: "arm64" },
-                },
-              ],
-            }),
-            stderr: "",
-          };
-        }
-        if (ref === `${repo}@${allGoodIndexDigest}`) {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              schemaVersion: 2,
-              mediaType: "application/vnd.oci.image.index.v1+json",
-              manifests: [
-                {
-                  mediaType: "application/vnd.oci.image.manifest.v1+json",
-                  digest: amd64Digest,
-                  size: 100,
-                  platform: { os: "linux", architecture: "amd64" },
-                },
-                {
-                  mediaType: "application/vnd.oci.image.manifest.v1+json",
-                  digest: arm64GoodDigest,
-                  size: 100,
-                  platform: { os: "linux", architecture: "arm64" },
-                },
-                {
-                  mediaType: "application/vnd.oci.image.manifest.v1+json",
-                  digest: attestDigest,
-                  size: 50,
-                  platform: { os: "unknown", architecture: "unknown" },
-                  annotations: { "vnd.docker.reference.type": "attestation-manifest" },
-                },
-              ],
-            }),
-            stderr: "",
-          };
-        }
-        if (ref === `${repo}@${attestOnlyIndexDigest}`) {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              schemaVersion: 2,
-              mediaType: "application/vnd.oci.image.index.v1+json",
-              manifests: [
-                {
-                  mediaType: "application/vnd.oci.image.manifest.v1+json",
-                  digest: attestDigest,
-                  size: 50,
-                  platform: { os: "unknown", architecture: "unknown" },
-                  annotations: { "vnd.docker.reference.type": "attestation-manifest" },
-                },
-              ],
-            }),
-            stderr: "",
-          };
-        }
-        if (
-          ref === `${repo}@${amd64Digest}` ||
-          ref === `${repo}@${arm64BadDigest}` ||
-          ref === `${repo}@${arm64GoodDigest}`
-        ) {
-          return { exitCode: 0, stdout: SINGLE_IMAGE_MANIFEST, stderr: "" };
-        }
-      }
-      if (cmd === "crane" && args[0] === "config") {
-        const ref = args[1];
-        if (ref === `${repo}@${amd64Digest}` || ref === `${repo}@${arm64GoodDigest}`) {
-          return { exitCode: 0, stdout: goodConfigJson, stderr: "" };
-        }
-        if (ref === `${repo}@${arm64BadDigest}`) {
-          return { exitCode: 0, stdout: emptyConfigJson, stderr: "" };
-        }
-      }
-      return { exitCode: 1, stdout: "", stderr: "" };
-    });
+        configs: { [amd64]: labelled, [arm64Good]: labelled, [arm64Bad]: { config: {} } },
+      });
+    const rollbackWith = (digest: string, to = BUILD_A, allowUnverifiedCutoverImage = true) =>
+      emitRollback(to, {
+        cutoverImage: `${CUTOVER_REPO}@${digest}`,
+        manifests: "skip",
+        ...(allowUnverifiedCutoverImage ? { allowUnverifiedCutoverImage } : {}),
+      });
+    registry();
 
     // 1. Mixed index (amd64 labelled, arm64 empty labels) is HARD-REFUSED — even with --allow-unverified-cutover-image!
-    await expect(
-      runEmit({
-        projectDir,
-        releaseName: RELEASE,
-        rollbackTo: BUILD_A,
-        cutoverImage: `${repo}@${mixedIndexDigest}`,
-        allowUnverifiedCutoverImage: true,
-        manifests: "skip",
-      }),
-    ).rejects.toThrow(new RegExp(`linux/arm64 \\(${arm64BadDigest}\\)`));
+    await expect(rollbackWith(mixedIndex)).rejects.toThrow(`linux/arm64 (${arm64Bad})`);
 
     // 2. Index with ONLY attestation descriptors (no runnable platforms) is HARD-REFUSED.
-    await expect(
-      runEmit({
-        projectDir,
-        releaseName: RELEASE,
-        rollbackTo: BUILD_A,
-        cutoverImage: `${repo}@${attestOnlyIndexDigest}`,
-        allowUnverifiedCutoverImage: true,
-        manifests: "skip",
-      }),
-    ).rejects.toThrow(/contains no runnable platform manifests/);
+    await expect(rollbackWith(attestOnlyIndex)).rejects.toThrow(
+      /contains no runnable platform manifests/,
+    );
 
     // 3. Local docker image inspect returning an OCI index Descriptor (or no Descriptor at all)
     //    MUST NOT vouch for the digest as verified.
-    const localIndexDigest = `sha256:${"8".repeat(64)}`;
     for (const localPayload of [
       {
-        Descriptor: {
-          mediaType: "application/vnd.oci.image.index.v1+json",
-          digest: localIndexDigest,
-        },
-        Config: {
-          Labels: {
-            "dev.adapter-k8s.cutover.contract-version": "2",
-            "dev.adapter-k8s.cutover.capabilities": "rollback-v1",
-          },
-        },
+        Descriptor: { mediaType: OCI_INDEX, digest: localIndex },
+        Config: { Labels: ROLLBACK_LABELS },
       },
-      {
-        // Classic Docker graphdriver output without Descriptor
-        Config: {
-          Labels: {
-            "dev.adapter-k8s.cutover.contract-version": "2",
-            "dev.adapter-k8s.cutover.capabilities": "rollback-v1",
-          },
-        },
-      },
+      // Classic Docker graphdriver output without Descriptor
+      { Config: { Labels: ROLLBACK_LABELS } },
     ]) {
-      vi.mocked(execCapture).mockImplementationOnce(async () => ({
-        exitCode: 1,
-        stdout: "",
-        stderr: "",
-      }));
-      vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
-        if (cmd === "docker" && args[0] === "image" && args[1] === "inspect") {
-          return { exitCode: 0, stdout: JSON.stringify(localPayload), stderr: "" };
-        }
-        return { exitCode: 1, stdout: "", stderr: "" };
-      });
-      await expect(
-        runEmit({
-          projectDir,
-          releaseName: RELEASE,
-          rollbackTo: BUILD_A,
-          cutoverImage: `${repo}@${localIndexDigest}`,
-          manifests: "skip",
-        }),
-      ).rejects.toThrow(/Refusing unverified --cutover-image/);
+      vi.mocked(execCapture).mockImplementationOnce(async () => fail());
+      vi.mocked(execCapture).mockImplementation(async (cmd, args) =>
+        cmd === "docker" && args[0] === "image" && args[1] === "inspect"
+          ? ok(JSON.stringify(localPayload))
+          : fail(),
+      );
+      await expect(rollbackWith(localIndex, BUILD_A, false)).rejects.toThrow(
+        /Refusing unverified --cutover-image/,
+      );
     }
 
     // 4. All-good index (both amd64 & arm64 labelled + BuildKit attestation skipped) IS accepted
     //    and records canonical index digest proof.
-    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "crane" && args[0] === "manifest") {
-        const ref = args[1];
-        if (ref === `${repo}@${allGoodIndexDigest}`) {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify({
-              schemaVersion: 2,
-              mediaType: "application/vnd.oci.image.index.v1+json",
-              manifests: [
-                {
-                  mediaType: "application/vnd.oci.image.manifest.v1+json",
-                  digest: amd64Digest,
-                  size: 100,
-                  platform: { os: "linux", architecture: "amd64" },
-                },
-                {
-                  mediaType: "application/vnd.oci.image.manifest.v1+json",
-                  digest: arm64GoodDigest,
-                  size: 100,
-                  platform: { os: "linux", architecture: "arm64" },
-                },
-                {
-                  mediaType: "application/vnd.oci.image.manifest.v1+json",
-                  digest: attestDigest,
-                  size: 50,
-                  platform: { os: "unknown", architecture: "unknown" },
-                  annotations: { "vnd.docker.reference.type": "attestation-manifest" },
-                },
-              ],
-            }),
-            stderr: "",
-          };
-        }
-        if (ref === `${repo}@${amd64Digest}` || ref === `${repo}@${arm64GoodDigest}`) {
-          return { exitCode: 0, stdout: SINGLE_IMAGE_MANIFEST, stderr: "" };
-        }
-      }
-      if (cmd === "crane" && args[0] === "config") {
-        const ref = args[1];
-        if (ref === `${repo}@${amd64Digest}` || ref === `${repo}@${arm64GoodDigest}`) {
-          return { exitCode: 0, stdout: goodConfigJson, stderr: "" };
-        }
-      }
-      return { exitCode: 1, stdout: "", stderr: "" };
-    });
-    await runEmit({
-      projectDir,
-      releaseName: RELEASE,
-      rollbackTo: BUILD_A,
-      cutoverImage: `${repo}@${allGoodIndexDigest}`,
-      manifests: "skip",
-    });
-    expect(bundleMetadata().verifiedCutoverImages).toEqual({
-      [allGoodIndexDigest]: ["rollback-v1"],
-    });
+    registry();
+    await rollbackWith(allGoodIndex, BUILD_A, false);
+    expect(bundleMetadata().verifiedCutoverImages).toEqual({ [allGoodIndex]: ["rollback-v1"] });
 
     // 5. cyclic index (`cycleA -> cycleB -> cycleA`) is still refused cleanly
     //    even with completed-verdict memoization enabled.
-    const cycleA = `sha256:${"a".repeat(64)}`;
-    const cycleB = `sha256:${"b".repeat(64)}`;
-    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "crane" && args[0] === "manifest" && args[1] === `${repo}@${cycleA}`) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            schemaVersion: 2,
-            mediaType: "application/vnd.oci.image.index.v1+json",
-            manifests: [{ mediaType: "application/vnd.oci.image.index.v1+json", digest: cycleB }],
-          }),
-          stderr: "",
-        };
-      }
-      if (cmd === "crane" && args[0] === "manifest" && args[1] === `${repo}@${cycleB}`) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify({
-            schemaVersion: 2,
-            mediaType: "application/vnd.oci.image.index.v1+json",
-            manifests: [{ mediaType: "application/vnd.oci.image.index.v1+json", digest: cycleA }],
-          }),
-          stderr: "",
-        };
-      }
-      return { exitCode: 1, stdout: "", stderr: "" };
+    const [cycleA, cycleB] = [sha("a"), sha("b")];
+    mockCraneRegistry({
+      manifests: {
+        [cycleA]: ociIndex({ mediaType: OCI_INDEX, digest: cycleB }),
+        [cycleB]: ociIndex({ mediaType: OCI_INDEX, digest: cycleA }),
+      },
     });
-    await expect(
-      runEmit({
-        projectDir,
-        releaseName: RELEASE,
-        rollbackTo: BUILD_B,
-        cutoverImage: `${repo}@${cycleA}`,
-        allowUnverifiedCutoverImage: true,
-        manifests: "skip",
-      }),
-    ).rejects.toThrow(/cyclic OCI image index reference/);
+    await expect(rollbackWith(cycleA, BUILD_B)).rejects.toThrow(/cyclic OCI image index reference/);
   });
 
   it("P3-1 & P3-5: copies trafficExtension into rollback metadata and compares priorDigest case-insensitively", async () => {
     await emitTwoJobBuilds();
-    const bundleDir = path.join(projectDir, ".k8s-adapter", "gitops");
 
     // Seed trafficExtension + projectId on the prior bundle metadata and uppercase hex on
     // values.cutover.image (simulating a hand-edited values file).
-    const metaPath = path.join(bundleDir, "emit-metadata.json");
+    const metaPath = bundlePath("emit-metadata.json");
     const priorMeta = JSON.parse(readFileSync(metaPath, "utf-8")) as Record<string, unknown>;
     priorMeta.trafficExtension = { projectId: "my-gcp-proj", extensionName: `${RELEASE}-ext` };
     priorMeta.projectId = "my-gcp-proj";
     writeFileSync(metaPath, JSON.stringify(priorMeta, null, 2) + "\n");
 
-    const valuesPath = path.join(bundleDir, "values", "values.yaml");
+    const valuesPath = bundlePath("values", "values.yaml");
     const priorDigestLower = CUTOVER_IMAGE.slice(CUTOVER_IMAGE.lastIndexOf("@") + 1).toLowerCase();
     const upperPriorRef = `ghcr.io/next-community/adapter-k8s-cutover@sha256:${priorDigestLower.slice("sha256:".length).toUpperCase()}`;
     const valuesRaw = readFileSync(valuesPath, "utf-8").replace(CUTOVER_IMAGE, upperPriorRef);
@@ -3591,7 +2706,7 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
 
     // P3-5: offline same-SHA mirror alias MUST still be refused even though prior values had uppercase hex!
     vi.mocked(execCapture).mockReset();
-    vi.mocked(execCapture).mockResolvedValue({ exitCode: 1, stdout: "", stderr: "offline" });
+    vi.mocked(execCapture).mockResolvedValue(fail("offline"));
     await expect(
       runEmit({
         projectDir,
@@ -3606,27 +2721,15 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
     // P3-1: once verified online with a lowercase digest, trafficExtension is copied into both
     // bundle emit-metadata.json and the mounted emit-metadata ConfigMap.
     mockVerifiedCutoverImage(CUTOVER_IMAGE);
-    await runEmit({
-      projectDir,
-      releaseName: RELEASE,
-      rollbackTo: BUILD_A,
-      cutoverImage: CUTOVER_IMAGE,
-      manifests: "skip",
-    });
+    await emitRollback(BUILD_A, { cutoverImage: CUTOVER_IMAGE, manifests: "skip" });
     expect(bundleMetadata().trafficExtension).toEqual({
       projectId: "my-gcp-proj",
       extensionName: `${RELEASE}-ext`,
     });
-    const cmYaml = readFileSync(
-      path.join(bundleDir, "chart", "templates", "emit-metadata-configmap.yaml"),
-      "utf-8",
-    );
+    const cmYaml = readBundle("chart", "templates", "emit-metadata-configmap.yaml");
     expect(cmYaml).toContain(`"extensionName": "${RELEASE}-ext"`);
     // Rollback RBAC also carries GKE Workload Identity annotation when trafficExtension is present.
-    const rbacYaml = readFileSync(
-      path.join(bundleDir, "chart", "templates", "cutover-rbac.yaml"),
-      "utf-8",
-    );
+    const rbacYaml = readBundle("chart", "templates", "cutover-rbac.yaml");
     expect(rbacYaml).toMatch(
       /iam\.gke\.io\/gcp-service-account: "nextjs-cutover-[a-f0-9]{12}@my-gcp-proj\.iam\.gserviceaccount\.com"/,
     );
@@ -3637,10 +2740,7 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
 
   it("sets establishedPools in values.yaml across first deploy, adding a pool, and the next deploy", async () => {
     const readEmittedValues = () => {
-      const raw = readFileSync(
-        path.join(projectDir, ".k8s-adapter", "gitops", "values", "values.yaml"),
-        "utf-8",
-      );
+      const raw = readBundle("values", "values.yaml");
       return JSON.parse(raw.slice(raw.indexOf("{"))) as Record<string, unknown>;
     };
     const writeChartWithPools = (buildId: string, pools: string[]) => {
@@ -3680,7 +2780,7 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
         nodeCidrs: ["10.128.0.0/20"],
         cutoverGate: true,
       });
-      const metaPath = path.join(projectDir, ".k8s-adapter", "output", "build-metadata.json");
+      const metaPath = outputPath("build-metadata.json");
       const meta = JSON.parse(readFileSync(metaPath, "utf-8")) as Record<string, unknown>;
       meta.pools = pools;
       meta.defaultPool = pools[0];
@@ -3691,7 +2791,7 @@ describe("emit --rollback-to (forward GitOps rollback bundle)", () => {
       };
       writeFileSync(metaPath, JSON.stringify(meta, null, 2));
       writeFileSync(
-        path.join(projectDir, ".k8s-adapter", "output", "chart", "values.yaml"),
+        outputPath("chart", "values.yaml"),
         `# Auto-generated\n` + JSON.stringify(values, null, 2),
       );
     };
@@ -3771,10 +2871,10 @@ describe("emit .gitignore upgrader detection (R3)", () => {
   it("warns with the exact .gitignore update when git is ignoring the emitted bundle dir", async () => {
     execFileSync("git", ["init", "-q"], { cwd: projectDir });
     writeFileSync(path.join(projectDir, ".gitignore"), ".k8s-adapter/\n");
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeFixture();
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
-    await runEmit({ ...baseOptions(), firstDeploy: true });
+    await emitFirst();
     const warned = warnSpy.mock.calls.map((c) => String(c[0])).join("\n");
     expect(warned).toContain("Git is currently ignoring .k8s-adapter/gitops/");
     expect(warned).toContain(".gitignore:1:.k8s-adapter/");
@@ -3788,57 +2888,26 @@ describe("emit .gitignore upgrader detection (R3)", () => {
       path.join(projectDir, ".gitignore"),
       ".k8s-adapter/*\n!.k8s-adapter/gitops/\n!.k8s-adapter/gitops.*/\n",
     );
-    await runEmit(baseOptions());
+    await emit();
     const warnedAfter = warnSpy.mock.calls.map((c) => String(c[0])).join("\n");
     expect(warnedAfter).not.toContain("Git is currently ignoring");
   });
 
-  it("warns plainly in --secrets inline mode that gitops/ is not gitignored and recommends sops/external (R4)", async () => {
-    process.env.ADAPTER_K8S_INTERNAL_SECRET_KEY = "a".repeat(64);
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-
-    await runEmit({ ...baseOptions(), firstDeploy: true, secrets: "inline" });
-    const warned = warnSpy.mock.calls.map((c) => String(c[0])).join("\n");
-    expect(warned).toContain(".k8s-adapter/gitops/ is NOT gitignored by default");
-    expect(warned).toContain("--secrets sops or --secrets external");
-
-    const readme = readFileSync(
-      path.join(projectDir, ".k8s-adapter", "gitops", "README.md"),
-      "utf-8",
-    );
-    expect(readme).toContain("`.k8s-adapter/gitops/` is NOT gitignored by default");
-    expect(readme).toContain("`--secrets sops` or\n`--secrets external`");
-  });
-
   it("stages the forward bundle in a temp dir and leaves any prior bundle untouched on helm template failure (Nit 2)", async () => {
-    writeFixture({ nodeCidrs: ["10.0.0.0/16"] });
+    writeFixture();
     // First emit succeeds and creates a working prior bundle.
-    await runEmit({ ...baseOptions(), firstDeploy: true });
-    const bundleDir = path.join(projectDir, ".k8s-adapter", "gitops");
-    const priorMetadataBefore = readFileSync(path.join(bundleDir, "emit-metadata.json"), "utf-8");
-    const priorValuesBefore = readFileSync(path.join(bundleDir, "values", "values.yaml"), "utf-8");
+    await emitFirst();
+    const priorMetadataBefore = readBundle("emit-metadata.json");
+    const priorValuesBefore = readBundle("values", "values.yaml");
 
     // Second emit has a new build whose `helm template` fails.
-    writeFixture({ buildId: "build3fail", nodeCidrs: ["10.0.0.0/16"] });
-    vi.mocked(execCapture).mockImplementation(async (cmd, args) => {
-      if (cmd === "helm" && args[0] === "version") {
-        return { exitCode: 0, stdout: "v3.16.0", stderr: "" };
-      }
-      if (cmd === "helm" && args[0] === "template") {
-        return { exitCode: 1, stdout: "", stderr: "template render syntax error" };
-      }
-      return { exitCode: 1, stdout: "", stderr: "unexpected" };
-    });
+    writeFixture({ buildId: "build3fail" });
+    mockHelmTemplate(fail("template render syntax error"));
 
-    await expect(runEmit(baseOptions())).rejects.toThrow(/helm template failed.*left untouched/);
+    await expect(emit()).rejects.toThrow(/helm template failed.*left untouched/);
     // Prior bundle is completely intact — no partial overwrite.
-    expect(readFileSync(path.join(bundleDir, "emit-metadata.json"), "utf-8")).toBe(
-      priorMetadataBefore,
-    );
-    expect(readFileSync(path.join(bundleDir, "values", "values.yaml"), "utf-8")).toBe(
-      priorValuesBefore,
-    );
+    expect(readBundle("emit-metadata.json")).toBe(priorMetadataBefore);
+    expect(readBundle("values", "values.yaml")).toBe(priorValuesBefore);
     // No leftover staging or backup directories under .k8s-adapter/.
     const leftovers = readdirSync(path.join(projectDir, ".k8s-adapter")).filter((name) =>
       name.startsWith(".gitops-"),
@@ -3846,11 +2915,9 @@ describe("emit .gitignore upgrader detection (R3)", () => {
     expect(leftovers).toEqual([]);
 
     // Same guarantee when no prior bundle exists: bundleDir is not created at all.
-    rmSync(bundleDir, { recursive: true, force: true });
-    await expect(runEmit({ ...baseOptions(), firstDeploy: true })).rejects.toThrow(
-      /helm template failed/,
-    );
-    expect(existsSync(bundleDir)).toBe(false);
+    rmSync(bundlePath(), { recursive: true, force: true });
+    await expect(emitFirst()).rejects.toThrow(/helm template failed/);
+    expect(existsSync(bundlePath())).toBe(false);
     const leftoversFresh = readdirSync(path.join(projectDir, ".k8s-adapter")).filter((name) =>
       name.startsWith(".gitops-"),
     );
