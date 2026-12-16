@@ -118,7 +118,10 @@ kubeconfig path. Then:
    authorizes that live deployment action. The PR merge is the intended deployment trigger.
 
 Record the exact application commit and `emit-metadata.json` build ID in the cluster PR so reviewers
-can prove which source produced every digest in the bundle.
+can prove which source produced every digest in the bundle. `emit-metadata.json` also records
+`adapterVersion`, the adapter version that ran the build. When a Flux HelmRelease or an Argo CD
+Helm source consumes the bundle, add `--manifests skip`: those read `chart/` + `values/` and never
+the pre-rendered `manifests/all.yaml`.
 
 ```bash
 # Existing imperative release only, once before its first reconciler sync:

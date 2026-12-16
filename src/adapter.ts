@@ -135,6 +135,27 @@ function bundleDir(): string {
 // handler it was worse — `next.config.cacheHandler` was silently dropped, so ISR/PPR-shell
 // revalidation stopped being cross-replica while build-metadata still claimed the cache was
 // enabled. Lines further down (@next/routing) show this class was already decided: throw.
+/**
+ * This adapter's own version, from the package.json next to its bundle directory (dist/..), for
+ * build-metadata.json. Only a plain version string from the right package is accepted; anything
+ * else (a linked checkout, an unexpected layout) records nothing rather than a guess.
+ */
+function ownAdapterVersion(): string | undefined {
+  try {
+    const pkg = JSON.parse(readFileSync(path.join(bundleDir(), "..", "package.json"), "utf-8")) as {
+      name?: unknown;
+      version?: unknown;
+    };
+    return pkg.name === "@next-community/adapter-k8s" &&
+      typeof pkg.version === "string" &&
+      /^[0-9A-Za-z.+-]{1,64}$/.test(pkg.version)
+      ? pkg.version
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function adapterBundlePath(name: string): string {
   const src = path.join(bundleDir(), name);
   if (!existsSync(src)) {
@@ -2730,6 +2751,7 @@ export function createK8sAdapter(userConfig?: K8sAdapterConfig): NextAdapter {
         generateBuildMetadata({
           buildId,
           nextVersion,
+          adapterVersion: ownAdapterVersion(),
           targetPlatform: imageTargetPlatform,
           // The CLI cannot otherwise tell a generic build from a GKE one, and it makes
           // provider-specific decisions (kube context, digest resolution, NetworkPolicy

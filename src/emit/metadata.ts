@@ -20,6 +20,7 @@ import type { PoolImageLayout } from "../pool-image-layout.js";
 export function generateBuildMetadata({
   buildId,
   nextVersion,
+  adapterVersion,
   targetPlatform,
   poolNames,
   defaultPool,
@@ -44,6 +45,13 @@ export function generateBuildMetadata({
 }: {
   buildId: string;
   nextVersion: string;
+  /**
+   * The `@next-community/adapter-k8s` version that ran `onBuildComplete` — read from the
+   * adapter's own package.json, so it names the adapter that SHAPED this build's artifacts even
+   * if the app's dependency is upgraded before `emit`. Undefined only when that file is
+   * unreadable (a linked checkout without one); never guessed.
+   */
+  adapterVersion: string | undefined;
   /** OCI platform used for native staging, image builds, digest selection, and scheduling. */
   targetPlatform: TargetPlatform;
   poolNames: string[];
@@ -120,6 +128,7 @@ export function generateBuildMetadata({
     {
       buildId,
       nextVersion,
+      ...(adapterVersion ? { adapterVersion } : {}),
       targetPlatform: safeTargetPlatform,
       provider,
       namespace,
